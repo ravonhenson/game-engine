@@ -12,6 +12,11 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 option(SIEGE_BUILD_GRAPHICS "Build the macOS Vulkan renderer and sandbox apps" ${APPLE})
 include(CTest)
 
+add_library(engine_math INTERFACE)
+target_include_directories(engine_math INTERFACE engine/math/include)
+add_library(engine_profiling INTERFACE)
+target_include_directories(engine_profiling INTERFACE engine/profiling/include)
+
 add_subdirectory(simulation)
 
 if(SIEGE_BUILD_GRAPHICS)

@@ -133,6 +133,34 @@ struct VulkanState {
     VkSemaphore imageAvailable = VK_NULL_HANDLE;
     std::vector<VkSemaphore> renderFinished;  // one per swapchain image
     VkFence inFlight = VK_NULL_HANDLE;
+    VkQueryPool timestamps{};
+    bool profiling         = false;
+    bool pendingTimestamps = false;
+    engine::profile::RendererStats stats;
+
+    VkResult enableProfiling() {
+        if (stats.submitted) return VK_ERROR_INITIALIZATION_FAILED;
+        if (profiling) return VK_SUCCESS;
+        if (stats.timestamp_bits) {
+            const VkQueryPoolCreateInfo info{.sType      = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                                             .queryType  = VK_QUERY_TYPE_TIMESTAMP,
+                                             .queryCount = 2};
+            VK_TRY(vkCreateQueryPool(device, &info, nullptr, &timestamps));
+        }
+        profiling = true;
+        return VK_SUCCESS;
+    }
+
+    VkResult collectTimestamps() {
+        if (!pendingTimestamps) return VK_SUCCESS;
+        uint64_t ticks[2]{};
+        VK_TRY(vkGetQueryPoolResults(device, timestamps, 0, 2, sizeof(ticks), ticks,
+                                     sizeof(uint64_t), VK_QUERY_RESULT_64_BIT));
+        stats.frame.previous_gpu_ms = engine::profile::timestamp_ms(
+            ticks[0], ticks[1], stats.timestamp_bits, stats.timestamp_period_ns);
+        pendingTimestamps = false;
+        return VK_SUCCESS;
+    }
 
     PFN_vkDestroyDebugUtilsMessengerEXT destroyMessenger = nullptr;
 
@@ -240,7 +268,8 @@ struct VulkanState {
             vkGetPhysicalDeviceProperties2(candidate, &properties);
 
             if (driver.driverID == VK_DRIVER_ID_MOLTENVK) {
-                physicalDevice = candidate;
+                physicalDevice            = candidate;
+                stats.timestamp_period_ns = properties.properties.limits.timestampPeriod;
                 std::cout << std::format("GPU: {} ({} {})\n", properties.properties.deviceName,
                                          driver.driverName, driver.driverInfo);
                 break;
@@ -262,7 +291,8 @@ struct VulkanState {
             }
         }
         if (!found) return VK_ERROR_INITIALIZATION_FAILED;
-        queueFamily = *found;
+        queueFamily          = *found;
+        stats.timestamp_bits = families[queueFamily].timestampValidBits;
         return VK_SUCCESS;
     }
 
@@ -598,23 +628,34 @@ struct VulkanState {
         }
         if (width != int(swapchainExtent.width) || height != int(swapchainExtent.height))
             VK_TRY(rebuild());
+        stats.frame = {};
         // Wait until the GPU is done with the previous frame's command buffer
-        VK_TRY(
-            vkWaitForFences(device, 1, &inFlight, VK_TRUE, std::numeric_limits<uint64_t>::max()));
+        {
+            engine::profile::Scope timer(profiling, stats.frame.fence_ms);
+            VK_TRY(vkWaitForFences(device, 1, &inFlight, VK_TRUE, UINT64_MAX));
+        }
+        VK_TRY(collectTimestamps());
 
         // Borrow an image; imageAvailable is signaled once it's actually free to draw into.
 
         uint32_t imageIndex = 0;
-        const VkResult acquired =
-            vkAcquireNextImageKHR(device, swapchain, std::numeric_limits<uint64_t>::max(),
-                                  imageAvailable, VK_NULL_HANDLE, &imageIndex);
+        VkResult acquired;
+        {
+            engine::profile::Scope timer(profiling, stats.frame.acquire_ms);
+            acquired =
+                vkAcquireNextImageKHR(device, swapchain, std::numeric_limits<uint64_t>::max(),
+                                      imageAvailable, VK_NULL_HANDLE, &imageIndex);
+        }
         if (acquired == VK_ERROR_OUT_OF_DATE_KHR) return rebuild();
         if (acquired != VK_SUBOPTIMAL_KHR) VK_TRY(acquired);
 
         if (scene)
             VK_TRY(resources.updateCamera(
                 camera, float(swapchainExtent.width) / swapchainExtent.height, light));
-        VK_TRY(recordCommandBuffer(imageIndex, draws));
+        {
+            engine::profile::Scope timer(profiling, stats.frame.record_ms);
+            VK_TRY(recordCommandBuffer(imageIndex, draws));
+        }
 
         // Submit: wait for the image before writing color, signal when rendering is done,
         // and signal the fence so the CPU knows when this command buffer is free again
@@ -642,7 +683,12 @@ struct VulkanState {
             .pSignalSemaphoreInfos    = &signalInfo,
         };
         VK_TRY(vkResetFences(device, 1, &inFlight));
-        VK_TRY(vkQueueSubmit2(queue, 1, &submitInfo, inFlight));
+        {
+            engine::profile::Scope timer(profiling, stats.frame.submit_ms);
+            VK_TRY(vkQueueSubmit2(queue, 1, &submitInfo, inFlight));
+        }
+        ++stats.submitted;
+        pendingTimestamps = timestamps != VK_NULL_HANDLE;
 
         // Hand the image back to be shown once rendering has finished
         const VkPresentInfoKHR presentInfo{
@@ -653,7 +699,11 @@ struct VulkanState {
             .pSwapchains        = &swapchain,
             .pImageIndices      = &imageIndex,
         };
-        const VkResult presented = vkQueuePresentKHR(queue, &presentInfo);
+        VkResult presented;
+        {
+            engine::profile::Scope timer(profiling, stats.frame.present_ms);
+            presented = vkQueuePresentKHR(queue, &presentInfo);
+        }
         if (presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR)
             return rebuild();
         if (presented == VK_SUCCESS && acquired == VK_SUBOPTIMAL_KHR) return rebuild();
@@ -667,6 +717,10 @@ struct VulkanState {
             .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
         };
         VK_TRY(vkBeginCommandBuffer(commandBuffer, &beginInfo));
+        if (timestamps) {
+            vkCmdResetQueryPool(commandBuffer, timestamps, 0, 2);
+            vkCmdWriteTimestamp2(commandBuffer, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, timestamps, 0);
+        }
 
         VkImage image = swapchainImages[imageIndex];
 
@@ -739,6 +793,9 @@ struct VulkanState {
                         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE, 0);
 
+        if (timestamps)
+            vkCmdWriteTimestamp2(commandBuffer, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, timestamps,
+                                 1);
         VK_TRY(vkEndCommandBuffer(commandBuffer));
         return VK_SUCCESS;
     }
@@ -746,6 +803,7 @@ struct VulkanState {
     ~VulkanState() {
         if (device) {
             vkDeviceWaitIdle(device);
+            if (timestamps) vkDestroyQueryPool(device, timestamps, nullptr);
             releaseTargets();
             vkDestroyCommandPool(device, commandPool, nullptr);
             resources.clear();
@@ -806,6 +864,18 @@ bool Engine::open(int width, int height, const char* title) {
     }
     impl = std::move(next);
     return true;
+}
+bool Engine::enable_profiling() {
+    return impl && impl->state->enableProfiling() == VK_SUCCESS;
+}
+profile::RendererStats Engine::stats() const {
+    if (!impl) return {};
+    const auto& state    = *impl->state;
+    auto result          = state.stats;
+    result.width         = state.swapchainExtent.width;
+    result.height        = state.swapchainExtent.height;
+    result.device_memory = state.resources.allocations;
+    return result;
 }
 bool Engine::poll(Input& input) {
     if (!impl) return false;

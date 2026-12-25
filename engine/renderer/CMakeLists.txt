@@ -16,7 +16,7 @@ add_custom_target(shaders DEPENDS ${spirv_files})
 add_library(engine STATIC vulkan/vk_renderer.cpp vulkan/resources.cpp)
 target_include_directories(engine PUBLIC include PRIVATE .)
 target_compile_definitions(engine PRIVATE SHADER_DIR="${shader_output}")
-target_link_libraries(engine PUBLIC engine_input PRIVATE engine_assets engine_platform Vulkan::Vulkan)
+target_link_libraries(engine PUBLIC engine_input engine_math engine_profiling PRIVATE engine_assets engine_platform Vulkan::Vulkan)
 add_dependencies(engine shaders)
 
 # Low-level triangle and lifecycle tests opt into the backend API.

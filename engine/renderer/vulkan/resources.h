@@ -9,10 +9,15 @@
 #include "platform/platform.h"
 
 namespace gpu {
-struct Buffer {
+struct Allocation {
+    VkDeviceMemory memory{};
+    engine::profile::Allocations* counters{};
+    VkDeviceSize size{};
+    void release(VkDevice device);
+};
+struct Buffer : Allocation {
     VkDevice device{};
     VkBuffer handle{};
-    VkDeviceMemory memory{};
     Buffer()                         = default;
     Buffer(const Buffer&)            = delete;
     Buffer& operator=(const Buffer&) = delete;
@@ -20,11 +25,10 @@ struct Buffer {
     void reset();
     VkResult write(const void* data, VkDeviceSize size);
 };
-struct Image {
+struct Image : Allocation {
     VkDevice device{};
     VkImage handle{};
     VkImageView view{};
-    VkDeviceMemory memory{};
     Image()                        = default;
     Image(const Image&)            = delete;
     Image& operator=(const Image&) = delete;
@@ -40,11 +44,12 @@ struct Texture {
     VkDescriptorSet set{};
 };
 struct Object {
-    float model[16];
+    engine::Mat4 model;
     float tint[4];
     float uvScale[4];
 };
 struct Resources {
+    engine::profile::Allocations allocations;
     VkPhysicalDevice physical{};
     VkDevice device{};
     VkQueue queue{};
@@ -66,7 +71,7 @@ struct Resources {
     void draw(VkPipelineLayout pipelineLayout, const engine::Draw& object);
 
 private:
-    VkResult allocate(VkDeviceMemory& memory, VkMemoryRequirements requirements,
+    VkResult allocate(Allocation& allocation, VkMemoryRequirements requirements,
                       VkMemoryPropertyFlags flags);
     VkResult makeBuffer(Buffer& buffer, VkDeviceSize size, VkBufferUsageFlags usage, bool host);
     VkResult beginUpload();

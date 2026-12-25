@@ -25,11 +25,13 @@ The two portfolio deliverables are a renderer capable of displaying a dense medi
 
 ### 2. Core math, timing and profiling
 
-- [ ] Extract shared vector and transform operations. Keep wall-clock pacing outside the simulation.
-- [ ] Add monotonic timing, structured diagnostics, allocation counters, CPU scopes, GPU timestamps and percentile export. Measure instrumentation overhead.
-- [ ] Establish baseline frame timings on the existing playground.
+- [x] Extract shared vector and transform operations. Keep wall-clock pacing outside the simulation.
+- [x] Add monotonic timing, structured diagnostics, allocation counters, CPU scopes, GPU timestamps and percentile export. Measure instrumentation overhead.
+- [x] Establish baseline frame timings on the existing playground.
 
 **Exit check:** A repeatable run exports machine-readable timings with build, hardware and workload metadata.
+
+[Profiling procedure and limitations](research/PROFILING.md) · [Initial results](research/results/orrery-m2.json)
 
 ### 3. Physically based renderer
 

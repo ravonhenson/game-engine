@@ -4,11 +4,11 @@
 #include <span>
 
 #include "engine/input.h"
+#include "engine/math.h"
+#include "engine/profile.h"
 
 namespace engine {
-struct Vec3 {
-    float x = 0, y = 0, z = 0;
-};
+
 struct Camera {
     Vec3 position;
     float yaw = 0, pitch = 0;  // radians, zero looks down -Z
@@ -43,6 +43,9 @@ public:
     Engine();
     ~Engine();
     [[nodiscard]] bool open(int width, int height, const char* title);
+    // Enable before drawing. GPU times arrive after the next frame fence.
+    [[nodiscard]] bool enable_profiling();
+    [[nodiscard]] profile::RendererStats stats() const;
     [[nodiscard]] bool poll(Input& input);
     [[nodiscard]] Mesh load_mesh(const char* path);
     [[nodiscard]] Texture load_texture(const char* path);

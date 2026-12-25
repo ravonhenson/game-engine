@@ -28,6 +28,10 @@ The playground opens a resizable observatory. Move with WASD, hold Shift for spe
 
 Run `./build/triangle` for the minimal example. Run `ctest --test-dir build --output-on-failure` with a desktop session and Metal access to exercise both rendering paths, two window resizes and resource cleanup.
 
+## Profiling
+
+See the [playground benchmark](research/PROFILING.md) for repeatable CPU and GPU measurements, allocation coverage and JSON export.
+
 ## Building a scene
 
 Start in [apps/sandbox/playground.cpp](apps/sandbox/playground.cpp). The [public API](engine/renderer/include/engine/engine.h) owns the window and GPU resources. Load assets once, then pass a camera, a span of draw items and an optional point light to `render` each frame. Coordinates use Y up and a default view down negative Z. Rotations are in radians.

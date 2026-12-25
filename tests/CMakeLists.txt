@@ -9,3 +9,7 @@ if(SIEGE_BUILD_GRAPHICS)
     add_test(NAME render_smoke COMMAND render_smoke)
     set_tests_properties(render_smoke PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "\\[vulkan error\\]")
 endif()
+
+add_executable(core_test core.cpp)
+target_link_libraries(core_test PRIVATE engine_math engine_profiling)
+add_test(NAME core_test COMMAND core_test)

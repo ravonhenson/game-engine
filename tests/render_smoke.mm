@@ -27,6 +27,9 @@ bool playground() {
     if (!mesh.id || !texture.id || app.load_mesh(ASSET_DIR "missing.gltf").id) return false;
 
     engine::Draw draws[] = {{mesh, {texture}, {0, 0, -3}}, {mesh, {texture}, {1, 0, -4}}};
+    if (!app.enable_profiling()) return false;
+    const auto initial = app.stats();
+    if (!initial.device_memory.live) return false;
     engine::Input input;
     engine::Camera eye{};
     for (int frame = 0; frame < 24; ++frame) {
@@ -39,6 +42,10 @@ bool playground() {
         eye.yaw += .01f;
         if (!app.render(eye, draws)) return false;
     }
+    const auto final = app.stats();
+    if (final.submitted < 20 || final.device_memory.live != initial.device_memory.live ||
+        final.device_memory.count < initial.device_memory.count + 2 ||
+        (final.timestamp_bits && !final.frame.previous_gpu_ms)) return false;
     draws[0].mesh = {};
     return !app.render(eye, draws);
 }

@@ -4,6 +4,7 @@
 #include <iostream>
 #include <vector>
 
+#include "benchmark.h"
 #include "engine/engine.h"
 
 using namespace engine;
@@ -14,15 +15,21 @@ void move(Camera& eye, Input input, float dt) {
     eye.pitch = std::clamp(eye.pitch - input.lookY * .004f, -1.5f, 1.5f);
     const float speed =
         (input.fast ? 6.f : 2.8f) * dt / std::max(1.f, std::hypot(input.forward, input.right));
-    const float s = std::sin(eye.yaw), c = std::cos(eye.yaw);
-    auto& p = eye.position;
-    p.x     = std::clamp(p.x + speed * (c * input.right + s * input.forward), -5.7f, 5.7f);
-    p.z     = std::clamp(p.z + speed * (s * input.right - c * input.forward), -7.7f, 7.7f);
-    p.y     = std::clamp(p.y + speed * input.up, .45f, 6.5f);
+    const auto basis = camera_basis(eye.yaw);
+    auto& p          = eye.position;
+    p                = p + (basis.right * input.right + basis.forward * input.forward) * speed;
+    p.x              = std::clamp(p.x, -5.7f, 5.7f);
+    p.z              = std::clamp(p.z, -7.7f, 7.7f);
+    p.y              = std::clamp(p.y + speed * input.up, .45f, 6.5f);
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const std::string_view mode = argc == 2 ? argv[1] : "";
+    if (argc > 1 && mode != "--profile" && mode != "--baseline") {
+        std::cerr << "Usage: playground [--profile|--baseline]\n";
+        return 2;
+    }
     Engine app;
     if (!app.open(
             1100, 720,
@@ -86,7 +93,14 @@ int main() {
     draws.push_back({sphere, jade, center, {.18f, .18f, .18f}});
 
     Camera eye{{0, 2.15f, 5.4f}, 0, .055f};
-    using Clock   = std::chrono::steady_clock;
+    auto update = [&](float t) {
+        draws[innerOrbit].yaw     = .8f + t * .52f;
+        draws[innerOrbit + 1].yaw = -.65f - t * .8f;
+        draws.back().position     = {1.64f * std::cos(t), center.y + 1.64f * std::sin(t), center.z};
+        return app.render(eye, draws, {center, {14, 6, 1.8f}});
+    };
+    if (!mode.empty()) return benchmark::run(app, mode == "--profile", draws.size(), update);
+    using Clock   = profile::Clock;
     auto previous = Clock::now();
     float t       = 0;
     Input input;
@@ -96,9 +110,6 @@ int main() {
         previous       = now;
         move(eye, input, dt);
         t += dt;
-        draws[innerOrbit].yaw     = .8f + t * .52f;
-        draws[innerOrbit + 1].yaw = -.65f - t * .8f;
-        draws.back().position     = {1.64f * std::cos(t), center.y + 1.64f * std::sin(t), center.z};
-        if (!app.render(eye, draws, {center, {14, 6, 1.8f}})) return 1;
+        if (!update(t)) return 1;
     }
 }

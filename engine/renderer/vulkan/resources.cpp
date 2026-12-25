@@ -6,7 +6,7 @@
 
 namespace gpu {
 struct FrameUniforms {
-    float viewProjection[16];
+    engine::Mat4 viewProjection;
     float eye[4], lightPosition[4], intensity[4];
 };
 
@@ -16,13 +16,18 @@ struct FrameUniforms {
         if (status != VK_SUCCESS) return status; \
     } while (false)
 
+void Allocation::release(VkDevice device) {
+    if (!memory) return;
+    vkFreeMemory(device, memory, nullptr);
+    counters->release(size);
+    memory = {};
+}
 Buffer::~Buffer() {
     reset();
 }
 void Buffer::reset() {
     if (handle) vkDestroyBuffer(device, handle, nullptr);
-    if (memory) vkFreeMemory(device, memory, nullptr);
-    memory = {};
+    release(device);
     handle = {};
 }
 VkResult Buffer::write(const void* data, VkDeviceSize size) {
@@ -38,13 +43,12 @@ Image::~Image() {
 void Image::reset() {
     if (view) vkDestroyImageView(device, view, nullptr);
     if (handle) vkDestroyImage(device, handle, nullptr);
-    if (memory) vkFreeMemory(device, memory, nullptr);
+    release(device);
     view   = {};
     handle = {};
-    memory = {};
 }
 
-VkResult Resources::allocate(VkDeviceMemory& memory, VkMemoryRequirements req,
+VkResult Resources::allocate(Allocation& allocation, VkMemoryRequirements req,
                              VkMemoryPropertyFlags flags) {
     VkPhysicalDeviceMemoryProperties props;
     vkGetPhysicalDeviceMemoryProperties(physical, &props);
@@ -54,7 +58,11 @@ VkResult Resources::allocate(VkDeviceMemory& memory, VkMemoryRequirements req,
             const VkMemoryAllocateInfo info{.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
                                             .allocationSize  = req.size,
                                             .memoryTypeIndex = i};
-            return vkAllocateMemory(device, &info, nullptr, &memory);
+            VkDeviceMemory memory{};
+            VK_TRY(vkAllocateMemory(device, &info, nullptr, &memory));
+            allocation = {memory, &allocations, req.size};
+            allocations.acquire(req.size);
+            return VK_SUCCESS;
         }
     }
     return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -68,7 +76,7 @@ VkResult Resources::makeBuffer(Buffer& buffer, VkDeviceSize size, VkBufferUsageF
     VK_TRY(vkCreateBuffer(device, &info, nullptr, &buffer.handle));
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(device, buffer.handle, &req);
-    VK_TRY(allocate(buffer.memory, req,
+    VK_TRY(allocate(buffer, req,
                     host
                         ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
                         : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
@@ -89,7 +97,7 @@ VkResult Resources::makeImage(Image& image, VkExtent2D extent, VkFormat format,
     VK_TRY(vkCreateImage(device, &info, nullptr, &image.handle));
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(device, image.handle, &req);
-    VK_TRY(allocate(image.memory, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+    VK_TRY(allocate(image, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
     VK_TRY(vkBindImageMemory(device, image.handle, image.memory, 0));
     VkImageAspectFlags aspect = usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
                                     ? VK_IMAGE_ASPECT_DEPTH_BIT
@@ -237,33 +245,19 @@ VkResult Resources::upload(const platform::Pixels& pixels) {
 // Column-major projection * view. Vulkan depth is [0,1], screen Y points down.
 VkResult Resources::updateCamera(const engine::Camera& eye, float aspect,
                                  engine::PointLight light) {
-    const float s = std::sin(eye.yaw), c = std::cos(eye.yaw), p = std::sin(eye.pitch),
-                q = std::cos(eye.pitch);
-    const engine::Vec3 right{c, 0, s}, up{-s * p, q, c * p}, forward{s * q, p, -c * q};
-    const auto offset = [&](engine::Vec3 axis) {
-        return -(axis.x * eye.position.x + axis.y * eye.position.y + axis.z * eye.position.z);
-    };
-    constexpr float nearZ = .05f, farZ = 120.f, z = farZ / (farZ - nearZ);
-    const float fy = 1.55f, fx = fy / aspect;
-    const FrameUniforms frame{
-        {fx * right.x, -fy * up.x, z * forward.x, forward.x, fx * right.y, -fy * up.y,
-         z * forward.y, forward.y, fx * right.z, -fy * up.z, z * forward.z, forward.z,
-         fx * offset(right), -fy * offset(up), z * (offset(forward) - nearZ), offset(forward)},
-        {eye.position.x, eye.position.y, eye.position.z, 1},
-        {light.position.x, light.position.y, light.position.z, 1},
-        {light.intensity.x, light.intensity.y, light.intensity.z, 0}};
+    const FrameUniforms frame{engine::view_projection(eye.position, eye.yaw, eye.pitch, aspect),
+                              {eye.position.x, eye.position.y, eye.position.z, 1},
+                              {light.position.x, light.position.y, light.position.z, 1},
+                              {light.intensity.x, light.intensity.y, light.intensity.z, 0}};
     return camera.write(&frame, sizeof(frame));
 }
 void Resources::draw(VkPipelineLayout pipelineLayout, const engine::Draw& item) {
     const auto& mesh    = *meshes[item.mesh.id - 1];
     const auto& mat     = item.material;
     const auto& texture = *textures[mat.texture.id - 1];
-    const auto t = item.position, k = item.scale;
-    const float c = std::cos(item.yaw), s = std::sin(item.yaw);
-    const Object object{
-        {k.x * c, 0, -k.x * s, 0, 0, k.y, 0, 0, k.z * s, 0, k.z * c, 0, t.x, t.y, t.z, 1},
-        {mat.tint.x, mat.tint.y, mat.tint.z, mat.emission},
-        {mat.tiling, mat.tiling, 0, 0}};
+    const Object object{engine::model_matrix(item.position, item.scale, item.yaw),
+                        {mat.tint.x, mat.tint.y, mat.tint.z, mat.emission},
+                        {mat.tiling, mat.tiling, 0, 0}};
     VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &mesh.vertices.handle, &offset);
     vkCmdBindIndexBuffer(cmd, mesh.indices.handle, 0, VK_INDEX_TYPE_UINT32);

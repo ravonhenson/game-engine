@@ -1,0 +1,35 @@
+Language: Cpp
+BasedOnStyle: Google
+Standard: c++20
+
+# Indentation
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+AccessModifierOffset: -4
+NamespaceIndentation: None
+IndentCaseLabels: true
+
+# Line length
+ColumnLimit: 100
+
+# Braces (same-line; see Allman alternative below)
+BreakBeforeBraces: Attach
+
+# Pointers/references stick to the type: Board* b, const Move& m
+PointerAlignment: Left
+DerivePointerAlignment: false
+
+# Short constructs (handy for engine code)
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: WithoutElse
+AllowShortCaseLabelsOnASingleLine: true
+AllowShortLoopsOnASingleLine: false
+
+# Tidy alignment for constant tables / enums
+AlignConsecutiveAssignments: Consecutive
+AlignTrailingComments: true
+
+# Includes: own header first, then <system>, then "project"
+SortIncludes: CaseSensitive
+IncludeBlocks: Regroup

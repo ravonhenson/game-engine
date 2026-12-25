@@ -1,0 +1,4 @@
+# Homebrew clangd doesn't search /usr/local/include the way Apple clang does,
+# so it can't find the Vulkan SDK headers without this.
+CompileFlags:
+  Add: [-isystem/usr/local/include]

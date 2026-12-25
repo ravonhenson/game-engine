@@ -4,9 +4,12 @@
 
 #include <cstdint>
 #include <span>
+#include <vector>
+
+#include "engine/input.h"
 
 // OS layer. One implementation per platform, selected by CMake.
-// Nothing outside src/platform/ should include OS headers.
+// Nothing outside engine/platform/ should include OS headers.
 namespace platform {
 
 struct Window;  // opaque; each platform defines it
@@ -14,7 +17,12 @@ struct Window;  // opaque; each platform defines it
 Window* create_window(int width, int height, const char* title);
 void destroy_window(Window* window);
 
-void poll_events(Window* window);
+void poll_events(Window* window, engine::Input* input = nullptr);
+struct Pixels {
+    uint32_t width = 0, height = 0;
+    std::vector<uint8_t> rgba;
+};
+bool load_image(const char* path, Pixels& pixels);
 bool should_close(const Window* window);
 
 // Size in pixels (accounts for Retina scaling)

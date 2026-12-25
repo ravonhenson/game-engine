@@ -1,0 +1,11 @@
+add_executable(simulation_smoke simulation_smoke.cpp)
+target_link_libraries(simulation_smoke PRIVATE siege_simulation)
+add_test(NAME simulation_smoke COMMAND simulation_smoke)
+
+if(SIEGE_BUILD_GRAPHICS)
+    add_executable(render_smoke render_smoke.mm)
+    target_compile_definitions(render_smoke PRIVATE ASSET_DIR="${PROJECT_SOURCE_DIR}/assets/")
+    target_link_libraries(render_smoke PRIVATE engine_vulkan "-framework Cocoa")
+    add_test(NAME render_smoke COMMAND render_smoke)
+    set_tests_properties(render_smoke PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "\\[vulkan error\\]")
+endif()

@@ -1,0 +1,3 @@
+add_library(siege_simulation STATIC world.cpp)
+target_include_directories(siege_simulation PUBLIC include)
+target_compile_features(siege_simulation PUBLIC cxx_std_20)

@@ -1,6 +1,6 @@
 #include <iostream>
 
-#include "render/vulkan/vk_renderer.h"
+#include "vulkan/vk_renderer.h"
 
 int main() {
     auto* window = platform::create_window(800, 600, "Triangle");

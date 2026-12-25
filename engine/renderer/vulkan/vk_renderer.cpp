@@ -1,7 +1,8 @@
-#include "render/vulkan/vk_renderer.h"
+#include "vulkan/vk_renderer.h"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <format>
 #include <fstream>
@@ -10,7 +11,11 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
+
+#include "vulkan/resources.h"
+
 namespace {
 
 constexpr std::string_view kShaderDir         = SHADER_DIR;  // set by CMake
@@ -73,7 +78,8 @@ VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(VkDebugUtilsMessageSeverityFlagBits
 // before these later stages touch it." Images must be in the right layout for each use.
 void transitionImage(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to,
                      VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
-                     VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess) {
+                     VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess,
+                     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT) {
     const VkImageMemoryBarrier2 barrier{
         .sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
         .srcStageMask        = srcStage,
@@ -85,7 +91,7 @@ void transitionImage(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkI
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .image               = image,
-        .subresourceRange    = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+        .subresourceRange    = {aspect, 0, 1, 0, 1},
     };
     const VkDependencyInfo dependency{
         .sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
@@ -98,6 +104,9 @@ void transitionImage(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkI
 }  // namespace
 
 struct VulkanState {
+    bool scene = false;
+    gpu::Resources resources;
+
     platform::Window* window = nullptr;
 
     VkInstance instance                = VK_NULL_HANDLE;
@@ -133,9 +142,16 @@ struct VulkanState {
         if (!surface) return VK_ERROR_SURFACE_LOST_KHR;
         VK_TRY(pickPhysicalDevice());
         VK_TRY(createLogicalDevice());
+        VK_TRY(createCommandBuffer());
+        if (scene) {
+            resources.physical = physicalDevice;
+            resources.device   = device;
+            resources.queue    = queue;
+            resources.cmd      = commandBuffer;
+            VK_TRY(resources.init());
+        }
         VK_TRY(createSwapchain());
         VK_TRY(createGraphicsPipeline());
-        VK_TRY(createCommandBuffer());
         return createSyncObjects();
     }
 
@@ -301,6 +317,8 @@ struct VulkanState {
     // mip levels/layers) and are what rendering actually binds to.
     // -----------------------------------------------------------------------------------------
     VkResult createSwapchain() {
+        int w, h;
+        platform::framebuffer_size(window, w, h);
         VkSurfaceCapabilitiesKHR capabilities;
         VK_TRY(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, surface, &capabilities));
 
@@ -347,6 +365,9 @@ struct VulkanState {
         };
         VK_TRY(vkCreateSwapchainKHR(device, &createInfo, nullptr, &swapchain));
         swapchainFormat = surfaceFormat.format;
+        if (scene)
+            VK_TRY(resources.makeImage(resources.depth, swapchainExtent, VK_FORMAT_D32_SFLOAT,
+                                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT));
 
         VK_TRY(enumerate(swapchainImages, vkGetSwapchainImagesKHR, device, swapchain));
 
@@ -371,8 +392,8 @@ struct VulkanState {
     // -----------------------------------------------------------------------------------------
     VkResult createGraphicsPipeline() {
         Shader vertShader{device}, fragShader{device};
-        VK_TRY(vertShader.load("triangle.vert.spv"));
-        VK_TRY(fragShader.load("triangle.frag.spv"));
+        VK_TRY(vertShader.load(scene ? "scene.vert.spv" : "triangle.vert.spv"));
+        VK_TRY(fragShader.load(scene ? "scene.frag.spv" : "triangle.frag.spv"));
 
         const std::array stages = {
             VkPipelineShaderStageCreateInfo{
@@ -389,9 +410,23 @@ struct VulkanState {
             },
         };
 
-        // No vertex buffers yet: positions are hardcoded in the vertex shader
+        const VkVertexInputBindingDescription binding{0, sizeof(assets::Vertex),
+                                                      VK_VERTEX_INPUT_RATE_VERTEX};
+        const VkVertexInputAttributeDescription attributes[] = {
+            {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(assets::Vertex, position)},
+            {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(assets::Vertex, normal)},
+            {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(assets::Vertex, uv)}};
+        const VkPipelineDepthStencilStateCreateInfo depth{
+            .sType            = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+            .depthTestEnable  = VK_TRUE,
+            .depthWriteEnable = VK_TRUE,
+            .depthCompareOp   = VK_COMPARE_OP_LESS};
         const VkPipelineVertexInputStateCreateInfo vertexInput{
             .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+            .vertexBindingDescriptionCount   = scene ? 1u : 0u,
+            .pVertexBindingDescriptions      = &binding,
+            .vertexAttributeDescriptionCount = scene ? 3u : 0u,
+            .pVertexAttributeDescriptions    = attributes,
         };
 
         const VkPipelineInputAssemblyStateCreateInfo inputAssembly{
@@ -436,9 +471,13 @@ struct VulkanState {
             .pDynamicStates    = dynamicStates.data(),
         };
 
-        // Describes resources shaders can access (uniforms, textures). None yet.
+        const VkPushConstantRange object{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(gpu::Object)};
         const VkPipelineLayoutCreateInfo layoutInfo{
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount         = scene ? 1u : 0u,
+            .pSetLayouts            = &resources.layout,
+            .pushConstantRangeCount = scene ? 1u : 0u,
+            .pPushConstantRanges    = &object,
         };
         VK_TRY(vkCreatePipelineLayout(device, &layoutInfo, nullptr, &pipelineLayout));
 
@@ -447,6 +486,7 @@ struct VulkanState {
             .sType                   = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
             .colorAttachmentCount    = 1,
             .pColorAttachmentFormats = &swapchainFormat,
+            .depthAttachmentFormat   = scene ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_UNDEFINED,
         };
 
         const VkGraphicsPipelineCreateInfo createInfo{
@@ -459,6 +499,7 @@ struct VulkanState {
             .pViewportState      = &viewportState,
             .pRasterizationState = &rasterizer,
             .pMultisampleState   = &multisampling,
+            .pDepthStencilState  = scene ? &depth : nullptr,
             .pColorBlendState    = &colorBlending,
             .pDynamicState       = &dynamicState,
             .layout              = pipelineLayout,
@@ -514,23 +555,66 @@ struct VulkanState {
         return VK_SUCCESS;
     }
 
-    // Drawing a frame
-    // wait for last frame -> acquire image -> record commands -> submit -> present
+    // Resize only affects swapchain-dependent resources. Mesh and texture handles stay valid.
     // -----------------------------------------------------------------------------------------
-    VkResult drawFrame() {
+    void releaseTargets() {
+        vkDestroyFence(device, inFlight, nullptr);
+        for (VkSemaphore semaphore : renderFinished)
+            vkDestroySemaphore(device, semaphore, nullptr);
+        vkDestroySemaphore(device, imageAvailable, nullptr);
+
+        vkDestroyPipeline(device, pipeline, nullptr);
+        vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
+        for (VkImageView view : swapchainImageViews)
+            vkDestroyImageView(device, view, nullptr);
+        vkDestroySwapchainKHR(device, swapchain,
+                              nullptr);  // owns the images; don't destroy them
+
+        resources.depth.reset();
+        swapchainImageViews.clear();
+        renderFinished.clear();
+        swapchain      = {};
+        pipeline       = {};
+        pipelineLayout = {};
+        inFlight       = {};
+        imageAvailable = {};
+    }
+
+    VkResult rebuild() {
+        VK_TRY(vkDeviceWaitIdle(device));
+        releaseTargets();
+        VK_TRY(createSwapchain());
+        VK_TRY(createGraphicsPipeline());
+        return createSyncObjects();
+    }
+
+    VkResult drawFrame(const engine::Camera& camera = {}, std::span<const engine::Draw> draws = {},
+                       engine::PointLight light = {}) {
+        int width, height;
+        platform::framebuffer_size(window, width, height);
+        if (width <= 0 || height <= 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            return VK_SUCCESS;
+        }
+        if (width != int(swapchainExtent.width) || height != int(swapchainExtent.height))
+            VK_TRY(rebuild());
         // Wait until the GPU is done with the previous frame's command buffer
         VK_TRY(
             vkWaitForFences(device, 1, &inFlight, VK_TRUE, std::numeric_limits<uint64_t>::max()));
 
         // Borrow an image; imageAvailable is signaled once it's actually free to draw into.
-        // SUBOPTIMAL still works; a resizable window would recreate the swapchain here.
+
         uint32_t imageIndex = 0;
         const VkResult acquired =
             vkAcquireNextImageKHR(device, swapchain, std::numeric_limits<uint64_t>::max(),
                                   imageAvailable, VK_NULL_HANDLE, &imageIndex);
+        if (acquired == VK_ERROR_OUT_OF_DATE_KHR) return rebuild();
         if (acquired != VK_SUBOPTIMAL_KHR) VK_TRY(acquired);
 
-        VK_TRY(recordCommandBuffer(imageIndex));
+        if (scene)
+            VK_TRY(resources.updateCamera(
+                camera, float(swapchainExtent.width) / swapchainExtent.height, light));
+        VK_TRY(recordCommandBuffer(imageIndex, draws));
 
         // Submit: wait for the image before writing color, signal when rendering is done,
         // and signal the fence so the CPU knows when this command buffer is free again
@@ -570,11 +654,13 @@ struct VulkanState {
             .pImageIndices      = &imageIndex,
         };
         const VkResult presented = vkQueuePresentKHR(queue, &presentInfo);
-        if (presented != VK_SUBOPTIMAL_KHR) VK_TRY(presented);
-        return VK_SUCCESS;
+        if (presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR)
+            return rebuild();
+        if (presented == VK_SUCCESS && acquired == VK_SUBOPTIMAL_KHR) return rebuild();
+        return presented;
     }
 
-    VkResult recordCommandBuffer(uint32_t imageIndex) {
+    VkResult recordCommandBuffer(uint32_t imageIndex, std::span<const engine::Draw> draws) {
         VK_TRY(vkResetCommandBuffer(commandBuffer, 0));
         const VkCommandBufferBeginInfo beginInfo{
             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -591,6 +677,22 @@ struct VulkanState {
                         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
 
+        if (scene)
+            transitionImage(commandBuffer, resources.depth.handle, VK_IMAGE_LAYOUT_UNDEFINED,
+                            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_NONE, 0,
+                            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                                VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                            VK_IMAGE_ASPECT_DEPTH_BIT);
+        const VkRenderingAttachmentInfo depthAttachment{
+            .sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView   = resources.depth.view,
+            .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .loadOp      = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp     = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .clearValue  = {.depthStencil = {1, 0}}};
         const VkRenderingAttachmentInfo colorAttachment{
             .sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
             .imageView   = swapchainImageViews[imageIndex],
@@ -605,6 +707,7 @@ struct VulkanState {
             .layerCount           = 1,
             .colorAttachmentCount = 1,
             .pColorAttachments    = &colorAttachment,
+            .pDepthAttachment     = scene ? &depthAttachment : nullptr,
         };
 
         vkCmdBeginRendering(commandBuffer, &renderingInfo);
@@ -622,7 +725,12 @@ struct VulkanState {
         vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
         vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
 
-        vkCmdDraw(commandBuffer, 3, 1, 0, 0);  // 3 vertices, 1 instance
+        if (scene) {
+            for (const auto& item : draws)
+                resources.draw(pipelineLayout, item);
+        } else {
+            vkCmdDraw(commandBuffer, 3, 1, 0, 0);
+        }
         vkCmdEndRendering(commandBuffer);
 
         // COLOR_ATTACHMENT -> PRESENT_SRC: the layout the presentation engine expects
@@ -638,17 +746,9 @@ struct VulkanState {
     ~VulkanState() {
         if (device) {
             vkDeviceWaitIdle(device);
-            vkDestroyFence(device, inFlight, nullptr);
-            for (VkSemaphore semaphore : renderFinished)
-                vkDestroySemaphore(device, semaphore, nullptr);
-            vkDestroySemaphore(device, imageAvailable, nullptr);
-            vkDestroyCommandPool(device, commandPool, nullptr);  // frees its command buffers too
-            vkDestroyPipeline(device, pipeline, nullptr);
-            vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
-            for (VkImageView view : swapchainImageViews)
-                vkDestroyImageView(device, view, nullptr);
-            vkDestroySwapchainKHR(device, swapchain,
-                                  nullptr);  // owns the images; don't destroy them
+            releaseTargets();
+            vkDestroyCommandPool(device, commandPool, nullptr);
+            resources.clear();
             vkDestroyDevice(device, nullptr);
         }
         if (surface) vkDestroySurfaceKHR(instance, surface, nullptr);
@@ -679,3 +779,64 @@ VkResult renderer_draw_frame(Renderer& renderer) {
 void renderer_shutdown(Renderer& renderer) {
     renderer.state.reset();
 }
+
+namespace engine {
+struct Engine::Impl {
+    platform::Window* window = nullptr;
+    std::unique_ptr<VulkanState> state;
+    ~Impl() {
+        state.reset();
+        if (window) platform::destroy_window(window);
+    }
+};
+Engine::Engine()  = default;
+Engine::~Engine() = default;
+bool Engine::open(int width, int height, const char* title) {
+    if (impl || width <= 0 || height <= 0 || !title) return false;
+    auto next    = std::make_unique<Impl>();
+    next->window = platform::create_window(width, height, title);
+    if (!next->window) return false;
+    next->state         = std::make_unique<VulkanState>();
+    next->state->window = next->window;
+    next->state->scene  = true;
+    const auto result   = next->state->init();
+    if (result != VK_SUCCESS) {
+        std::cerr << "Renderer initialization failed (" << result << ")\n";
+        return false;
+    }
+    impl = std::move(next);
+    return true;
+}
+bool Engine::poll(Input& input) {
+    if (!impl) return false;
+    platform::poll_events(impl->window, &input);
+    return !platform::should_close(impl->window);
+}
+Mesh Engine::load_mesh(const char* path) {
+    assets::Geometry geometry;
+    if (!impl || !path || !assets::load_mesh(path, geometry)) return {};
+    auto& resources = impl->state->resources;
+    if (resources.upload(geometry) != VK_SUCCESS) return {};
+    return {static_cast<uint32_t>(resources.meshes.size())};
+}
+Texture Engine::load_texture(const char* path) {
+    platform::Pixels image;
+    if (!impl || !path || !platform::load_image(path, image)) return {};
+    auto& resources = impl->state->resources;
+    if (resources.upload(image) != VK_SUCCESS) return {};
+    return {static_cast<uint32_t>(resources.textures.size())};
+}
+bool Engine::render(const Camera& camera, std::span<const Draw> objects, PointLight light) {
+    if (!impl) return false;
+    const auto& r = impl->state->resources;
+    for (const auto& item : objects) {
+        if (!item.mesh.id || item.mesh.id > r.meshes.size() || !item.material.texture.id ||
+            item.material.texture.id > r.textures.size() || !item.scale.x || !item.scale.y ||
+            !item.scale.z)
+            return false;
+    }
+    const auto result = impl->state->drawFrame(camera, objects, light);
+    if (result != VK_SUCCESS) std::cerr << "Draw failed (" << result << ")\n";
+    return result == VK_SUCCESS;
+}
+}  // namespace engine

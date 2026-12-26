@@ -34,8 +34,8 @@ bool checkEffects() {
         EffectProgram{{}, EFFECT_DIR "swap.frag.spv"},
     };
     if (!app.open(320, 240, "Application effects", programs)) return false;
-    // Three built-in passes plus one new surface and one new resolve.
-    if (app.stats().pipelines_created != 5) return false;
+    // Three built-in passes and instance culling plus one new surface and one new resolve.
+    if (app.stats().pipelines_created != 6) return false;
     Draw cube{app.load_mesh(ASSET_DIR "block.gltf"),
               {app.load_texture(ASSET_DIR "tile.png")},
               {0, 0, -3}};

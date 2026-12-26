@@ -51,7 +51,13 @@ inline std::optional<double> timestamp_ms(uint64_t begin, uint64_t end, unsigned
     return double((end - begin) & mask) * period_ns / 1e6;
 }
 
+struct InstanceStats {
+    uint32_t supplied = 0, visible = 0, detailed = 0, draws = 0;
+    uint64_t buffer_bytes = 0;
+};
 struct Frame {
+    double instances_ms = 0;
+    std::optional<InstanceStats> previous_instances;
     double fence_ms = 0, acquire_ms = 0, record_ms = 0, submit_ms = 0, present_ms = 0;
     std::optional<double> previous_gpu_ms;
 };

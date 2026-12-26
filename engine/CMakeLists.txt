@@ -12,6 +12,11 @@ add_library(engine_simulation STATIC simulation/collision.cpp)
 target_include_directories(engine_simulation PUBLIC simulation/include)
 target_compile_features(engine_simulation PUBLIC cxx_std_20)
 
+# Public scene descriptions have no window or GPU dependency.
+add_library(engine_scene INTERFACE)
+target_include_directories(engine_scene INTERFACE renderer/include)
+target_link_libraries(engine_scene INTERFACE engine_input engine_math engine_profiling)
+
 if(NOT ENGINE_BUILD_GRAPHICS)
     return()
 endif()

@@ -3,7 +3,7 @@ layout(set=0,binding=0) uniform Frame {
     vec4 eye, lightPosition, intensity;
     vec4 sun;       // direction to source, environment gain
     vec4 radiance;  // sun radiance, exposure
-    vec4 options;   // x enables shadows
+    vec4 options;   // shadows enabled, half-width, depth range
     vec4 effectParams[8]; // application parameters shared by both fragment stages
 };
 
@@ -13,7 +13,7 @@ vec3 lightSpace(vec3 p) {
     vec3 x=normalize(cross(abs(z.y)>.99?vec3(0,0,1):vec3(0,1,0),z));
     vec3 y=cross(z,x);
     p-=vec3(0,2,0);
-    return vec3(dot(p,x)/13.,dot(p,y)/13.,.5-dot(p,z)/48.);
+    return vec3(dot(p,x)/options.y,dot(p,y)/options.y,.5-dot(p,z)/options.z);
 }
 
 layout(set=0,binding=2) uniform sampler2D sky;

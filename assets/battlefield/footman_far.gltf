@@ -1,0 +1,173 @@
+{
+  "asset": {
+    "version": "2.0"
+  },
+  "scene": 0,
+  "scenes": [
+    {
+      "nodes": [
+        0,
+        1
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "mesh": 0,
+      "skin": 0
+    },
+    {
+      "name": "torso",
+      "children": [
+        2,
+        3,
+        5,
+        7,
+        9
+      ]
+    },
+    {
+      "name": "helmet"
+    },
+    {
+      "name": "left arm",
+      "children": [
+        4
+      ]
+    },
+    {
+      "name": "shield"
+    },
+    {
+      "name": "right arm",
+      "children": [
+        6
+      ]
+    },
+    {
+      "name": "sword"
+    },
+    {
+      "name": "left thigh",
+      "children": [
+        8
+      ]
+    },
+    {
+      "name": "left boot"
+    },
+    {
+      "name": "right thigh",
+      "children": [
+        10
+      ]
+    },
+    {
+      "name": "right boot"
+    }
+  ],
+  "skins": [
+    {
+      "skeleton": 1,
+      "joints": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10
+      ]
+    }
+  ],
+  "meshes": [
+    {
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TEXCOORD_0": 2,
+            "JOINTS_0": 3,
+            "WEIGHTS_0": 4
+          },
+          "indices": 5
+        }
+      ]
+    }
+  ],
+  "buffers": [
+    {
+      "uri": "footman_far.bin",
+      "byteLength": 8856
+    }
+  ],
+  "bufferViews": [
+    {
+      "buffer": 0,
+      "byteLength": 7956,
+      "byteStride": 52
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 7956,
+      "byteLength": 900
+    }
+  ],
+  "accessors": [
+    {
+      "bufferView": 0,
+      "byteOffset": 0,
+      "componentType": 5126,
+      "count": 153,
+      "type": "VEC3",
+      "min": [
+        -0.375,
+        0.0050000000000000044,
+        -0.19
+      ],
+      "max": [
+        0.38,
+        1.9,
+        0.29
+      ]
+    },
+    {
+      "bufferView": 0,
+      "byteOffset": 12,
+      "componentType": 5126,
+      "count": 153,
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 0,
+      "byteOffset": 24,
+      "componentType": 5126,
+      "count": 153,
+      "type": "VEC2"
+    },
+    {
+      "bufferView": 0,
+      "byteOffset": 32,
+      "componentType": 5121,
+      "count": 153,
+      "type": "VEC4"
+    },
+    {
+      "bufferView": 0,
+      "byteOffset": 36,
+      "componentType": 5126,
+      "count": 153,
+      "type": "VEC4"
+    },
+    {
+      "bufferView": 1,
+      "componentType": 5125,
+      "count": 225,
+      "type": "SCALAR"
+    }
+  ]
+}

@@ -1,0 +1,50 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define CULL_STAGE
+#include "instances.glsl"
+layout(local_size_x=64) in;
+struct Command {
+    uint indexCount, instanceCount, firstIndex;
+    int vertexOffset;
+    uint firstInstance, base;
+};
+layout(std430,set=0,binding=3) buffer Arguments { Command commands[]; };
+// One vec4 per model, followed by two per XY occluder.
+layout(std430,set=0,binding=4) readonly buffer Bounds { vec4 bounds[]; };
+layout(push_constant) uniform View {
+    vec4 planes[6];
+    vec4 eye;
+    uvec4 counts;
+};
+
+bool hidden(vec3 center, float radius, uint offset) {
+    vec4 rect = bounds[offset];
+    float z = bounds[offset+1].x, dz = z-eye.z;
+    if (dz == 0. || (center.z-z)*sign(dz) <= radius) return false;
+    // Project both Z faces of the enclosing box onto the occluder plane.
+    // Every corner must lie strictly inside the same opaque rectangle.
+    for (int side=-1; side<=1; side+=2) {
+        float t = dz/(center.z+float(side)*radius-eye.z);
+        vec2 p = eye.xy + (center.xy-eye.xy)*t;
+        if (any(lessThanEqual(p-radius*t,rect.xy)) ||
+            any(greaterThanEqual(p+radius*t,rect.zw))) return false;
+    }
+    return true;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= counts.x) return;
+    Instance inst = instances[i];
+    vec3 spec = bounds[inst.model].xyz;
+    vec3 center = inst.position + vec3(0,spec.x*inst.scale,0);
+    float radius = spec.y*inst.scale;
+    for (int j=0; j<6; ++j)
+        if (dot(planes[j],vec4(center,1)) < -radius) return;
+    for (uint j=0;j<counts.z;++j)
+        if (hidden(center,radius,counts.y+2*j)) return;
+    vec3 d = center-eye.xyz;
+    uint slot = inst.model*2 + uint(dot(d,d) >= spec.z);
+    uint dest = atomicAdd(commands[slot].instanceCount,1);
+    indices[commands[slot].base+dest] = i;
+}

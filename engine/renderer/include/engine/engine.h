@@ -11,6 +11,7 @@
 #include "engine/input.h"
 #include "engine/math.h"
 #include "engine/profile.h"
+#include "engine/visibility.h"
 
 namespace engine {
 
@@ -35,6 +36,7 @@ struct Lighting {
     bool shadows = true;
     EffectId effect{};
     EffectParameters parameters{};
+    float shadow_extent = 13;  // world units on each side of the shadow map center
 };
 struct PointLight {
     Vec3 position;
@@ -68,6 +70,28 @@ struct Draw {
     float yaw = 0;
 };
 
+// Instances reference shared mesh/material pairs and frames of one joint palette.
+struct Instance {
+    Vec3 position;
+    float yaw      = 0;
+    uint32_t model = 0, pose = 0;
+    float scale       = 1;
+    uint32_t reserved = 0;
+};
+struct InstanceModel {
+    Draw near_mesh, far_mesh;
+    float center_y, radius, lod_distance;
+};
+enum class Submission { Individual, Instanced, Indirect, GpuCull, GpuOcclusion };
+struct InstanceScene {
+    std::span<const InstanceModel> models{};
+    std::span<const Instance> instances{};
+    std::span<const Mat4> poses{};  // pose-major skinning matrices, rigid joint per vertex
+    uint32_t joints       = 0;      // zero disables skinning
+    Submission submission = Submission::Instanced;
+    std::span<const Occluder> occluders{};
+};
+
 // Owns the window and its GPU resources. Handles are local to this instance.
 class Engine {
 public:
@@ -90,7 +114,8 @@ public:
     [[nodiscard]] bool release_assets();
     [[nodiscard]] bool render(const Camera& camera, std::span<const Draw> objects,
                               PointLight light = {}, Lighting lighting = {},
-                              const char* capture_png = nullptr);
+                              const char* capture_png        = nullptr,
+                              const InstanceScene& instances = {});
 
 private:
     struct Impl;

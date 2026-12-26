@@ -38,16 +38,30 @@ A C++20 renderer for macOS using Vulkan 1.3 through MoltenVK. Install CMake 3.24
 ```sh
 cmake -S . -B build -DENGINE_BUILD_GRAPHICS=ON
 cmake --build build -j
-./build/windward
+./build/battlefield
 ```
 
-Windward Gate opens a stylized low-poly castle courtyard. Press **T** to compare toon and PBR, and **O** to toggle toon outlines. See the [Windward Gate study](research/TOON.md) for matched captures and timings.
+**Breach** opens a 2,048-soldier replay at the castle gate. Press **Space** to pause while moving the camera, **T** to compare toon and PBR, and **O** to toggle outlines. Run `./build/battlefield --players 8192 --camera overview` to see the full battlefield. Add `--fps 30` to cap the viewer while the recording stays at 60 ticks per second.
+
+![The two armies converging at the breach](research/results/battlefield-m5/gate.png)
+
+Record inputs with the headless runner and view the same encounter from either camera. The viewer verifies the checksum at every tick before opening the window. See the [crowd scaling curve and draw comparisons](research/BATTLEFIELD.md) for measurements and reproduction instructions.
+
+```sh
+./build/breach --players 8192 --ticks 720 --seed 2026 --record build/army.trace
+./build/battlefield --replay build/army.trace --time 2.5
+./build/battlefield --replay build/army.trace --camera overview --time 2.5 --capture build/army.png
+```
+
+### Other scenes
+
+Run `./build/windward` for a stylized low-poly castle courtyard. Press **T** to compare toon and PBR, and **O** to toggle toon outlines. See the [Windward Gate study](research/TOON.md) for matched captures and timings.
 
 Run `./build/zine` for **Breakers**, a punk collage version of the courtyard. Press **Space** to freeze the guards and ink while flying the camera, **T** to compare with toon shading and **O** to toggle the outlines and cut-paper edges. The shields, jackets, helmets, axes and crests update at 4, 6, 8, 10 and 12 Hz respectively. Capture one second of poses with `./build/zine --capture build/poses`. Regenerate the five original guard meshes with `python3 tools/zine.py`.
 
 Run `./build/gatehouse` to see physically based shading on a medieval courtyard and five reference spheres. See the [material comparisons and frame costs](research/PBR.md). Run `./build/playground` for the animated observatory.
 
-The four scene demos share [controls and camera settings](apps/sandbox/controls.h). Move with WASD, hold Shift for speed, drag the left mouse button to look around, and use Q/E to descend or ascend. The camera can fly through objects. Escape exits each demo, including the minimal `./build/triangle` example. See [how to rebind a key or mouse button](engine/input/README.md) for per-demo overrides.
+The scene demos share [controls and camera settings](apps/sandbox/controls.h). Move with WASD, hold Shift for speed, drag the left mouse button to look around, and use Q/E to descend or ascend. The camera can fly through objects. Escape exits each demo, including the minimal `./build/triangle` example. See [how to rebind a key or mouse button](engine/input/README.md) for per-demo overrides.
 
 Run `ctest --test-dir build --output-on-failure` with a desktop session and Metal access to exercise both rendering paths, keyboard focus, resizes, glTF material import and resource cleanup.
 
@@ -74,4 +88,4 @@ Start in [apps/sandbox/playground.cpp](apps/sandbox/playground.cpp). The [public
 - [engine_input](engine/input/README.md) exposes physical keys, button drags and signed axes. Applications map these to actions. The camera controller takes movement and look values without depending on a window.
 - [siege_simulation](games/siege/include/siege/world.h) links both libraries and owns the siege rules, spawn layout, commands and snapshots in stable player-ID order. The [sawmill](apps/headless/sawmill.cpp) links the same two engine libraries directly.
 - The playground uses the public `engine` target, which exposes input and rendering types. The renderer privately uses `engine_assets` for glTF, `engine_platform` for macOS services and Vulkan for drawing. The low-level triangle and graphics test opt into `engine_vulkan`.
-- Future apps will convert simulation snapshots to draw items. Keep timing, OS input, graphics handles and transport outside the simulation. Add modules when the roadmap gives them work to do.
+- [battlefield_playback](apps/battlefield/playback.cpp) converts verified Siege snapshots into instance data. It links `siege_simulation` and the header-only `engine_scene` target, so interpolation tests can run headlessly. The [viewer](apps/battlefield/main.cpp) owns timing, controls and graphics handles.

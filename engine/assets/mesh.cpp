@@ -52,7 +52,11 @@ static bool load(const char* path, Geometry* merged, std::vector<Primitive>* par
         const auto* tangents  = cgltf_find_accessor(&part, cgltf_attribute_type_tangent, 0);
         const auto* positions = cgltf_find_accessor(&part, cgltf_attribute_type_position, 0);
         const auto* normals   = cgltf_find_accessor(&part, cgltf_attribute_type_normal, 0);
-        const auto* uvs       = cgltf_find_accessor(&part, cgltf_attribute_type_texcoord, 0);
+        const auto* joints    = cgltf_find_accessor(&part, cgltf_attribute_type_joints, 0);
+        const auto* weights   = cgltf_find_accessor(&part, cgltf_attribute_type_weights, 0);
+        if (!!joints != !!weights || cgltf_find_accessor(&part, cgltf_attribute_type_joints, 1))
+            return false;
+        const auto* uvs = cgltf_find_accessor(&part, cgltf_attribute_type_texcoord, 0);
         if (part.type != cgltf_primitive_type_triangles || !positions || !normals || !uvs)
             return false;
         const size_t base = geometry.vertices.size();
@@ -64,6 +68,15 @@ static bool load(const char* path, Geometry* merged, std::vector<Primitive>* par
                 !cgltf_accessor_read_float(uvs, j, v.uv, 2))
                 return false;
             if (tangents && !cgltf_accessor_read_float(tangents, j, v.tangent, 4)) return false;
+            if (joints) {
+                cgltf_uint ids[4]{};
+                float w[4]{};
+                if (!cgltf_accessor_read_uint(joints, j, ids, 4) ||
+                    !cgltf_accessor_read_float(weights, j, w, 4) || w[0] != 1.f || w[1] || w[2] ||
+                    w[3])
+                    return false;
+                v.joint = ids[0];
+            }
             geometry.vertices.push_back(v);
         }
         const size_t count = part.indices ? part.indices->count : positions->count;

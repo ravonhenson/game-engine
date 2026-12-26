@@ -38,7 +38,7 @@ struct Image : Allocation {
 };
 struct Mesh {
     Buffer vertices, indices;
-    uint32_t count{};
+    uint32_t count{}, maxJoint{};
 };
 constexpr VkFormat hdrFormat  = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr uint32_t shadowSize = 2048;
@@ -51,6 +51,13 @@ struct Object {
     engine::Mat4 model;
     float tint[4];
     float parameters[4], maps[4];
+    uint32_t batch[4];
+};
+struct Batch {
+    uint32_t count = 1, base = 0, joints = 0;
+    bool enabled = false, individual = false;
+    VkBuffer indirect{};
+    VkDeviceSize offset = 0;
 };
 struct Resources {
     engine::profile::Allocations allocations;
@@ -83,7 +90,11 @@ struct Resources {
     VkResult bindTexture(const ImageSlots& slots);
     VkResult updateCamera(const engine::Camera& camera, float aspect, engine::PointLight light,
                           const engine::Lighting& lighting);
-    void draw(VkPipelineLayout pipelineLayout, const engine::Draw& object);
+    const Mesh& mesh(engine::Mesh handle) const { return *meshes[handle.id - 1]; }
+    VkResult makeStream(Buffer& buffer, VkDeviceSize bytes, VkBufferUsageFlags extra) {
+        return makeBuffer(buffer, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | extra, true);
+    }
+    void draw(VkPipelineLayout pipelineLayout, const engine::Draw& object, Batch batch = {});
 
 private:
     static constexpr uint32_t capacity = 128;

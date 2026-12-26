@@ -1,12 +1,14 @@
 #include <charconv>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 
 #include "pacing.h"
 #include "siege/breach.h"
+#include "siege/replay.h"
 
 namespace {
 using namespace siege;
@@ -55,12 +57,13 @@ bool parse(int argc, char** argv, Options& opt) {
 int run(Options opt) {
     std::ifstream in;
     std::ofstream out;
+    std::optional<Replay> replay;
     if (!opt.replay.empty()) {
         in.open(opt.replay);
-        std::string magic, count, length, seed;
-        if (!(in >> magic >> count >> length >> seed) || magic != "BREACH1" ||
-            !number(count, opt.players) || !number(length, opt.ticks) || !number(seed, opt.seed))
-            throw std::runtime_error("invalid replay header or unreadable file");
+        replay.emplace(in);
+        opt.players = replay->players();
+        opt.ticks   = replay->ticks();
+        opt.seed    = replay->seed();
     }
     if (!opt.ticks || !opt.players || opt.players > max_players)
         throw std::runtime_error("expected positive ticks and 1..8192 players");
@@ -72,40 +75,25 @@ int run(Options opt) {
 
     World world(opt.players);
     Breach agents(opt.seed);
-    std::vector<Movement> decoded(opt.players);
     std::string codes(opt.players, '0');
     std::uint64_t checksum = 0;
     TickPacer<tick_rate> pacer;
     while (world.tick() < opt.ticks) {
-        std::span<const Movement> inputs;
-        std::uint64_t expected = 0, index = world.tick() + 1;
-        if (in.is_open()) {
-            std::uint64_t recorded;
-            in.width(opt.players + 1);
-            if (!(in >> codes >> recorded >> expected) || codes.size() != opt.players ||
-                recorded != index)
-                throw std::runtime_error("invalid replay at tick " + std::to_string(index));
-            for (unsigned i = 0; i < opt.players; ++i) {
-                int code = codes[i] - '0';
-                if (code < 0 || code > 8) throw std::runtime_error("invalid movement code");
-                decoded[i] = {i + 1, code % 3 - 1, code / 3 - 1};
-            }
-            inputs = decoded;
-        } else
-            inputs = agents.commands(world);
+        const auto index = world.tick() + 1;
         if (opt.paced) pacer.wait(index);
+        if (replay) {
+            checksum = replay->advance(world);
+            continue;
+        }
+        const auto inputs = agents.commands(world);
         if (!world.step(inputs)) throw std::runtime_error("rejected tick input");
         checksum = world.checksum();
-        if (in.is_open() && checksum != expected)
-            throw std::runtime_error("checksum mismatch at tick " + std::to_string(index));
         if (out.is_open()) {
             for (auto m : inputs)
                 codes[m.id - 1] = char('0' + m.dx + 1 + 3 * (m.dz + 1));
             out << codes << ' ' << index << ' ' << checksum << '\n';
         }
     }
-    if (in.is_open() && (!(in >> std::ws).eof() || in.bad()))
-        throw std::runtime_error("trailing replay data");
     if (out.is_open()) out.close();
     std::cout << (in.is_open() ? "verified" : "simulated") << " players=" << opt.players
               << " ticks=" << world.tick() << " hz=" << tick_rate << " seed=" << opt.seed

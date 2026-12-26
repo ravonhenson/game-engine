@@ -6,6 +6,7 @@
 namespace assets {
 struct Vertex {
     float position[3], normal[3], uv[2], tangent[4];
+    uint32_t joint = 0;
 };
 struct Geometry {
     std::vector<Vertex> vertices;

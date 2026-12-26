@@ -44,6 +44,10 @@ if(ENGINE_BUILD_GRAPHICS)
     add_subdirectory(apps/sandbox)
 endif()
 
+if(BUILD_SIEGE)
+    add_subdirectory(apps/battlefield)
+endif()
+
 if(BUILD_TESTING)
     add_subdirectory(tests)
 endif()

@@ -14,7 +14,7 @@ struct FrameUniforms {
     engine::EffectParameters parameters;
 };
 static_assert(offsetof(FrameUniforms, parameters) == 160 && sizeof(FrameUniforms) == 288);
-static_assert(sizeof(Object) == 112);
+static_assert(sizeof(Object) == 128);
 
 #define VK_TRY(call)                             \
     do {                                         \
@@ -228,8 +228,10 @@ VkResult Resources::finishUpload() {
     return vkQueueWaitIdle(queue);
 }
 VkResult Resources::upload(const assets::Geometry& geometry) {
-    auto mesh     = std::make_unique<Mesh>();
-    mesh->count   = geometry.indices.size();
+    auto mesh   = std::make_unique<Mesh>();
+    mesh->count = geometry.indices.size();
+    for (const auto& v : geometry.vertices)
+        mesh->maxJoint = std::max(mesh->maxJoint, v.joint);
     const auto vb = geometry.vertices.size() * sizeof(assets::Vertex);
     const auto ib = geometry.indices.size() * sizeof(uint32_t);
     Buffer vertices, indices;
@@ -337,11 +339,12 @@ VkResult Resources::updateCamera(const engine::Camera& eye, float aspect, engine
                                lighting.sun_direction.z, lighting.environment},
                               {lighting.sun_radiance.x, lighting.sun_radiance.y,
                                lighting.sun_radiance.z, lighting.exposure},
-                              {lighting.shadows ? 1.f : 0.f, 0, 0, 0},
+                              {lighting.shadows ? 1.f : 0.f, lighting.shadow_extent,
+                               lighting.shadow_extent * (48.f / 13.f), 0},
                               lighting.parameters};
     return camera.write(&frame, sizeof(frame));
 }
-void Resources::draw(VkPipelineLayout pipelineLayout, const engine::Draw& item) {
+void Resources::draw(VkPipelineLayout pipelineLayout, const engine::Draw& item, Batch batch) {
     const auto& mesh    = *meshes[item.mesh.id - 1];
     const auto& mat     = item.material;
     const auto& texture = textures[mat.texture.id - 1];
@@ -349,13 +352,21 @@ void Resources::draw(VkPipelineLayout pipelineLayout, const engine::Draw& item) 
                         {mat.tint.x, mat.tint.y, mat.tint.z, mat.emission},
                         {mat.tiling, mat.metallic, mat.roughness, mat.occlusion_strength},
                         {texture.hasNormal ? mat.normal_scale : 0.f, mat.parameters.x,
-                         mat.parameters.y, mat.parameters.z}};
+                         mat.parameters.y, mat.parameters.z},
+                        {batch.enabled, batch.base, batch.joints, 0}};
     VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &mesh.vertices.handle, &offset);
     vkCmdBindIndexBuffer(cmd, mesh.indices.handle, 0, VK_INDEX_TYPE_UINT32);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 1, 1,
                             &texture.set, 0, nullptr);
     vkCmdPushConstants(cmd, pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(object), &object);
-    vkCmdDrawIndexed(cmd, mesh.count, 1, 0, 0, 0);
+    if (batch.indirect)
+        vkCmdDrawIndexedIndirect(cmd, batch.indirect, batch.offset, 1,
+                                 sizeof(VkDrawIndexedIndirectCommand));
+    else if (batch.individual) {
+        for (uint32_t i = 0; i < batch.count; ++i)
+            vkCmdDrawIndexed(cmd, mesh.count, 1, 0, 0, i);
+    } else
+        vkCmdDrawIndexed(cmd, mesh.count, batch.count, 0, 0, 0);
 }
 }  // namespace gpu

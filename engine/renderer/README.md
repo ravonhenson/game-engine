@@ -62,13 +62,23 @@ For non-color data, set `EffectProgram::packed` to true and supply both stages. 
 
 Use trusted SPIR-V built for these interfaces. Pipelines are created at startup and reused across ordinary resizes and `release_assets()`. Keep the compiled files available for display format changes. Rebuild and restart after editing shaders. The API supports opaque materials and one fullscreen pass per frame. It has no runtime compiler or shader hot reload.
 
+## Instanced draws
+
+Pass an optional `InstanceScene` as the last argument to `Engine::render`. The spans must stay valid through the call. See the [battlefield viewer](../../apps/battlefield/main.cpp) for an example.
+
+- Group compatible materials and meshes into `InstanceModel` entries. Each has a near and far draw, a sphere centered at `(0, center_y, 0)` and a distance at which the far mesh takes over. Size the sphere to contain both meshes through every pose, including draw-local transforms.
+- Each `Instance` supplies position, yaw, positive uniform scale and indices into the model and pose tables. Keep the instance array intact. The renderer builds separate index lists per model and detail level. The shadow pass uses the far mesh for every caster, including off-camera objects. Set `Lighting::shadow_extent` to the desired half-width in world units.
+- For skeletal animation, supply a flat array of skinning matrices ordered by pose then joint. Each matrix maps a bind-space vertex into the posed mesh. The loader accepts rigid glTF skin attributes with one joint of weight 1 in the first slot. The application supplies the hierarchy and clips. Leave both `joints` and the matrix span empty for rigid objects without skinning.
+- `Submission::Instanced` runs frustum and distance tests on the CPU. `Individual` issues one draw per surviving object and `Indirect` submits CPU-built indirect arguments. `GpuCull` compacts indices and fills indirect counts in a compute pass. `GpuOcclusion` also tests the supplied opaque XY rectangles. Each rectangle must lie entirely inside actual opaque geometry. The renderer only rejects bounds fully behind its silhouette.
+- Enable profiling before drawing. After the next submission, `stats().frame.previous_instances` reports the preceding frame's supplied, visible and near counts, draw calls and device buffer bytes. The GPU timestamp pair has the same delay. The draw count includes scene, shadows, resolve and any indirect calls whose instance count is zero.
+
 ## Verification
 
 The [independent test](../../tests/effects.mm) uses a [flat material](../../tests/shaders/flat.frag) and a [channel swap](../../tests/shaders/swap.frag). It checks rendered pixels, invalid IDs, missing shader files and scene release. The tests require a macOS desktop with Vulkan available.
 
 ```sh
-cmake --build build --target effect_test render_smoke -j
-ctest --test-dir build -R 'effect_test|render_smoke' --output-on-failure
+cmake --build build --target effect_test render_smoke instance_test -j
+ctest --test-dir build -R 'effect_test|render_smoke|instance_test' --output-on-failure
 ```
 
 During milestone 4.5, six PBR captures matched their pre-change PNGs byte for byte on the Apple M5. Across three toon and twelve Breakers captures, the largest channel difference was 1 out of 255. At most 2,191 of 2,073,600 pixels changed in a frame. The [renderer smoke test](../../tests/render_smoke.mm) also switches between styles and checks that two resizes leave the pipeline creation count unchanged.

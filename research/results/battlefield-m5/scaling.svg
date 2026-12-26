@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="428" viewBox="0 0 960 428">
+<title>Breach crowd scaling at the 99th percentile</title>
+<rect width="960" height="428" fill="#fafbfc"/>
+<g font-family="Helvetica,Arial,sans-serif" font-size="15" fill="#26394d">
+<text x="36" y="40" font-weight="bold" font-size="24">Breach  /  Frame time at p99</text>
+<text x="36" y="66">Direct instancing   ·   Overhead view   ·   1600 × 900 px   ·   360 frames per point</text>
+<path stroke="#d6dfe6" d="M80 348H710"/>
+<text x="64" y="353" text-anchor="end">0 ms</text>
+<path stroke="#d6dfe6" d="M80 300H710"/>
+<text x="64" y="305" text-anchor="end">2 ms</text>
+<path stroke="#d6dfe6" d="M80 252H710"/>
+<text x="64" y="257" text-anchor="end">4 ms</text>
+<path stroke="#d6dfe6" d="M80 204H710"/>
+<text x="64" y="209" text-anchor="end">6 ms</text>
+<path stroke="#d6dfe6" d="M80 156H710"/>
+<text x="64" y="161" text-anchor="end">8 ms</text>
+<path stroke="#d6dfe6" d="M80 108H710"/>
+<text x="64" y="113" text-anchor="end">10 ms</text>
+<text x="80" y="374" text-anchor="middle">256</text>
+<text x="206" y="374" text-anchor="middle">512</text>
+<text x="332" y="374" text-anchor="middle">1,024</text>
+<text x="458" y="374" text-anchor="middle">2,048</text>
+<text x="584" y="374" text-anchor="middle">4,096</text>
+<text x="710" y="374" text-anchor="middle">8,192</text>
+<polyline fill="none" stroke="#26394d" stroke-width="3" points="80,139.08 206,139.13 332,138.95 458,136.56 584,138.33 710,139.30"/>
+<circle cx="80" cy="139.08" r="5" stroke="white" stroke-width="1.5" fill="#26394d"/>
+<circle cx="206" cy="139.13" r="5" stroke="white" stroke-width="1.5" fill="#26394d"/>
+<circle cx="332" cy="138.95" r="5" stroke="white" stroke-width="1.5" fill="#26394d"/>
+<circle cx="458" cy="136.56" r="5" stroke="white" stroke-width="1.5" fill="#26394d"/>
+<circle cx="584" cy="138.33" r="5" stroke="white" stroke-width="1.5" fill="#26394d"/>
+<circle cx="710" cy="139.30" r="5" stroke="white" stroke-width="1.5" fill="#26394d"/>
+<text x="732" y="144.30" fill="#26394d" font-weight="bold">Frame  8.70 ms</text>
+<polyline fill="none" stroke="#00786f" stroke-width="3" points="80,262.19 206,268.07 332,263.31 458,197.64 584,184.59 710,196.10"/>
+<circle cx="80" cy="262.19" r="5" stroke="white" stroke-width="1.5" fill="#00786f"/>
+<circle cx="206" cy="268.07" r="5" stroke="white" stroke-width="1.5" fill="#00786f"/>
+<circle cx="332" cy="263.31" r="5" stroke="white" stroke-width="1.5" fill="#00786f"/>
+<circle cx="458" cy="197.64" r="5" stroke="white" stroke-width="1.5" fill="#00786f"/>
+<circle cx="584" cy="184.59" r="5" stroke="white" stroke-width="1.5" fill="#00786f"/>
+<circle cx="710" cy="196.10" r="5" stroke="white" stroke-width="1.5" fill="#00786f"/>
+<text x="732" y="201.10" fill="#00786f" font-weight="bold">GPU  6.33 ms</text>
+<polyline fill="none" stroke="#b44727" stroke-width="3" points="80,316.94 206,316.20 332,314.60 458,315.18 584,312.53 710,307.38"/>
+<circle cx="80" cy="316.94" r="5" stroke="white" stroke-width="1.5" fill="#b44727"/>
+<circle cx="206" cy="316.20" r="5" stroke="white" stroke-width="1.5" fill="#b44727"/>
+<circle cx="332" cy="314.60" r="5" stroke="white" stroke-width="1.5" fill="#b44727"/>
+<circle cx="458" cy="315.18" r="5" stroke="white" stroke-width="1.5" fill="#b44727"/>
+<circle cx="584" cy="312.53" r="5" stroke="white" stroke-width="1.5" fill="#b44727"/>
+<circle cx="710" cy="307.38" r="5" stroke="white" stroke-width="1.5" fill="#b44727"/>
+<text x="732" y="312.38" fill="#b44727" font-weight="bold">CPU preparation  1.69 ms</text>
+<text x="395" y="405" text-anchor="middle">Animated soldiers in view (log₂ scale)</text></g></svg>

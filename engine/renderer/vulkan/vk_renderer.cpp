@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "vulkan/asset_cache.h"
+#include "vulkan/instancing.h"
 #include "vulkan/resources.h"
 
 namespace {
@@ -113,6 +114,7 @@ void transitionImage(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkI
 struct VulkanState {
     bool scene = false;
     gpu::Resources resources;
+    gpu::Instancing instances;
     gpu::AssetCache assets{resources};
 
     platform::Window* window = nullptr;
@@ -193,6 +195,10 @@ struct VulkanState {
             resources.queue    = queue;
             resources.cmd      = commandBuffer;
             VK_TRY(resources.init());
+            Shader cull{device};
+            VK_TRY(cull.load("cull.comp.spv"));
+            VK_TRY(instances.init(resources, cull.module));
+            ++stats.pipelines_created;
         }
         VK_TRY(createSwapchain());
         VK_TRY(createGraphicsPipeline());
@@ -301,7 +307,8 @@ struct VulkanState {
         for (uint32_t i = 0; i < families.size(); ++i) {
             VkBool32 canPresent = VK_FALSE;
             VK_TRY(vkGetPhysicalDeviceSurfaceSupportKHR(physicalDevice, i, surface, &canPresent));
-            if ((families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && canPresent) {
+            if ((families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && canPresent &&
+                (!scene || (families[i].queueFlags & VK_QUEUE_COMPUTE_BIT))) {
                 found = i;
                 break;
             }
@@ -460,6 +467,7 @@ struct VulkanState {
                                                       VK_VERTEX_INPUT_RATE_VERTEX};
         const VkVertexInputAttributeDescription attributes[] = {
             {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(assets::Vertex, position)},
+            {4, 0, VK_FORMAT_R32_UINT, offsetof(assets::Vertex, joint)},
             {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(assets::Vertex, normal)},
             {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(assets::Vertex, uv)},
             {3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(assets::Vertex, tangent)}};
@@ -472,7 +480,7 @@ struct VulkanState {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
             .vertexBindingDescriptionCount   = scene ? 1u : 0u,
             .pVertexBindingDescriptions      = &binding,
-            .vertexAttributeDescriptionCount = scene ? 4u : 0u,
+            .vertexAttributeDescriptionCount = scene ? 5u : 0u,
             .pVertexAttributeDescriptions    = attributes,
         };
 
@@ -519,10 +527,11 @@ struct VulkanState {
         };
 
         const VkPushConstantRange object{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(gpu::Object)};
-        const VkDescriptorSetLayout layouts[] = {resources.frameLayout, resources.layout};
+        const VkDescriptorSetLayout layouts[] = {resources.frameLayout, resources.layout,
+                                                 instances.layout};
         const VkPipelineLayoutCreateInfo layoutInfo{
             .sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-            .setLayoutCount         = scene ? 2u : 0u,
+            .setLayoutCount         = scene ? 3u : 0u,
             .pSetLayouts            = layouts,
             .pushConstantRangeCount = scene ? 1u : 0u,
             .pPushConstantRanges    = &object,
@@ -579,7 +588,7 @@ struct VulkanState {
         Shader shadow{device}, quad{device};
         VK_TRY(shadow.load("shadow.vert.spv"));
         stages[0].module                            = shadow.module;
-        vertexInput.vertexAttributeDescriptionCount = 1;
+        vertexInput.vertexAttributeDescriptionCount = 2;
         createInfo.stageCount                       = 1;
         colorBlending.attachmentCount = renderingInfo.colorAttachmentCount = 0;
         VK_TRY(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &createInfo, nullptr,
@@ -688,7 +697,8 @@ struct VulkanState {
     }
 
     VkResult drawFrame(const engine::Camera& camera = {}, std::span<const engine::Draw> draws = {},
-                       engine::PointLight light = {}, const char* capture = nullptr) {
+                       engine::PointLight light = {}, const char* capture = nullptr,
+                       const engine::InstanceScene& population = {}) {
         int width, height;
         platform::framebuffer_size(window, width, height);
         if (width <= 0 || height <= 0) {
@@ -711,7 +721,6 @@ struct VulkanState {
             VK_TRY(vkWaitForFences(device, 1, &inFlight, VK_TRUE, UINT64_MAX));
         }
         VK_TRY(collectTimestamps());
-
         // Borrow an image; imageAvailable is signaled once it's actually free to draw into.
 
         uint32_t imageIndex = 0;
@@ -725,9 +734,14 @@ struct VulkanState {
         if (acquired == VK_ERROR_OUT_OF_DATE_KHR) return capture ? acquired : rebuild();
         if (acquired != VK_SUBOPTIMAL_KHR) VK_TRY(acquired);
 
-        if (scene)
-            VK_TRY(resources.updateCamera(
-                camera, float(swapchainExtent.width) / swapchainExtent.height, light, lighting));
+        if (scene) {
+            const float aspect = float(swapchainExtent.width) / swapchainExtent.height;
+            VK_TRY(resources.updateCamera(camera, aspect, light, lighting));
+            engine::profile::Scope timer(profiling, stats.frame.instances_ms);
+            if (profiling) VK_TRY(instances.collect(device, stats.frame));
+            VK_TRY(instances.prepare(resources, population, camera, aspect, lighting.shadows,
+                                     uint32_t(draws.size())));
+        }
         {
             engine::profile::Scope timer(profiling, stats.frame.record_ms);
             VK_TRY(recordCommandBuffer(imageIndex, draws, readback.handle));
@@ -823,9 +837,13 @@ struct VulkanState {
         const VkViewport viewport{0, 0, float(size), float(size), 0, 1};
         vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
         vkCmdSetScissor(commandBuffer, 0, 1, &area);
-        if (lighting.shadows)
+        if (lighting.shadows) {
             for (const auto& item : draws)
                 resources.draw(pipelineLayout, item);
+            instances.draw(true, [&](const engine::Draw& item, gpu::Batch batch) {
+                resources.draw(pipelineLayout, item, batch);
+            });
+        }
         vkCmdEndRendering(commandBuffer);
         transitionImage(commandBuffer, image, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                         VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, tests,
@@ -875,6 +893,9 @@ struct VulkanState {
         if (scene) {
             vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
                                     0, 1, &resources.frameSet, 0, nullptr);
+            instances.dispatch(commandBuffer);
+            vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
+                                    2, 1, &instances.set, 0, nullptr);
             drawShadow(draws);
             transitionImage(commandBuffer, resources.hdr.handle, VK_IMAGE_LAYOUT_UNDEFINED,
                             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_NONE, 0,
@@ -939,7 +960,7 @@ struct VulkanState {
 
         if (scene) {
             VkPipeline bound{};
-            for (const auto& item : draws) {
+            auto issue = [&](const engine::Draw& item, gpu::Batch batch) {
                 const auto slot = item.material.effect.value_or(lighting.effect).slot;
                 auto surface    = effects[slot].surface;
                 if (!surface) surface = effects.front().surface;
@@ -947,8 +968,11 @@ struct VulkanState {
                     vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, surface);
                     bound = surface;
                 }
-                resources.draw(pipelineLayout, item);
-            }
+                resources.draw(pipelineLayout, item, batch);
+            };
+            for (const auto& item : draws)
+                issue(item, {});
+            instances.draw(false, issue);
         } else {
             vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
                               effects.front().surface);
@@ -992,6 +1016,7 @@ struct VulkanState {
             releasePipelines();
             releaseTargets();
             vkDestroyCommandPool(device, commandPool, nullptr);
+            instances.clear(device);
             resources.clear();
             vkDestroyDevice(device, nullptr);
         }
@@ -1090,26 +1115,49 @@ bool Engine::release_assets() {
     return impl && impl->state->assets.release();
 }
 bool Engine::render(const Camera& camera, std::span<const Draw> objects, PointLight light,
-                    Lighting lighting, const char* capture) {
+                    Lighting lighting, const char* capture, const InstanceScene& instances) {
     if (!impl) return false;
-    if (dot(lighting.sun_direction, lighting.sun_direction) < 1e-8f || lighting.exposure < 0)
+    if (dot(lighting.sun_direction, lighting.sun_direction) < 1e-8f || lighting.exposure < 0 ||
+        !(lighting.shadow_extent > 0))
         return false;
     const auto& effects = impl->state->effects;
     if (lighting.effect.slot >= effects.size()) return false;
     const bool packed = effects[lighting.effect.slot].program.packed;
-    for (const auto& item : objects) {
+    auto valid        = [&](const Draw& item) {
         // A packed frame and its resolve must agree on the meaning of every pixel.
         if (const auto selected = item.material.effect) {
             if (packed || selected->slot >= effects.size() ||
                 effects[selected->slot].program.packed)
                 return false;
         }
-        if (!impl->state->assets.owns(item.mesh, item.material.texture) || !item.scale.x ||
-            !item.scale.y || !item.scale.z)
+        return impl->state->assets.owns(item.mesh, item.material.texture) && item.scale.x &&
+               item.scale.y && item.scale.z;
+    };
+    for (const auto& item : objects)
+        if (!valid(item)) return false;
+    if (!instances.instances.empty()) {
+        // Bound all indexing before touching GPU memory or acquiring a swapchain image.
+        if (instances.instances.size() > 65535u * 64 || instances.models.size() > 65535 ||
+            instances.occluders.size() > 65535 || instances.poses.size() > (1u << 21) ||
+            (instances.joints == 0) != instances.poses.empty() ||
+            (instances.joints && instances.poses.size() % instances.joints))
             return false;
+        for (const auto& model : instances.models) {
+            if (!(model.radius > 0) || !(model.lod_distance >= 0)) return false;
+            for (const Draw* item : {&model.near_mesh, &model.far_mesh}) {
+                if (!valid(*item)) return false;
+                if (instances.joints &&
+                    impl->state->resources.mesh(item->mesh).maxJoint >= instances.joints)
+                    return false;
+            }
+        }
+        const size_t poses = instances.joints ? instances.poses.size() / instances.joints : 1;
+        for (const auto& inst : instances.instances)
+            if (inst.model >= instances.models.size() || inst.pose >= poses || !(inst.scale > 0))
+                return false;
     }
     impl->state->lighting = lighting;
-    const auto result     = impl->state->drawFrame(camera, objects, light, capture);
+    const auto result     = impl->state->drawFrame(camera, objects, light, capture, instances);
     if (result != VK_SUCCESS) std::cerr << "Draw failed (" << result << ")\n";
     return result == VK_SUCCESS;
 }

@@ -85,11 +85,11 @@ The siege is the first demo for an engine shared by our games. Review each chang
 
 ### 5. Instanced battlefield rendering
 
-- [ ] Add GPU instancing, material batching, frustum culling, LOD and skeletal animation with shared crowd animation data.
-- [ ] Profile indirect draws, GPU-driven visibility and occlusion culling against the simpler baseline.
-- [ ] Render recorded simulation snapshots at independently controlled frame rates, interpolating between ticks.
+- [x] Add [GPU instancing, material batching, frustum culling and LOD](engine/renderer/README.md#instanced-draws) with shared skeletal animation.
+- [x] [Compare direct, indirect, GPU visibility and wall occlusion paths](research/BATTLEFIELD.md) against individual draws.
+- [x] [Replay verified simulation snapshots](apps/battlefield/playback.cpp) at independently controlled frame rates, interpolating between ticks.
 
-**Exit check:** Publish a crowd scaling curve targeting thousands of visible animated units, with CPU, GPU and memory breakdowns. Rendering visibility never changes network relevance.
+**Exit check passed.** The [scaling curve](research/BATTLEFIELD.md) covers 256 to 8,192 animated soldiers with CPU, GPU and memory breakdowns. With all 8,192 in the camera frustum at 1600 × 900 on an Apple M5, direct instancing took 49 draws and 8.70 ms p99 frame time. Visibility only filters render indices. Every recorded tick retains the entire population. Multiplayer latency remains a separate measurement.
 
 ### 6. Single-process authoritative networking
 

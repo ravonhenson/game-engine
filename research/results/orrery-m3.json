@@ -1,0 +1,243 @@
+{
+  "recorded_utc": "2026-12-25T22:30:51.384973+00:00",
+  "system": "macOS-26.6-arm64-arm-64bit-Mach-O",
+  "executable_sha256": "7ba619b839067c214c75d9757379610b8d214ce38d7a6bc90724f82d5d851dfb",
+  "workload": {
+    "scene": "Orrery",
+    "present": "FIFO",
+    "validation": true,
+    "animation_step_s": 0.016666666666666666,
+    "build": "Release",
+    "compiler": "AppleClang-21.0.0.21000503",
+    "gpu": "Apple M5 (MoltenVK 1.4.2)",
+    "width": 2200,
+    "height": 1440,
+    "draws": 90,
+    "warmup": 60,
+    "frames": 240,
+    "timestamp_bits": 64,
+    "period_ns": 1
+  },
+  "runs": [
+    {
+      "mode": "baseline",
+      "metrics": {
+        "frame_ms": {
+          "count": 240,
+          "mean": 8.333138,
+          "p50": 8.333708,
+          "p95": 8.514542,
+          "p99": 8.914875
+        }
+      },
+      "allocations": 24,
+      "live_allocations": 14,
+      "live_bytes": 57760656,
+      "peak_bytes": 58022800,
+      "loop_allocations": 0,
+      "diagnostics": []
+    },
+    {
+      "mode": "profile",
+      "metrics": {
+        "frame_ms": {
+          "count": 240,
+          "mean": 8.333381,
+          "p50": 8.330291,
+          "p95": 8.518125,
+          "p99": 8.591
+        },
+        "fence_ms": {
+          "count": 240,
+          "mean": 4.679917,
+          "p50": 4.645542,
+          "p95": 4.808167,
+          "p99": 5.990417
+        },
+        "acquire_ms": {
+          "count": 240,
+          "mean": 0.039629,
+          "p50": 0.0395,
+          "p95": 0.051875,
+          "p99": 0.054458
+        },
+        "record_ms": {
+          "count": 240,
+          "mean": 2.181201,
+          "p50": 2.347375,
+          "p95": 2.85125,
+          "p99": 2.916625
+        },
+        "submit_ms": {
+          "count": 240,
+          "mean": 1.282646,
+          "p50": 1.203833,
+          "p95": 2.198666,
+          "p99": 2.590458
+        },
+        "present_ms": {
+          "count": 240,
+          "mean": 0.032664,
+          "p50": 0.031125,
+          "p95": 0.044333,
+          "p99": 0.055375
+        },
+        "gpu_ms": {
+          "count": 240,
+          "mean": 4.331588,
+          "p50": 4.286208,
+          "p95": 4.446375,
+          "p99": 5.662041
+        }
+      },
+      "allocations": 24,
+      "live_allocations": 14,
+      "live_bytes": 57760656,
+      "peak_bytes": 58022800,
+      "loop_allocations": 0,
+      "diagnostics": []
+    },
+    {
+      "mode": "profile",
+      "metrics": {
+        "frame_ms": {
+          "count": 240,
+          "mean": 8.333041,
+          "p50": 8.328625,
+          "p95": 8.571,
+          "p99": 8.969584
+        },
+        "fence_ms": {
+          "count": 240,
+          "mean": 4.660459,
+          "p50": 4.640625,
+          "p95": 4.772,
+          "p99": 5.234334
+        },
+        "acquire_ms": {
+          "count": 240,
+          "mean": 0.039327,
+          "p50": 0.0395,
+          "p95": 0.051041,
+          "p99": 0.056125
+        },
+        "record_ms": {
+          "count": 240,
+          "mean": 2.216991,
+          "p50": 2.354083,
+          "p95": 2.830083,
+          "p99": 2.927417
+        },
+        "submit_ms": {
+          "count": 240,
+          "mean": 1.265855,
+          "p50": 1.157959,
+          "p95": 2.21625,
+          "p99": 2.4775
+        },
+        "present_ms": {
+          "count": 240,
+          "mean": 0.032136,
+          "p50": 0.030416,
+          "p95": 0.043959,
+          "p99": 0.051042
+        },
+        "gpu_ms": {
+          "count": 240,
+          "mean": 4.315087,
+          "p50": 4.285583,
+          "p95": 4.41475,
+          "p99": 4.897917
+        }
+      },
+      "allocations": 24,
+      "live_allocations": 14,
+      "live_bytes": 57760656,
+      "peak_bytes": 58022800,
+      "loop_allocations": 0,
+      "diagnostics": []
+    },
+    {
+      "mode": "baseline",
+      "metrics": {
+        "frame_ms": {
+          "count": 240,
+          "mean": 8.333621,
+          "p50": 8.328625,
+          "p95": 8.580709,
+          "p99": 8.784042
+        }
+      },
+      "allocations": 24,
+      "live_allocations": 14,
+      "live_bytes": 57760656,
+      "peak_bytes": 58022800,
+      "loop_allocations": 0,
+      "diagnostics": []
+    }
+  ],
+  "pooled": {
+    "baseline": {
+      "frame_ms": {
+        "count": 480,
+        "mean": 8.33338,
+        "p50": 8.332958,
+        "p95": 8.553916,
+        "p99": 8.914875
+      }
+    },
+    "profile": {
+      "frame_ms": {
+        "count": 480,
+        "mean": 8.333211,
+        "p50": 8.329083,
+        "p95": 8.552875,
+        "p99": 8.632791
+      },
+      "fence_ms": {
+        "count": 480,
+        "mean": 4.670188,
+        "p50": 4.644,
+        "p95": 4.773791,
+        "p99": 5.990417
+      },
+      "acquire_ms": {
+        "count": 480,
+        "mean": 0.039478,
+        "p50": 0.0395,
+        "p95": 0.051875,
+        "p99": 0.054583
+      },
+      "record_ms": {
+        "count": 480,
+        "mean": 2.199096,
+        "p50": 2.352166,
+        "p95": 2.836791,
+        "p99": 2.927417
+      },
+      "submit_ms": {
+        "count": 480,
+        "mean": 1.27425,
+        "p50": 1.191,
+        "p95": 2.201792,
+        "p99": 2.590458
+      },
+      "present_ms": {
+        "count": 480,
+        "mean": 0.0324,
+        "p50": 0.030916,
+        "p95": 0.044333,
+        "p99": 0.05275
+      },
+      "gpu_ms": {
+        "count": 480,
+        "mean": 4.323338,
+        "p50": 4.285833,
+        "p95": 4.445916,
+        "p99": 5.662041
+      }
+    }
+  },
+  "observed_mean_frame_delta_ms": -0.000169,
+  "observed_mean_frame_delta_pct": -0.002
+}

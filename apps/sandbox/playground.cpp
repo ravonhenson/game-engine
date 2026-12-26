@@ -1,28 +1,12 @@
-#include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <iostream>
 #include <vector>
 
 #include "benchmark.h"
 #include "engine/engine.h"
+#include "viewer.h"
 
 using namespace engine;
-
-namespace {
-void move(Camera& eye, Input input, float dt) {
-    eye.yaw += input.lookX * .004f;
-    eye.pitch = std::clamp(eye.pitch - input.lookY * .004f, -1.5f, 1.5f);
-    const float speed =
-        (input.fast ? 6.f : 2.8f) * dt / std::max(1.f, std::hypot(input.forward, input.right));
-    const auto basis = camera_basis(eye.yaw);
-    auto& p          = eye.position;
-    p                = p + (basis.right * input.right + basis.forward * input.forward) * speed;
-    p.x              = std::clamp(p.x, -5.7f, 5.7f);
-    p.z              = std::clamp(p.z, -7.7f, 7.7f);
-    p.y              = std::clamp(p.y + speed * input.up, .45f, 6.5f);
-}
-}  // namespace
 
 int main(int argc, char** argv) {
     const std::string_view mode = argc == 2 ? argv[1] : "";
@@ -100,16 +84,10 @@ int main(int argc, char** argv) {
         return app.render(eye, draws, {center, {14, 6, 1.8f}});
     };
     if (!mode.empty()) return benchmark::run(app, mode == "--profile", draws.size(), update);
-    using Clock   = profile::Clock;
-    auto previous = Clock::now();
-    float t       = 0;
-    Input input;
-    while (app.poll(input)) {
-        auto now       = Clock::now();
-        const float dt = std::min(.05f, std::chrono::duration<float>(now - previous).count());
-        previous       = now;
-        move(eye, input, dt);
-        t += dt;
+    sandbox::Viewer viewer(sandbox::observatory);
+    float t = 0;
+    while (viewer.poll(app, eye)) {
+        t += sandbox::movement_step(viewer.elapsed);
         if (!update(t)) return 1;
     }
 }

@@ -22,7 +22,8 @@ struct Pixels {
     uint32_t width = 0, height = 0;
     std::vector<uint8_t> rgba;
 };
-bool load_image(const char* path, Pixels& pixels);
+bool load_image(const char* path, Pixels& pixels, bool data = false);
+bool save_bgra(const char* path, uint32_t width, uint32_t height, void* pixels);
 bool should_close(const Window* window);
 
 // Size in pixels (accounts for Retina scaling)

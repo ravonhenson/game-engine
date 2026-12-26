@@ -1,9 +1,97 @@
 #pragma once
 
+#include <array>
+#include <bitset>
+#include <cstddef>
+#include <cstdint>
+
 namespace engine {
-struct Input {
-    float forward = 0, right = 0, up = 0;
-    float lookX = 0, lookY = 0;
-    bool fast = false;
+// Physical positions, named after the US layout. None leaves a binding unused.
+enum class Key : std::uint8_t {
+    None,
+    A,
+    B,
+    C,
+    D,
+    E,
+    F,
+    G,
+    H,
+    I,
+    J,
+    K,
+    L,
+    M,
+    N,
+    O,
+    P,
+    Q,
+    R,
+    S,
+    T,
+    U,
+    V,
+    W,
+    X,
+    Y,
+    Z,
+    Up,
+    Down,
+    Left,
+    Right,
+    Space,
+    Shift,
+    Escape,
+    Enter,
+    Tab,
+    Count
+};
+
+enum class MouseButton : std::uint8_t { Left, Right, Middle };
+struct Drag {
+    float x = 0, y = 0;
+};
+
+// One window's physical input. Press and release can both occur in a single poll.
+class Input {
+public:
+    bool held(Key key) const { return held_.test(index(key)); }
+    bool pressed(Key key) const { return pressed_.test(index(key)); }
+    bool released(Key key) const { return released_.test(index(key)); }
+    Drag drag(MouseButton button) const { return drag_.at(static_cast<std::size_t>(button)); }
+
+    void begin_frame() {
+        pressed_.reset();
+        released_.reset();
+        drag_ = {};
+    }
+    void set(Key key, bool down) {
+        if (key == Key::None || held(key) == down) return;
+        held_.set(index(key), down);
+        (down ? pressed_ : released_).set(index(key));
+    }
+    void add_drag(MouseButton button, float x, float y) {
+        auto& d = drag_.at(static_cast<std::size_t>(button));
+        d.x += x;
+        d.y += y;
+    }
+    void lose_focus() {
+        released_ |= held_;
+        held_.reset();
+        pressed_.reset();
+        drag_ = {};
+    }
+
+private:
+    static constexpr std::size_t index(Key key) { return static_cast<std::size_t>(key); }
+    std::bitset<static_cast<std::size_t>(Key::Count)> held_, pressed_, released_;
+    std::array<Drag, 3> drag_{};
+};
+
+struct AxisBinding {
+    Key positive = Key::None, negative = Key::None;
+    float read(const Input& input) const {
+        return static_cast<float>(input.held(positive) - input.held(negative));
+    }
 };
 }  // namespace engine

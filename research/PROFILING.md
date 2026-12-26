@@ -3,7 +3,7 @@
 Run from the repository root on macOS with Metal access, Python 3.9+ and the Vulkan SDK. Keep the window visible and at its original size. Avoid other GPU workloads during a comparison.
 
 ```sh
-cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DSIEGE_BUILD_GRAPHICS=ON
+cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DENGINE_BUILD_GRAPHICS=ON
 cmake --build build/release -j
 ctest --test-dir build/release --output-on-failure
 python3 tools/profile_playground.py

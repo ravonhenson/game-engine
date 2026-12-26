@@ -1,0 +1,221 @@
+{
+  "recorded_utc": "2026-12-25T22:31:17.882239+00:00",
+  "system": "macOS-26.6-arm64-arm-64bit-Mach-O",
+  "gpu": "Apple M5 (MoltenVK 1.4.2)",
+  "executable_sha256": "749fb6cf5084cd882491ea33ae9a26283d9ae9838c83879fe101f6cc67790f4c",
+  "validation": true,
+  "diagnostics": [],
+  "exposure": 1,
+  "variants": {
+    "full": {
+      "event": "run",
+      "build": "Release",
+      "compiler": "AppleClang-21.0.0.21000503",
+      "profile": true,
+      "width": 1760,
+      "height": 1100,
+      "draws": 12,
+      "warmup": 60,
+      "frames": 240,
+      "timestamp_bits": 64,
+      "period_ns": 1,
+      "allocations": 58,
+      "live_allocations": 31,
+      "live_bytes": 43162056,
+      "peak_bytes": 43333752,
+      "loop_allocations": 0,
+      "metrics": {
+        "frame_ms": {
+          "count": 240,
+          "mean": 8.333133,
+          "p50": 8.323833,
+          "p95": 8.55775,
+          "p99": 8.707959
+        },
+        "gpu_ms": {
+          "count": 240,
+          "mean": 4.071845,
+          "p50": 4.04125,
+          "p95": 4.167625,
+          "p99": 4.262417
+        },
+        "record_ms": {
+          "count": 240,
+          "mean": 0.42964,
+          "p50": 0.432,
+          "p95": 0.64025,
+          "p99": 0.669125
+        }
+      },
+      "png_sha256": "b71d74578a733e5ef04efef2bf837ad368a99b6ccdb71027a54a75c4631ffa22"
+    },
+    "matte": {
+      "event": "run",
+      "build": "Release",
+      "compiler": "AppleClang-21.0.0.21000503",
+      "profile": true,
+      "width": 1760,
+      "height": 1100,
+      "draws": 12,
+      "warmup": 60,
+      "frames": 240,
+      "timestamp_bits": 64,
+      "period_ns": 1,
+      "allocations": 59,
+      "live_allocations": 31,
+      "live_bytes": 43162056,
+      "peak_bytes": 50906056,
+      "loop_allocations": 0,
+      "metrics": {
+        "frame_ms": {
+          "count": 240,
+          "mean": 8.333593,
+          "p50": 8.323292,
+          "p95": 8.523334,
+          "p99": 8.620084
+        },
+        "gpu_ms": {
+          "count": 240,
+          "mean": 4.064852,
+          "p50": 4.0395,
+          "p95": 4.120041,
+          "p99": 4.239292
+        },
+        "record_ms": {
+          "count": 240,
+          "mean": 0.398618,
+          "p50": 0.425541,
+          "p95": 0.563417,
+          "p99": 0.58175
+        }
+      },
+      "png_sha256": "0e206a09719316998b18719f450db621a75ceef23ddcca446c39793c45d2193e"
+    },
+    "no-shadows": {
+      "event": "run",
+      "build": "Release",
+      "compiler": "AppleClang-21.0.0.21000503",
+      "profile": true,
+      "width": 1760,
+      "height": 1100,
+      "draws": 12,
+      "warmup": 60,
+      "frames": 240,
+      "timestamp_bits": 64,
+      "period_ns": 1,
+      "allocations": 60,
+      "live_allocations": 31,
+      "live_bytes": 43162056,
+      "peak_bytes": 50906056,
+      "loop_allocations": 0,
+      "metrics": {
+        "frame_ms": {
+          "count": 240,
+          "mean": 8.332,
+          "p50": 8.324291,
+          "p95": 8.509417,
+          "p99": 8.648917
+        },
+        "gpu_ms": {
+          "count": 240,
+          "mean": 3.775371,
+          "p50": 3.783584,
+          "p95": 3.83275,
+          "p99": 3.884292
+        },
+        "record_ms": {
+          "count": 240,
+          "mean": 0.331005,
+          "p50": 0.335167,
+          "p95": 0.368875,
+          "p99": 0.438875
+        }
+      },
+      "png_sha256": "b5823e1e47fa5657f5fa9a13e1a27f9d30c25f5b33b4c4b02ed0bb139e3112fc"
+    },
+    "no-environment": {
+      "event": "run",
+      "build": "Release",
+      "compiler": "AppleClang-21.0.0.21000503",
+      "profile": true,
+      "width": 1760,
+      "height": 1100,
+      "draws": 12,
+      "warmup": 60,
+      "frames": 240,
+      "timestamp_bits": 64,
+      "period_ns": 1,
+      "allocations": 61,
+      "live_allocations": 31,
+      "live_bytes": 43162056,
+      "peak_bytes": 50906056,
+      "loop_allocations": 0,
+      "metrics": {
+        "frame_ms": {
+          "count": 240,
+          "mean": 8.332783,
+          "p50": 8.331875,
+          "p95": 8.529667,
+          "p99": 8.671792
+        },
+        "gpu_ms": {
+          "count": 240,
+          "mean": 4.073022,
+          "p50": 4.055791,
+          "p95": 4.1225,
+          "p99": 4.264833
+        },
+        "record_ms": {
+          "count": 240,
+          "mean": 0.444845,
+          "p50": 0.425583,
+          "p95": 0.59325,
+          "p99": 0.65125
+        }
+      },
+      "png_sha256": "a004fc92817a43afc1502c971d36ac736d51134d83d7cd33965ca1aa507caf8c"
+    },
+    "flat-stone": {
+      "event": "run",
+      "build": "Release",
+      "compiler": "AppleClang-21.0.0.21000503",
+      "profile": true,
+      "width": 1760,
+      "height": 1100,
+      "draws": 12,
+      "warmup": 60,
+      "frames": 240,
+      "timestamp_bits": 64,
+      "period_ns": 1,
+      "allocations": 62,
+      "live_allocations": 31,
+      "live_bytes": 43162056,
+      "peak_bytes": 50906056,
+      "loop_allocations": 0,
+      "metrics": {
+        "frame_ms": {
+          "count": 240,
+          "mean": 8.332925,
+          "p50": 8.328542,
+          "p95": 8.513458,
+          "p99": 8.674209
+        },
+        "gpu_ms": {
+          "count": 240,
+          "mean": 3.732753,
+          "p50": 3.744208,
+          "p95": 3.8315,
+          "p99": 4.365292
+        },
+        "record_ms": {
+          "count": 240,
+          "mean": 0.472376,
+          "p50": 0.439083,
+          "p95": 0.573917,
+          "p99": 0.650208
+        }
+      },
+      "png_sha256": "1f0c594a61e5189895ae81c0decc0706919a99ddcb40ad2a46c0e7cad32735e9"
+    }
+  }
+}

@@ -1,30 +1,46 @@
 #version 450
-layout(binding=0) uniform Frame { mat4 viewProjection; vec4 eye; vec4 lightPosition; vec4 intensity; };
-layout(location=0) in vec3 worldNormal;
-layout(location=1) in vec2 texCoord;
-layout(location=2) in vec4 color;
-layout(location=3) in vec3 world;
-layout(binding=1) uniform sampler2D albedo;
-layout(location=0) out vec4 pixel;
-void main() {
-    vec3 n = normalize(worldNormal);
-    vec3 light = normalize(vec3(-.55,1,.45));
-    vec3 ambient = mix(vec3(.065,.06,.1), vec3(.19,.24,.34), .5+.5*n.y);
-    vec3 irradiance = ambient + vec3(.34,.37,.45) * max(0,dot(n, light));
-    vec3 base = texture(albedo,texCoord).rgb * color.rgb;
-    vec3 delta = lightPosition.xyz - world;
-    vec3 point = delta / max(length(delta), .001);
-    vec3 view = normalize(eye.xyz - world);
-    vec3 radiance = intensity.rgb / (1.0 + dot(delta,delta));
-    float diffuse = max(0.0,dot(n,point));
-    float highlight = pow(max(0.0,dot(reflect(-point,n),view)),32.0);
-    vec3 lit = base * (irradiance + color.a + radiance*diffuse);
-    lit += radiance * highlight * diffuse * .45;
+#extension GL_GOOGLE_include_directive : require
+#include "surface.glsl"
 
-    // Soft halo around a bright point, clipped at the visible surface.
-    vec3 toLight = lightPosition.xyz-eye.xyz;
-    float along = clamp(dot(toLight,-view),0.0,length(world-eye.xyz));
-    float distanceToRay = length(toLight + along*view);
-    lit += intensity.rgb * .032 * exp(-2.6*distanceToRay);
-    pixel = vec4(lit,1);
+float smith(float nd,float a2) {
+    return 2.*nd/(nd+sqrt(a2+(1.-a2)*nd*nd));
+}
+
+vec3 direct(vec3 n,vec3 v,vec3 l,vec3 diffuse,vec3 f0,float roughness) {
+    float nl=max(dot(n,l),0.);
+    if(nl<=0.) return vec3(0.);
+    vec3 h=normalize(v+l);
+    float nh=max(dot(n,h),0.),nv=max(dot(n,v),.0001);
+    float a2=pow(roughness,4.);
+    float d=nh*nh*(a2-1.)+1.;
+    float D=a2/(PI*d*d);
+    float G=smith(nv,a2)*smith(nl,a2);
+    vec3 F=f0+(1.-f0)*pow(1.-clamp(dot(v,h),0.,1.),5.);
+    return (1.-F)*diffuse*(nl/PI)+D*G*F/(4.*nv);
+}
+
+void main() {
+    vec3 base=texture(albedo,texCoord).rgb*color.rgb;
+    vec3 geometric=normalize(worldNormal);
+    vec3 n=mappedNormal(geometric);
+    vec3 v=normalize(eye.xyz-world);
+    vec2 mr=texture(metalRough,texCoord).bg*surface.xy;
+    float metal=clamp(mr.x,0.,1.), rough=clamp(mr.y,.06,1.);
+    float ao=mix(1.,texture(occlusion,texCoord).r,surface.z);
+    vec3 f0=mix(vec3(.04),base,metal);
+    vec3 diffuse=base*(1.-metal);
+    vec3 l=normalize(sun.xyz);
+    vec3 lit=direct(n,v,l,diffuse,f0,rough)*radiance.rgb*visibility(geometric,l);
+    vec3 delta=lightPosition.xyz-world;
+    vec3 point=delta/max(length(delta),.001);
+    lit+=direct(n,v,point,diffuse,f0,rough)*intensity.rgb/(1.+dot(delta,delta));
+
+    // Split-sum specular IBL with an analytic fit to the integrated BRDF.
+    float nv=max(dot(n,v),0.);
+    vec4 r=rough*vec4(-1.,-.0275,-.572,.022)+vec4(1.,.0425,1.04,-.04);
+    float a004=min(r.x*r.x,exp2(-9.28*nv))*r.x+r.y;
+    vec2 ab=vec2(-1.04,1.04)*a004+r.zw;
+    vec3 spec=environment(reflect(-v,n),rough*5.)*max(f0*ab.x+ab.y,vec3(0));
+    lit+=ao*((1.-f0)*diffuse*environment(n,6.)+spec);
+    pixel=vec4(lit+base*color.a,1);
 }

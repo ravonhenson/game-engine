@@ -1,0 +1,74 @@
+# Application shaders
+
+The [renderer](include/engine/engine.h) provides PBR, a shadow pass and a fullscreen tone mapper. An application can replace the fragment shader for opaque surfaces, the fullscreen pass, or both. The engine still owns vertex inputs, depth testing, textures, the HDR target and presentation.
+
+## Add a material
+
+Put a fragment shader in your app. This example reads a per-material color and mixes it with the textured base color using a per-frame weight.
+
+```glsl
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "surface.glsl"
+
+void main() {
+    vec3 base = texture(albedo, texCoord).rgb * color.rgb;
+    pixel = vec4(mix(base, materialParams, effectParams[0].x), 1.0);
+}
+```
+
+Compile it alongside the app. The [CMake helper](CMakeLists.txt) adds the engine's shader include directory and tracks included files. Each source needs a unique filename within the output directory.
+
+```cmake
+set(output_dir "${CMAKE_CURRENT_BINARY_DIR}/shaders")
+engine_compile_shaders(my_shaders "${output_dir}" shaders/tint.frag)
+add_dependencies(my_app my_shaders)
+target_link_libraries(my_app PRIVATE engine)
+target_compile_definitions(my_app PRIVATE MY_SHADERS="${output_dir}/")
+```
+
+Register the compiled shader when opening the window. The first entry has slot 1. Slot 0 always selects the engine defaults.
+
+```cpp
+constexpr engine::EffectId tint{1};
+const std::array programs{engine::EffectProgram{MY_SHADERS "tint.frag.spv", {}}};
+engine::Engine app;
+if (!app.open(960, 540, "Tint", programs)) return 1;
+auto draws = app.load_model("assets/block.gltf");
+if (draws.empty()) return 1;
+draws[0].material.effect = tint;
+draws[0].material.parameters = {0.1f, 0.8f, 0.7f};
+draws[0].position.z = -3;
+engine::Lighting frame;
+frame.parameters[0][0] = 0.75f;
+engine::Input input;
+while (app.poll(input) && !input.pressed(engine::Key::Escape)) {
+    if (!app.render({}, draws, {}, frame)) return 1;
+}
+```
+
+## Passes and data
+
+| Input | Meaning |
+| --- | --- |
+| `EffectProgram::surface` | Path to a fragment shader using [surface.glsl](shaders/surface.glsl). Write linear color to `pixel.rgb` and 1 to alpha for the default tone mapper. The cleared background has zero alpha. |
+| `EffectProgram::resolve` | Path to a fullscreen fragment shader using [resolve.glsl](shaders/resolve.glsl). Read `hdr` and output linear display color. The swapchain converts to sRGB. The helper exposes `toneMap` and `skyDirection`. |
+| `Lighting::effect` | Selects the frame's default surface and its single fullscreen pass. An empty shader path inherits the corresponding built-in stage. |
+| `Material::effect` | Overrides just that draw's surface. Reset the optional to inherit the frame selection. Draw order is preserved. |
+| `Material::parameters` | Three floats, exposed to the surface shader as `materialParams`. |
+| `Lighting::parameters` | Eight four-float vectors, shared by all draws and the fullscreen pass as `effectParams[0..7]`. The remaining lighting inputs are in [frame.glsl](shaders/frame.glsl). |
+
+For non-color data, set `EffectProgram::packed` to true and supply both stages. The [Breakers surface](../../apps/sandbox/shaders/zine.frag) stores tone, ink, layer and signed depth for its [matching fullscreen pass](../../apps/sandbox/shaders/zine_resolve.frag). The engine rejects per-draw overrides in a packed frame and rejects packed effects on individual materials.
+
+Use trusted SPIR-V built for these interfaces. Pipelines are created at startup and reused across ordinary resizes and `release_assets()`. Keep the compiled files available for display format changes. Rebuild and restart after editing shaders. The API supports opaque materials and one fullscreen pass per frame. It has no runtime compiler or shader hot reload.
+
+## Verification
+
+The [independent test](../../tests/effects.mm) uses a [flat material](../../tests/shaders/flat.frag) and a [channel swap](../../tests/shaders/swap.frag). It checks rendered pixels, invalid IDs, missing shader files and scene release. The tests require a macOS desktop with Vulkan available.
+
+```sh
+cmake --build build --target effect_test render_smoke -j
+ctest --test-dir build -R 'effect_test|render_smoke' --output-on-failure
+```
+
+During milestone 4.5, six PBR captures matched their pre-change PNGs byte for byte on the Apple M5. Across three toon and twelve Breakers captures, the largest channel difference was 1 out of 255. At most 2,191 of 2,073,600 pixels changed in a frame. The [renderer smoke test](../../tests/render_smoke.mm) also switches between styles and checks that two resizes leave the pipeline creation count unchanged.

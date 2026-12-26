@@ -5,6 +5,7 @@
 #include <string_view>
 #include <vector>
 
+#include "controls.h"
 #include "engine/engine.h"
 
 namespace benchmark {
@@ -25,10 +26,11 @@ int run(engine::Engine& app, bool enabled, size_t draws, Update update) {
     Input input;
     for (unsigned i = 0; i <= warmup + frames; ++i) {
         auto begin = profile::Clock::now();
-        if (!app.poll(input) || !update(float(i) / 60.f)) return 1;
+        if (!app.poll(input) || input.pressed(sandbox::Bindings{}.quit) || !update(float(i) / 60.f))
+            return 1;
         const double ms  = profile::elapsed_ms(begin);
         const auto stats = app.stats();
-        if (stats.submitted != i + 1 || start.width != stats.width ||
+        if (stats.submitted != start.submitted + i + 1 || start.width != stats.width ||
             start.height != stats.height) {
             std::cerr << R"({"event":"invalid_frame","reason":"resize_or_skipped_submission"})"
                       << '\n';

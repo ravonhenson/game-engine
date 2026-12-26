@@ -13,7 +13,7 @@ The two portfolio deliverables are a renderer capable of displaying a dense medi
 - Sweep N, repeat near saturation and report the largest passing and first failing counts with P50/P95/P99, sample counts and run-to-run variation. Check correctness and sustained throughput at each point. A tested bound applies to the stated configuration.
 - Separate in-process bots, independent network clients and human players. Record server CPU, memory, bytes per client, aggregate bandwidth, serialization cost, packet loss, jitter and corrections. For graphics, record resolution, CPU/GPU frame times, visible animated units, draw calls and GPU memory.
 
-## Ten milestones
+## Ten milestones and intermediate studies
 
 ### 1. Repository and build boundaries
 
@@ -35,19 +35,53 @@ The two portfolio deliverables are a renderer capable of displaying a dense medi
 
 ### 3. Physically based renderer
 
-- [ ] Implement glTF metallic-roughness materials, sRGB/linear handling, tangent-space normal mapping and ambient occlusion.
-- [ ] Implement Cook–Torrance shading with GGX, Smith masking and Fresnel–Schlick. Add HDR targets, tone mapping, environment maps, image-based lighting and directional shadows.
-- [ ] Build a reference scene with material spheres and castle assets. Choose the visual direction using that scene.
+- [x] Implement glTF metallic-roughness materials, sRGB/linear handling, tangent-space normal mapping and ambient occlusion.
+- [x] Implement Cook–Torrance shading with GGX, Smith masking and Fresnel–Schlick. Add HDR targets, tone mapping, environment maps, image-based lighting and directional shadows.
+- [x] Build a reference scene with material spheres and castle assets. Choose the visual direction using that scene.
 
 **Exit check:** Capture material and lighting comparisons at fixed exposure with frame costs and no validation errors.
 
+[Gatehouse material study, fixed-exposure comparisons and GPU cost](research/PBR.md)
+
+### 3.5. Stylized battlefield rendering
+
+- [x] Support scene and material choices for PBR, unlit and toon shading.
+- [x] Add flat normals, a configurable four-band color ramp, colored shadows, stylized highlights and rim lighting.
+- [x] Use atmospheric fog and selective screen-space outlines to separate nearby soldiers from scenery.
+- [x] Build Windward Gate and compare toon, PBR, outlines off and fog off at fixed exposure.
+
+**Exit check:** Switch shading and outlines live, capture matched images and report frame costs with validation enabled.
+
+[Windward Gate controls, captures and GPU timings](research/TOON.md)
+
 ### 4. Headless fixed-timestep simulation
 
-- [ ] Extend the boundary test into a world with stable player IDs, movement, collisions and a repeatable breach workload.
-- [ ] Support seeded agents, input recording, replay checksums and immutable render snapshots. Run paced or as fast as possible.
-- [ ] Build a Linux headless runner and verify repeatability on a documented configuration.
+- [x] Extend the boundary test into a world with stable player IDs, movement, collisions and a repeatable breach workload.
+- [x] Support seeded agents, input recording, replay checksums and immutable render snapshots. Run paced or as fast as possible.
+- [x] Build a Linux headless runner and verify repeatability on a documented configuration.
 
 **Exit check:** Replaying the same inputs reproduces the recorded state checksums without a graphics process.
+
+[Breach workload and Linux/macOS replay verification](research/SIMULATION.md)
+
+### 4.5. Engine foundations
+
+The siege is the first demo for an engine shared by our games. Review each change separately and keep the milestone 4 replay traces reproducible.
+
+- [x] Choose an in-house entity component system (ECS) for the engine.
+- [x] Use [world-local entity handles](engine/ecs/include/engine/entity.h) with a 32-bit index and a 32-bit generation. Keep save and network IDs optional and let each game define ownership.
+- [x] [Compare sparse sets and chunked archetypes](research/ECS.md) on breach movement and temporary effects.
+- [x] Adopt [chunked archetypes](engine/ecs/README.md) with contiguous component columns, storage-order iteration and deferred structural changes.
+- [x] Register trivially copyable component types per world and [calculate aligned 16 KiB chunk layouts](engine/ecs/README.md#component-registration).
+- [x] Allocate chunks and place entities. Keep handles valid when rows move.
+- [x] Implement [migration, typed queries and deferred structural changes](engine/ecs/README.md#using-a-world). Verify Siege replay results after changing physical row order.
+- [x] Separate [engine collision code](engine/simulation/README.md) from [Siege rules, map geometry and spawning](games/siege/world.cpp). Keep game headers and targets out of engine dependencies.
+- [x] Run a [sawmill conveyor](apps/headless/sawmill.cpp) using the same ECS and collision grid with Siege and graphics disabled.
+- [x] [Cache shared meshes, models, images and texture sets](research/ASSETS.md). Give the engine ownership and release assets at scene changes. Reject stale handles and roll back failed loads.
+- [x] Separate [physical input](engine/input/README.md) from [sandbox bindings](apps/sandbox/controls.h). Share the [interactive viewer](apps/sandbox/viewer.h) and [camera controller](engine/math/include/engine/camera.h) across demos.
+- [x] Let applications supply [material shaders and fullscreen effects](engine/renderer/README.md). Move the [sandbox styles](apps/sandbox/styles.h) into the application.
+
+**Exit check passed.** The sawmill ran with Siege and graphics disabled. The 256-, 2,049- and 8,192-player Siege recordings verified. The triangle and observatory ran, and [21 captured frames](engine/renderer/README.md#verification) covered Gatehouse, Windward and Breakers.
 
 ### 5. Instanced battlefield rendering
 
@@ -100,10 +134,10 @@ The two portfolio deliverables are a renderer capable of displaying a dense medi
 
 | Area | Responsibility |
 | --- | --- |
-| `engine/` | Portable core, math, memory, jobs, assets, platform, input, renderer and profiling as needed |
-| `simulation/` | Tick rules, world state, movement and collision |
+| `engine/` | Portable core, ECS, math, memory, jobs, assets, platform, input, renderer and profiling as needed |
+| `engine/simulation/` | Reusable simulation primitives and collision detection |
 | `networking/` | Transport, protocol, serialization, replication, prediction and interpolation |
-| `game/siege/` | Scenario rules and content |
+| `games/siege/` | Siege world, tick rules, map geometry, spawning and breach agents |
 | `apps/` | Sandbox, server, client and benchmark entry points |
 | `assets/`, `third_party/` | Project assets and vendored dependencies |
 | `tests/`, `tools/`, `docs/`, `research/` | Verification, tooling, design notes, methods, experiments, datasets and reports |

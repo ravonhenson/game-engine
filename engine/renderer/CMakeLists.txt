@@ -1,19 +1,31 @@
-set(shader_output "${PROJECT_BINARY_DIR}/shaders")
-foreach(name IN ITEMS triangle.vert triangle.frag scene.vert scene.frag)
-    set(source "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${name}")
-    set(output "${shader_output}/${name}.spv")
-    add_custom_command(
-        OUTPUT "${output}"
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${shader_output}"
-        COMMAND Vulkan::glslc "${source}" -o "${output}"
-        DEPENDS "${source}"
-        COMMENT "Compiling ${name}"
-        VERBATIM)
-    list(APPEND spirv_files "${output}")
-endforeach()
-add_custom_target(shaders DEPENDS ${spirv_files})
+# Applications use the same GLSL interfaces and compiler as the built-in passes.
+function(engine_compile_shaders target output_dir)
+    set(outputs)
+    foreach(source IN LISTS ARGN)
+        cmake_path(ABSOLUTE_PATH source NORMALIZE)
+        cmake_path(GET source FILENAME name)
+        set(output "${output_dir}/${name}.spv")
+        add_custom_command(
+            OUTPUT "${output}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${output_dir}"
+            COMMAND Vulkan::glslc -I "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/shaders"
+                    -MD -MF "${output}.d" "${source}" -o "${output}"
+            DEPENDS "${source}"
+            DEPFILE "${output}.d"
+            COMMENT "Compiling ${name}"
+            VERBATIM)
+        list(APPEND outputs "${output}")
+    endforeach()
+    add_custom_target(${target} DEPENDS ${outputs})
+endfunction()
 
-add_library(engine STATIC vulkan/vk_renderer.cpp vulkan/resources.cpp)
+set(shader_output "${PROJECT_BINARY_DIR}/shaders")
+engine_compile_shaders(shaders "${shader_output}"
+    shaders/triangle.vert shaders/triangle.frag shaders/scene.vert shaders/scene.frag
+    shaders/shadow.vert shaders/fullscreen.vert shaders/tone.frag)
+
+add_library(engine STATIC vulkan/vk_renderer.cpp vulkan/resources.cpp vulkan/asset_cache.cpp
+                          vulkan/environment.cpp)
 target_include_directories(engine PUBLIC include PRIVATE .)
 target_compile_definitions(engine PRIVATE SHADER_DIR="${shader_output}")
 target_link_libraries(engine PUBLIC engine_input engine_math engine_profiling PRIVATE engine_assets engine_platform Vulkan::Vulkan)

@@ -1,34 +1,59 @@
-# Castle siege engine
+# Multiplayer game engine
 
-A C++20 prototype for real-time rendering and dense multiplayer research. The [ten-milestone roadmap](ROADMAP.md) defines the full-relevance workload and the P99 latency goal.
+A C++20 engine for real-time rendering and headless simulation. Siege is the first game and the dense multiplayer workload for the [research roadmap](ROADMAP.md). A small sawmill demo exercises the same ECS and collision code with different rules.
 
 ## Headless build
 
 Requires CMake 3.24+ and a C++20 compiler. This configuration skips Vulkan discovery, shader compilation, Objective-C++, windowing and the sandbox apps.
 
 ```sh
-cmake -S . -B build/headless -DSIEGE_BUILD_GRAPHICS=OFF
+cmake -S . -B build/headless -DENGINE_BUILD_GRAPHICS=OFF
 cmake --build build/headless -j
 ctest --test-dir build/headless --output-on-failure
 ```
 
-The simulation smoke test advances two players, checks that a partial input batch leaves the world unchanged, and replays the inputs. This is an early build and ownership test. Server networking and performance benchmarks come later.
+Run the breach with 256 seeded agents for 20 simulated seconds, then verify every recorded tick.
+
+```sh
+./build/headless/breach --players 256 --ticks 1200 --seed 37 --record build/breach.trace
+./build/headless/breach --replay build/breach.trace
+```
+
+Add `--paced` to either command for real-time playback at 60 Hz. The default runs as fast as possible. See [simulation rules and cross-platform replay results](research/SIMULATION.md).
+
+Run `./build/headless/sawmill --paced` to watch eight logs queue, get cut and leave as 24 boards. It runs at 8 Hz in the terminal. Omit `--paced` to print only the result.
+
+To check that the engine and sawmill work without Siege, build them in a separate directory.
+
+```sh
+cmake -S . -B build/standalone -DENGINE_BUILD_GRAPHICS=OFF -DBUILD_SIEGE=OFF
+cmake --build build/standalone -j
+ctest --test-dir build/standalone --output-on-failure
+```
 
 ## macOS graphics build
 
 A C++20 renderer for macOS using Vulkan 1.3 through MoltenVK. Install CMake 3.24+, Xcode command line tools and the Vulkan SDK with glslc, MoltenVK and the Khronos validation layer.
 
 ```sh
-cmake -S . -B build -DSIEGE_BUILD_GRAPHICS=ON
+cmake -S . -B build -DENGINE_BUILD_GRAPHICS=ON
 cmake --build build -j
-./build/playground
+./build/windward
 ```
 
-The playground opens a resizable observatory. Move with WASD, hold Shift for speed, drag the left mouse button to look around, and use Q/E to descend or ascend. Escape exits. The camera can fly through objects.
+Windward Gate opens a stylized low-poly castle courtyard. Press **T** to compare toon and PBR, and **O** to toggle toon outlines. See the [Windward Gate study](research/TOON.md) for matched captures and timings.
 
-Run `./build/triangle` for the minimal example. Run `ctest --test-dir build --output-on-failure` with a desktop session and Metal access to exercise both rendering paths, two window resizes and resource cleanup.
+Run `./build/zine` for **Breakers**, a punk collage version of the courtyard. Press **Space** to freeze the guards and ink while flying the camera, **T** to compare with toon shading and **O** to toggle the outlines and cut-paper edges. The shields, jackets, helmets, axes and crests update at 4, 6, 8, 10 and 12 Hz respectively. Capture one second of poses with `./build/zine --capture build/poses`. Regenerate the five original guard meshes with `python3 tools/zine.py`.
+
+Run `./build/gatehouse` to see physically based shading on a medieval courtyard and five reference spheres. See the [material comparisons and frame costs](research/PBR.md). Run `./build/playground` for the animated observatory.
+
+The four scene demos share [controls and camera settings](apps/sandbox/controls.h). Move with WASD, hold Shift for speed, drag the left mouse button to look around, and use Q/E to descend or ascend. The camera can fly through objects. Escape exits each demo, including the minimal `./build/triangle` example. See [how to rebind a key or mouse button](engine/input/README.md) for per-demo overrides.
+
+Run `ctest --test-dir build --output-on-failure` with a desktop session and Metal access to exercise both rendering paths, keyboard focus, resizes, glTF material import and resource cleanup.
 
 ## Profiling
+
+Compare sparse sets and chunked archetypes with the [headless ECS benchmark](research/ECS.md). Run `./build/headless/ecs_bench --verify` to check the engine against the same movement and effect workloads as both prototypes.
 
 See the [playground benchmark](research/PROFILING.md) for repeatable CPU and GPU measurements, allocation coverage and JSON export.
 
@@ -36,13 +61,17 @@ See the [playground benchmark](research/PROFILING.md) for repeatable CPU and GPU
 
 Start in [apps/sandbox/playground.cpp](apps/sandbox/playground.cpp). The [public API](engine/renderer/include/engine/engine.h) owns the window and GPU resources. Load assets once, then pass a camera, a span of draw items and an optional point light to `render` each frame. Coordinates use Y up and a default view down negative Z. Rotations are in radians.
 
-- Mesh loading reads the first mesh in a local glTF or GLB using [cgltf 1.15](third_party/cgltf.h) (MIT). Supply triangle primitives with positions, normals and UV0. The caller supplies materials and transforms. Keep external buffers alongside their glTF files.
-- Textures are opaque sRGB images. Handles start at one, with zero indicating loading failure. They live until the engine closes. The descriptor pool supports 128 textures.
+- Mesh loading reads the first mesh in a local glTF or GLB using [cgltf 1.15](third_party/cgltf.h) (MIT). Supply triangle primitives with positions, normals and UV0. Use `load_mesh` for geometry alone or `load_model` for one draw per opaque primitive with imported materials. Supply transforms in the app. Keep external buffers alongside their glTF files.
+- Base color is sRGB. Normal, occlusion and metallic-roughness channels use linear data. The engine shares meshes, images and up to 128 distinct texture sets. Every `load_model` call returns draws you can edit independently. A failed load returns a handle with `id == 0` or an empty draw list.
+- The engine owns loaded assets. At a scene change, `app.release_assets()` waits for GPU work, frees all loaded assets and invalidates their handles. Rebuild draw lists after release. Closing the engine also frees its assets. See [asset ownership and allocation measurements](research/ASSETS.md).
+- PBR and tone mapping are built in. Apps can [supply surface and fullscreen shaders](engine/renderer/README.md) when opening a window. The [sandbox styles](apps/sandbox/styles.h) define the toon, unlit and collage effects.
 - Uploads are synchronous and rendering uses one frame in flight. Rebuild after moving the project because shader and asset paths are set by CMake.
-
 
 ## Dependency boundaries
 
-- [siege_simulation](simulation/include/siege/world.h) owns world state. Callers supply tick inputs and receive independent snapshots. Only the C++ standard library is required. Future server and client targets can share this library.
+- [engine_ecs](engine/ecs/README.md) provides a single-threaded world with chunked archetypes, typed queries and deferred structural changes. Games supply the components and rules.
+- [engine_simulation](engine/simulation/README.md) resolves collisions between equal-sized squares and static rectangles on an integer plane. Games choose the units, map and order of movement.
+- [engine_input](engine/input/README.md) exposes physical keys, button drags and signed axes. Applications map these to actions. The camera controller takes movement and look values without depending on a window.
+- [siege_simulation](games/siege/include/siege/world.h) links both libraries and owns the siege rules, spawn layout, commands and snapshots in stable player-ID order. The [sawmill](apps/headless/sawmill.cpp) links the same two engine libraries directly.
 - The playground uses the public `engine` target, which exposes input and rendering types. The renderer privately uses `engine_assets` for glTF, `engine_platform` for macOS services and Vulkan for drawing. The low-level triangle and graphics test opt into `engine_vulkan`.
 - Future apps will convert simulation snapshots to draw items. Keep timing, OS input, graphics handles and transport outside the simulation. Add modules when the roadmap gives them work to do.

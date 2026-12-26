@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 
@@ -54,11 +55,17 @@ struct Frame {
     double fence_ms = 0, acquire_ms = 0, record_ms = 0, submit_ms = 0, present_ms = 0;
     std::optional<double> previous_gpu_ms;
 };
+struct ResidentAssets {
+    std::size_t meshes = 0, images = 0, texture_sets = 0;
+    bool operator==(const ResidentAssets&) const = default;
+};
 struct RendererStats {
-    uint64_t submitted = 0;
+    uint64_t submitted         = 0;
+    uint32_t pipelines_created = 0;
     uint32_t width = 0, height = 0, timestamp_bits = 0;
     double timestamp_period_ns = 0;
     Allocations device_memory;
+    ResidentAssets assets;
     Frame frame;
 };
 }  // namespace engine::profile

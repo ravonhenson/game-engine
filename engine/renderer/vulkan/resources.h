@@ -1,6 +1,7 @@
 #pragma once
 #include <vulkan/vulkan.h>
 
+#include <array>
 #include <memory>
 #include <vector>
 
@@ -39,14 +40,17 @@ struct Mesh {
     Buffer vertices, indices;
     uint32_t count{};
 };
+constexpr VkFormat hdrFormat  = VK_FORMAT_R16G16B16A16_SFLOAT;
+constexpr uint32_t shadowSize = 2048;
 struct Texture {
-    Image image;
     VkDescriptorSet set{};
+    bool hasNormal{};
 };
+using ImageSlots = std::array<uint32_t, 4>;  // Zero selects the built-in white image.
 struct Object {
     engine::Mat4 model;
     float tint[4];
-    float uvScale[4];
+    float parameters[4], maps[4];
 };
 struct Resources {
     engine::profile::Allocations allocations;
@@ -55,25 +59,43 @@ struct Resources {
     VkQueue queue{};
     VkCommandBuffer cmd{};
     Buffer camera;
-    Image depth;
+    Image depth, hdr, shadow, environment, white;
+    VkSampler nearest{};
+    VkDescriptorSetLayout frameLayout{};
+    VkDescriptorSet frameSet{};
+    VkResult createTargets(VkExtent2D size);
     VkSampler sampler{};
     VkDescriptorSetLayout layout{};
     VkDescriptorPool pool{};
-    std::vector<std::unique_ptr<Mesh>> meshes;
-    std::vector<std::unique_ptr<Texture>> textures;
-
+    VkResult makeReadback(Buffer& target, VkDeviceSize bytes) {
+        return makeBuffer(target, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    }
     VkResult init();
     void clear();
     VkResult makeImage(Image& image, VkExtent2D extent, VkFormat format, VkImageUsageFlags usage);
+    engine::profile::ResidentAssets resident() const {
+        return {meshes.size(), images.size(), textures.size()};
+    }
+    // Only discard assets that have never been submitted or whose draws have completed.
+    VkResult discardAfter(engine::profile::ResidentAssets keep);
     VkResult upload(const assets::Geometry& geometry);
-    VkResult upload(const platform::Pixels& pixels);
-    VkResult updateCamera(const engine::Camera& camera, float aspect, engine::PointLight light);
+    VkResult upload(const platform::Pixels& pixels, VkFormat format);
+    VkResult bindTexture(const ImageSlots& slots);
+    VkResult updateCamera(const engine::Camera& camera, float aspect, engine::PointLight light,
+                          const engine::Lighting& lighting);
     void draw(VkPipelineLayout pipelineLayout, const engine::Draw& object);
 
 private:
+    static constexpr uint32_t capacity = 128;
+    std::vector<std::unique_ptr<Mesh>> meshes;
+    std::vector<std::unique_ptr<Image>> images;
+    std::vector<Texture> textures;
+
     VkResult allocate(Allocation& allocation, VkMemoryRequirements requirements,
                       VkMemoryPropertyFlags flags);
     VkResult makeBuffer(Buffer& buffer, VkDeviceSize size, VkBufferUsageFlags usage, bool host);
+    VkResult uploadImage(Image& image, VkExtent2D extent, VkFormat format, const void* bytes,
+                         size_t size);
     VkResult beginUpload();
     VkResult finishUpload();
 };

@@ -1,16 +1,21 @@
 #define VK_USE_PLATFORM_METAL_EXT
 #include "platform/platform.h"
 
+#import <Carbon/Carbon.h>
 #import <Cocoa/Cocoa.h>
 #import <ImageIO/ImageIO.h>
-#include <bitset>
+#include <array>
 #import <QuartzCore/CAMetalLayer.h>
 
 @interface EngineWindowDelegate : NSObject <NSWindowDelegate>
 @property(nonatomic) bool closeRequested;
+@property(nonatomic) bool lostFocus;
 @end
 
 @implementation EngineWindowDelegate
+- (void)windowDidResignKey:(NSNotification*)notification {
+    self.lostFocus = true;
+}
 - (BOOL)windowShouldClose:(NSWindow*)sender {
     self.closeRequested = true;
     return NO;  // destroy_window closes it
@@ -21,7 +26,7 @@ struct platform::Window {
     NSWindow* window;
     CAMetalLayer* layer;
     EngineWindowDelegate* delegate;
-    std::bitset<128> keys;
+    engine::Input devices;
 };
 
 namespace platform {
@@ -66,38 +71,99 @@ void destroy_window(Window* window) {
     }
 }
 
-// Drain pending events without blocking, so the caller owns the main loop
+static engine::Key physicalKey(unsigned short code) {
+    using engine::Key;
+    static constexpr auto table = [] {
+        std::array<Key, 128> keys{};
+        keys[kVK_ANSI_A]     = Key::A;
+        keys[kVK_ANSI_B]     = Key::B;
+        keys[kVK_ANSI_C]     = Key::C;
+        keys[kVK_ANSI_D]     = Key::D;
+        keys[kVK_ANSI_E]     = Key::E;
+        keys[kVK_ANSI_F]     = Key::F;
+        keys[kVK_ANSI_G]     = Key::G;
+        keys[kVK_ANSI_H]     = Key::H;
+        keys[kVK_ANSI_I]     = Key::I;
+        keys[kVK_ANSI_J]     = Key::J;
+        keys[kVK_ANSI_K]     = Key::K;
+        keys[kVK_ANSI_L]     = Key::L;
+        keys[kVK_ANSI_M]     = Key::M;
+        keys[kVK_ANSI_N]     = Key::N;
+        keys[kVK_ANSI_O]     = Key::O;
+        keys[kVK_ANSI_P]     = Key::P;
+        keys[kVK_ANSI_Q]     = Key::Q;
+        keys[kVK_ANSI_R]     = Key::R;
+        keys[kVK_ANSI_S]     = Key::S;
+        keys[kVK_ANSI_T]     = Key::T;
+        keys[kVK_ANSI_U]     = Key::U;
+        keys[kVK_ANSI_V]     = Key::V;
+        keys[kVK_ANSI_W]     = Key::W;
+        keys[kVK_ANSI_X]     = Key::X;
+        keys[kVK_ANSI_Y]     = Key::Y;
+        keys[kVK_ANSI_Z]     = Key::Z;
+        keys[kVK_UpArrow]    = Key::Up;
+        keys[kVK_DownArrow]  = Key::Down;
+        keys[kVK_LeftArrow]  = Key::Left;
+        keys[kVK_RightArrow] = Key::Right;
+        keys[kVK_Space]      = Key::Space;
+        keys[kVK_Tab]        = Key::Tab;
+        keys[kVK_Escape]     = Key::Escape;
+        keys[kVK_Return]     = Key::Enter;
+        return keys;
+    }();
+    return code < table.size() ? table[code] : Key::None;
+}
+
+// Drain pending events without blocking, so the caller owns the main loop.
 void poll_events(Window* window, engine::Input* input) {
-    if (input) *input = {};
+    auto& devices = window->devices;
+    devices.begin_frame();
+    // A window may lose and regain focus between polls, with no matching key-up.
+    auto checkFocus = [&] {
+        if (window->delegate.lostFocus) {
+            devices.lose_focus();
+            window->delegate.lostFocus = false;
+        }
+    };
+    checkFocus();
     @autoreleasepool {
         while (NSEvent* event = [NSApp nextEventMatchingMask:NSEventMaskAny
                                                    untilDate:[NSDate distantPast]
                                                       inMode:NSDefaultRunLoopMode
                                                      dequeue:YES]) {
-            if (input && event.window == window->window) {
-                if (event.type == NSEventTypeLeftMouseDragged) {
-                    input->lookX += event.deltaX;
-                    input->lookY += event.deltaY;
-                }
-                if (event.type == NSEventTypeKeyDown || event.type == NSEventTypeKeyUp) {
-                    if (!(event.modifierFlags & NSEventModifierFlagCommand)) {
-                        if (event.keyCode == 53) window->delegate.closeRequested = YES;
-                        if (event.keyCode < 128)
-                            window->keys.set(event.keyCode, event.type == NSEventTypeKeyDown);
-                        continue;
-                    }
+            if (window->window.keyWindow && event.window == window->window) {
+                using engine::MouseButton;
+                if (event.type == NSEventTypeLeftMouseDragged)
+                    devices.add_drag(MouseButton::Left, event.deltaX, event.deltaY);
+                if (event.type == NSEventTypeRightMouseDragged)
+                    devices.add_drag(MouseButton::Right, event.deltaX, event.deltaY);
+                if (event.type == NSEventTypeOtherMouseDragged && event.buttonNumber == 2)
+                    devices.add_drag(MouseButton::Middle, event.deltaX, event.deltaY);
+            }
+            if (window->window.keyWindow && event.type == NSEventTypeFlagsChanged)
+                devices.set(engine::Key::Shift,
+                            (event.modifierFlags & NSEventModifierFlagShift) != 0);
+            // AppKit may not associate key events with a window until dispatch.
+            // Route them by keyboard focus, including window numbers -1 and 0.
+            const bool down = event.type == NSEventTypeKeyDown;
+            if (window->window.keyWindow && (down || event.type == NSEventTypeKeyUp)) {
+                const auto key = physicalKey(event.keyCode);
+                // Command shortcuts belong to AppKit. Keep releases to avoid stuck keys.
+                if (!down) devices.set(key, false);
+                if (!(event.modifierFlags & NSEventModifierFlagCommand)) {
+                    if (down && !event.isARepeat) devices.set(key, true);
+                    continue;
                 }
             }
             [NSApp sendEvent:event];
+            checkFocus();
         }
-        if (!window->window.keyWindow) window->keys.reset();
-        if (input) {
-            const auto& keys = window->keys;
-            input->forward = keys[13] - keys[1];  // W/S
-            input->right = keys[2] - keys[0];     // D/A
-            input->up = keys[14] - keys[12];      // E/Q
-            input->fast = ([NSEvent modifierFlags] & NSEventModifierFlagShift) != 0;
-        }
+        if (window->window.keyWindow)
+            devices.set(engine::Key::Shift,
+                        ([NSEvent modifierFlags] & NSEventModifierFlagShift) != 0);
+        else
+            devices.lose_focus();
+        if (input) *input = devices;
     }
 }
 
@@ -118,7 +184,32 @@ void framebuffer_size(const Window* window, int& width, int& height) {
     }
 }
 
-bool load_image(const char* path, Pixels& pixels) {
+bool save_bgra(const char* path, uint32_t width, uint32_t height, void* pixels) {
+    @autoreleasepool {
+        auto space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        auto context = CGBitmapContextCreate(
+            pixels, width, height, 8, width * 4, space,
+            static_cast<CGBitmapInfo>(kCGImageAlphaNoneSkipFirst) | kCGBitmapByteOrder32Little);
+        CGColorSpaceRelease(space);
+        if (!context) return false;
+        auto image = CGBitmapContextCreateImage(context);
+        CGContextRelease(context);
+        if (!image) return false;
+        NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
+        auto dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)url, CFSTR("public.png"), 1,
+                                                    nullptr);
+        bool ok = false;
+        if (dest) {
+            CGImageDestinationAddImage(dest, image, nullptr);
+            ok = CGImageDestinationFinalize(dest);
+            CFRelease(dest);
+        }
+        CGImageRelease(image);
+        return ok;
+    }
+}
+
+bool load_image(const char* path, Pixels& pixels, bool data) {
     @autoreleasepool {
         NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
         auto source = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
@@ -134,7 +225,10 @@ bool load_image(const char* path, Pixels& pixels) {
         pixels.width = w;
         pixels.height = h;
         pixels.rgba.resize(w * h * 4);
-        auto space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        auto original = CGImageGetColorSpace(image);
+        auto space = data && original && CGColorSpaceGetModel(original) == kCGColorSpaceModelRGB
+                         ? CGColorSpaceRetain(original)
+                         : CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         auto ctx = CGBitmapContextCreate(pixels.rgba.data(), w, h, 8, 4 * w, space,
                                          kCGImageAlphaPremultipliedLast);
         CGColorSpaceRelease(space);

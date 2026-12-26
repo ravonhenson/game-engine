@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -15,6 +16,7 @@ inline constexpr int half_extent = 64000, diameter = 500, gate_half_width = 4000
 struct Movement {
     PlayerId id;
     int dx = 0, dz = 0;  // Each axis is -1, 0 or 1.
+    bool operator==(const Movement&) const = default;
 };
 struct Player {
     PlayerId id;
@@ -22,17 +24,22 @@ struct Player {
     bool operator==(const Player&) const = default;
 };
 struct Snapshot {
-    const std::uint64_t tick;
-    const std::vector<Player> players;
+    std::uint64_t tick = 0;
+    std::vector<Player> players;
     bool operator==(const Snapshot&) const = default;
 };
+using PublishedSnapshot = std::shared_ptr<const Snapshot>;
 
+// Single simulation thread. Only published snapshots may outlive the world
+// or cross threads through an application-owned queue.
 class World {
 public:
     explicit World(PlayerId player_count);
     // Require exactly one command per player in ascending ID order.
     [[nodiscard]] bool step(std::span<const Movement> inputs);
-    [[nodiscard]] Snapshot snapshot() const { return {tick_, players_}; }
+    // Publish lazily. All readers of this tick share one immutable player array.
+    [[nodiscard]] PublishedSnapshot snapshot() const;
+    // Borrowed until the next successful step. Never enqueue this span.
     [[nodiscard]] std::span<const Player> players() const { return players_; }
     [[nodiscard]] std::uint64_t tick() const { return tick_; }
     [[nodiscard]] std::uint64_t checksum() const;
@@ -45,7 +52,8 @@ private:
     std::uint64_t tick_ = 0;
     engine::World entities_;
     std::vector<Move> moves_;      // Rebuilt by player ID before resolving contacts.
-    std::vector<Player> players_;  // Published view in stable player-ID order.
+    std::vector<Player> players_;  // Live view in stable player-ID order.
+    mutable PublishedSnapshot published_;
     engine::SquareGrid grid_;
 };
 }  // namespace siege

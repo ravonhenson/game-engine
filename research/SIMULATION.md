@@ -16,10 +16,23 @@ Both commands should end with `checksum=16507109696710103478`. Add `--paced` for
 
 ## What happens in a tick
 
-- [Breach agents](../games/siege/include/siege/breach.h) start in opposing ranks. Every 15 ticks they choose new targets in two lanes through an 8 m opening. They reverse every six seconds. A seeded MT19937 generator supplies the target offsets.
+- [Breach agents](../games/siege/include/siege/breach.h) start in opposing ranks. Every 15 ticks they choose new targets in two lanes through an 8 m opening. They reverse every six seconds. Use one seeded generator per run. Repeated reads of `commands(world)` within a 15-tick interval return the same batch without advancing the random sequence.
 - [Siege](../games/siege/world.cpp) stores players in an [ECS world](../engine/ecs/README.md) grouped by team. Player IDs alternate teams. Siege validates the input batch, gathers proposed moves in storage order and resolves them in rotating player-ID order. It updates the dense player view alongside the grid. Movement is 50 mm per tick on a single axis or 35 mm per axis diagonally at 60 Hz.
 - Siege supplies a 128 m square arena, two wall rectangles and a 500 mm square footprint per player. The [engine collision grid](../engine/simulation/README.md) checks at most nine cells per attempted axis. It tries X then Z, allowing sliding and blocking overlaps with other players, the wall and arena edges. Crowds can jam. The grid has no role in network relevance.
-- The [world API](../games/siege/include/siege/world.h) exposes a borrowed view for agents and an immutable, owned snapshot for render consumers. IDs start at one and remain fixed for the run. The 8,192-player limit comes from the initial spawn layout. There is no join or leave protocol yet.
+
+## Snapshot ownership
+
+The simulation thread owns the [world](../games/siege/include/siege/world.h). Use `world.players()` for immediate access on that thread. The span is valid until the next successful step or world destruction.
+
+Call `auto snapshot = world.snapshot()` on the simulation thread to retain a tick. The first call copies the player array once. Further calls for that tick share the same `std::shared_ptr<const siege::Snapshot>`. Read `snapshot->tick` and `snapshot->players`. Rejected inputs leave the published tick intact. Ticks without readers incur no snapshot copy.
+
+Pass the handle through a synchronized queue to another thread. A reader can keep it after the world advances or is destroyed. Bound the queue because each retained 8,192-player tick holds 96 KiB of player data. The [publication test](../tests/publication.cpp) checks lifetime, reuse and deterministic repeated input reads.
+
+## Handoff to networking
+
+- Siege assigns IDs 1 through N for the run. The spawn layout caps N at 8,192. Join and leave rules remain open. A server must assemble one validated command per ID in order before stepping. The server owns the policy for late and missing commands.
+- A replication layer can share one published tick across recipients. Encode the tick, player IDs and integer positions explicitly. ECS handles and in-memory struct layouts stay local. Account for all N(N−1) required recipient updates independently of camera visibility.
+- The client owns buffering and gap handling. [Live interpolation](../apps/battlefield/playback.h) consumes two consecutive ticks with identical rosters. The engine takes scene data and has no dependency on Siege or transport.
 
 ## Trace format
 

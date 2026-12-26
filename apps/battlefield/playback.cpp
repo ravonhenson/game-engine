@@ -25,7 +25,39 @@ Mat4 swing(const Mat4& parent, float height, float angle) {
     return product(parent,
                    {1, 0, 0, 0, 0, c, s, 0, 0, -s, c, 0, 0, height * (1 - c), -height * s, 1});
 }
+
+using Players = std::span<const siege::Player>;
+void writeInstances(Players a, Players b, Players from, Players to, double tick, float alpha,
+                    std::span<Instance> output) {
+    for (unsigned i = 0; i < output.size(); ++i) {
+        const float x   = std::lerp(float(a[i].x), float(b[i].x), alpha) * .001f;
+        const float z   = std::lerp(float(a[i].z), float(b[i].z), alpha) * .001f;
+        const auto dx   = int64_t(to[i].x) - from[i].x;
+        const auto dz   = int64_t(to[i].z) - from[i].z;
+        const bool idle = !dx && !dz;
+        const auto team = i % 2;
+        const float yaw =
+            idle ? team * std::numbers::pi_v<float> : std::atan2(float(dx), float(dz));
+        const auto phase = uint64_t(tick * frames * (idle ? .47 : 1.63) / siege::tick_rate);
+        const auto pose  = uint32_t((phase + i * 13u) % frames) + (idle ? frames : 0);
+        output[i]        = {{x, 0, z}, yaw, team, pose, .94f + .012f * ((i * 7u) % 11u)};
+    }
+}
 }  // namespace
+
+bool interpolate(const siege::Snapshot& previous, const siege::Snapshot& current, double alpha,
+                 std::span<Instance> output) {
+    if (!(alpha >= 0 && alpha <= 1) || current.tick <= previous.tick ||
+        current.tick - previous.tick != 1 || output.empty() || output.size() > siege::max_players ||
+        previous.players.size() != output.size() || current.players.size() != output.size())
+        return false;
+    for (size_t i = 0; i < output.size(); ++i)
+        if (previous.players[i].id != i + 1 || current.players[i].id != i + 1) return false;
+
+    writeInstances(previous.players, current.players, previous.players, current.players,
+                   double(previous.tick) + alpha, float(alpha), output);
+    return true;
+}
 
 std::vector<Mat4> gait() {
     // Each shared clip has the same hierarchy: torso, helmet, two shoulder/elbow
@@ -87,20 +119,9 @@ void Recording::sample(double seconds, std::span<Instance> output) const {
     const auto alpha   = float(tick - low);
     const auto* a      = samples_.data() + size_t(low) * count_;
     const auto* b      = a + count_;
-    // Estimate facing over a wider time window so axis changes don't flicker at 60 Hz.
+    // Only offline replay has future ticks for smoothing the facing direction.
     const auto* from = samples_.data() + size_t(low > 3 ? low - 3 : 0) * count_;
     const auto* to   = samples_.data() + size_t(std::min(ticks_, low + 4)) * count_;
-    for (unsigned i = 0; i < count_; ++i) {
-        const float x = std::lerp(float(a[i].x), float(b[i].x), alpha) * .001f;
-        const float z = std::lerp(float(a[i].z), float(b[i].z), alpha) * .001f;
-        const int dx = to[i].x - from[i].x, dz = to[i].z - from[i].z;
-        const bool idle = !dx && !dz;
-        const auto team = i % 2;
-        const float yaw =
-            idle ? team * std::numbers::pi_v<float> : std::atan2(float(dx), float(dz));
-        const auto phase = uint64_t(tick * frames * (idle ? .47 : 1.63) / siege::tick_rate);
-        const auto pose  = uint32_t((phase + i * 13u) % frames) + (idle ? frames : 0);
-        output[i]        = {{x, 0, z}, yaw, team, pose, .94f + .012f * ((i * 7u) % 11u)};
-    }
+    writeInstances({a, count_}, {b, count_}, {from, count_}, {to, count_}, tick, alpha, output);
 }
 }  // namespace battlefield

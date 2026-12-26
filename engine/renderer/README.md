@@ -1,6 +1,20 @@
-# Application shaders
+# Renderer
 
 The [renderer](include/engine/engine.h) provides PBR, a shadow pass and a fullscreen tone mapper. An application can replace the fragment shader for opaque surfaces, the fullscreen pass, or both. The engine still owns vertex inputs, depth testing, textures, the HDR target and presentation.
+
+## Frame lifecycle
+
+Applications can prepare [scene data](include/engine/scene.h) without linking Vulkan or opening a window. [Engine](engine.cpp) validates draw inputs and owns the window. The [frame loop](vulkan/vk_renderer.cpp) coordinates the following parts.
+
+| Module | Responsibility |
+| --- | --- |
+| [Context](vulkan/context.cpp) | Instance, surface, device, queue and command pool |
+| [Swapchain](vulkan/swapchain.cpp) | Images, views, fence, semaphores, acquire, submit and present |
+| [Pipelines](vulkan/pipelines.cpp) | Shader programs and graphics pipelines for the target format |
+| [Passes](vulkan/passes.cpp) | Record culling, shadows, scene, resolve and readback commands |
+| [FrameProfiler](vulkan/profiler.cpp) | Timestamp queries and delayed counts for submitted frames |
+
+`Engine::render` returns false on failure. Once an image is acquired, an interrupted frame leaves the swapchain marked for replacement. A retry rebuilds it and its synchronization objects before waiting on a fence. This covers a rejected submission after the fence was reset. Only successful submissions advance the profiler. A lost device or surface makes subsequent draws fail immediately. Destroy the engine and open a new one to recover from either loss.
 
 ## Add a material
 
@@ -74,11 +88,11 @@ Pass an optional `InstanceScene` as the last argument to `Engine::render`. The s
 
 ## Verification
 
-The [independent test](../../tests/effects.mm) uses a [flat material](../../tests/shaders/flat.frag) and a [channel swap](../../tests/shaders/swap.frag). It checks rendered pixels, invalid IDs, missing shader files and scene release. The tests require a macOS desktop with Vulkan available.
+The [independent test](../../tests/effects.mm) uses a [flat material](../../tests/shaders/flat.frag) and a [channel swap](../../tests/shaders/swap.frag). It checks rendered pixels, invalid IDs, missing shader files and scene release. The [recovery test](../../tests/frame_recovery.mm) injects rejected submissions and device loss after acquiring real images. The tests require a macOS desktop with Vulkan available.
 
 ```sh
-cmake --build build --target effect_test render_smoke instance_test -j
-ctest --test-dir build -R 'effect_test|render_smoke|instance_test' --output-on-failure
+cmake --build build -j
+ctest --test-dir build -L desktop --output-on-failure
 ```
 
 During milestone 4.5, six PBR captures matched their pre-change PNGs byte for byte on the Apple M5. Across three toon and twelve Breakers captures, the largest channel difference was 1 out of 255. At most 2,191 of 2,073,600 pixels changed in a frame. The [renderer smoke test](../../tests/render_smoke.mm) also switches between styles and checks that two resizes leave the pipeline creation count unchanged.

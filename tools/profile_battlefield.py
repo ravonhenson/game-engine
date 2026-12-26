@@ -46,14 +46,20 @@ def check_counts(samples):
     # Compare every sampled instant, including both passes in reverse order.
     for (n, camera, mode), frames in samples.items():
         reference = samples[n, camera, "instanced"]
+        if not reference or len(frames) != len(reference):
+            raise ValueError(f"Missing samples at {n}, {camera}, {mode}")
         for i, row in enumerate(frames):
-            ref = reference[i % len(reference)]
+            ref = reference[i]
             if camera == "overview" and row["visible"] != n:
                 raise ValueError(f"Overview cropped at {n}, frame {i}")
             for key in ("visible", "detailed"):
-                delta = row[key] - ref[key]
                 # Float contraction can move a sphere on the boundary by one unit.
-                if delta > 1 or (mode != "occlusion" and abs(delta) > 1):
+                tolerance = 1 if mode in ("gpu", "occlusion") else 0
+                expected = row.get(f"reference_{key}")
+                if expected is None or abs(row[key] - expected) > tolerance:
+                    raise ValueError(f"CPU reference mismatch at {n}, {camera}, {mode}, {key}, frame {i}")
+                delta = row[key] - ref[key]
+                if delta > tolerance or (mode != "occlusion" and abs(delta) > tolerance):
                     raise ValueError(f"Disagreement at {n}, {camera}, {mode}, {key}, frame {i}")
 
 

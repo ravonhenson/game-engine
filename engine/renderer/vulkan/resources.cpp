@@ -4,7 +4,10 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <utility>
 
+#include "assets/mesh.h"
+#include "vulkan/check.h"
 #include "vulkan/environment.h"
 
 namespace gpu {
@@ -16,12 +19,6 @@ struct FrameUniforms {
 static_assert(offsetof(FrameUniforms, parameters) == 160 && sizeof(FrameUniforms) == 288);
 static_assert(sizeof(Object) == 128);
 
-#define VK_TRY(call)                             \
-    do {                                         \
-        const auto status = (call);              \
-        if (status != VK_SUCCESS) return status; \
-    } while (false)
-
 void Allocation::release(VkDevice device) {
     if (!memory) return;
     vkFreeMemory(device, memory, nullptr);
@@ -30,6 +27,11 @@ void Allocation::release(VkDevice device) {
 }
 Buffer::~Buffer() {
     reset();
+}
+void Buffer::swap(Buffer& other) noexcept {
+    std::swap(static_cast<Allocation&>(*this), static_cast<Allocation&>(other));
+    std::swap(device, other.device);
+    std::swap(handle, other.handle);
 }
 void Buffer::reset() {
     if (handle) vkDestroyBuffer(device, handle, nullptr);

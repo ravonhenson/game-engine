@@ -24,11 +24,22 @@ engine_compile_shaders(shaders "${shader_output}"
     shaders/triangle.vert shaders/triangle.frag shaders/scene.vert shaders/scene.frag
     shaders/shadow.vert shaders/fullscreen.vert shaders/tone.frag shaders/cull.comp)
 
-add_library(engine STATIC vulkan/vk_renderer.cpp vulkan/resources.cpp vulkan/asset_cache.cpp vulkan/instancing.cpp
-                          vulkan/environment.cpp)
+add_library(engine STATIC
+    engine.cpp
+    vulkan/asset_cache.cpp
+    vulkan/context.cpp
+    vulkan/environment.cpp
+    vulkan/instancing.cpp
+    vulkan/passes.cpp
+    vulkan/pipelines.cpp
+    vulkan/profiler.cpp
+    vulkan/resources.cpp
+    vulkan/swapchain.cpp
+    vulkan/vk_renderer.cpp)
 target_include_directories(engine PRIVATE .)
 target_compile_definitions(engine PRIVATE SHADER_DIR="${shader_output}")
-target_link_libraries(engine PUBLIC engine_scene PRIVATE engine_assets engine_platform Vulkan::Vulkan)
+target_link_libraries(engine PUBLIC engine_scene engine_input engine_profiling
+    PRIVATE engine_assets engine_platform Vulkan::Vulkan)
 add_dependencies(engine shaders)
 
 # Low-level triangle and lifecycle tests opt into the backend API.

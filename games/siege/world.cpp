@@ -53,7 +53,13 @@ bool World::step(std::span<const Movement> inputs) {
         if (++i == inputs.size()) i = 0;
     }
     ++tick_;
+    published_.reset();
     return true;
+}
+
+PublishedSnapshot World::snapshot() const {
+    if (!published_) published_ = std::make_shared<const Snapshot>(tick_, players_);
+    return published_;
 }
 
 std::uint64_t World::checksum() const {

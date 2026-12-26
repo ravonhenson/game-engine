@@ -17,7 +17,7 @@ int main() {
     World world(2);
     const Movement approach[] = {{1, 0, 1}, {2, 0, -1}};
     auto first                = world.snapshot();
-    static_assert(std::is_const_v<decltype(first.players)>);
+    static_assert(std::is_const_v<PublishedSnapshot::element_type>);
     const Movement duplicate[] = {{1, 0, 1}, {1, 0, -1}};
     const Movement invalid[]   = {{1, 1, 1}, {2, 0, -2}};
     CHECK(!world.step({approach, 1}));
@@ -28,11 +28,11 @@ int main() {
     for (int i = 0; i < 100; ++i)
         CHECK(world.step(approach));
     CHECK(world.players()[0].z == -250 && world.players()[1].z == 250);
-    CHECK(first.tick == 0 && first.players[0].z == -2500);
+    CHECK(first->tick == 0 && first->players[0].z == -2500);
     World replay(2);
     for (int i = 0; i < 100; ++i)
         CHECK(replay.step(approach));
-    CHECK(replay.snapshot() == world.snapshot() && replay.checksum() == world.checksum());
+    CHECK(*replay.snapshot() == *world.snapshot() && replay.checksum() == world.checksum());
 
     World solo(1);
     auto move = [&](int dx, int dz, int ticks) {

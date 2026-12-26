@@ -91,6 +91,17 @@ The siege is the first demo for an engine shared by our games. Review each chang
 
 **Exit check passed.** The [scaling curve](research/BATTLEFIELD.md) covers 256 to 8,192 animated soldiers with CPU, GPU and memory breakdowns. With all 8,192 in the camera frustum at 1600 × 900 on an Apple M5, direct instancing took 49 draws and 8.70 ms p99 frame time. Visibility only filters render indices. Every recorded tick retains the entire population. Multiplayer latency remains a separate measurement.
 
+### 5.5. Engine hardening before networking
+
+- [x] Make [seeded input reads](games/siege/include/siege/breach.h) repeatable, including on target-change ticks.
+- [x] [Publish one immutable snapshot per requested tick](research/SIMULATION.md#snapshot-ownership) and verify reader lifetimes.
+- [x] [Recover from rejected GPU submissions](tests/frame_recovery.mm) without waiting on an unsignaled fence or counting a failed submission.
+- [x] [Separate the Vulkan frame loop](engine/renderer/README.md#frame-lifecycle) from device setup, presentation, pipelines, draw passes and profiling.
+- [x] Add [CI builds](.github/workflows/ci.yml), local desktop regression tests and [per-frame CPU visibility checks](research/BATTLEFIELD.md#live-presentation-and-benchmark-checks).
+- [x] [Review the handoff to networking](research/SIMULATION.md#handoff-to-networking). Support interpolation from two consecutive ticks without looking ahead in a recording.
+
+**Exit check passed locally.** The 8,192-player, 240-tick recording and both reference PNGs matched Milestone 5 byte for byte. Across 5,400 frames, visible and near counts matched the CPU reference exactly and draw counts matched the archived runs. Linux passed the headless and standalone tests. macOS passed all 20 tests in Release and with AddressSanitizer and UndefinedBehaviorSanitizer.
+
 ### 6. Single-process authoritative networking
 
 - [ ] Build the server, client and independent load generator. Define tick IDs, sequence numbers, input validation and authoritative state publication.

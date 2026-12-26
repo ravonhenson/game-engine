@@ -250,8 +250,8 @@ std::span<const char* const> required_instance_extensions() {
 }
 
 VkSurfaceKHR create_surface(Window* window, VkInstance instance) {
-    VkMetalSurfaceCreateInfoEXT info{VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT};
-    info.pLayer = window->layer;
+    const VkMetalSurfaceCreateInfoEXT info{.sType = VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT,
+                                           .pLayer = window->layer};
 
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     if (vkCreateMetalSurfaceEXT(instance, &info, nullptr, &surface) != VK_SUCCESS) {

@@ -1,13 +1,18 @@
 #pragma once
-#include <istream>
+#include <span>
 #include <vector>
 
-#include "engine/engine.h"
+#include "engine/scene.h"
 #include "siege/replay.h"
 
 namespace battlefield {
 inline constexpr unsigned joints = 10, frames = 32;
 std::vector<engine::Mat4> gait();
+
+// Live presentation uses only two consecutive published ticks. Reject gaps,
+// changed rosters and extrapolation without touching the last displayed frame.
+[[nodiscard]] bool interpolate(const siege::Snapshot& previous, const siege::Snapshot& current,
+                               double alpha, std::span<engine::Instance> output);
 
 // Decode and verify once. The viewer samples an immutable sequence at arbitrary times.
 class Recording {

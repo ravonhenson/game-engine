@@ -1,0 +1,58 @@
+name: Engine checks
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  headless:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Siege
+            compiler: g++
+            siege: "ON"
+            build: Release
+            flags: ""
+          - name: Sanitizers
+            compiler: clang++
+            siege: "ON"
+            build: Debug
+            flags: -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all
+          - name: Standalone
+            compiler: g++
+            siege: "OFF"
+            build: Release
+            flags: ""
+    name: Linux / ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Configure
+        env:
+          CXX: ${{ matrix.compiler }}
+          CXXFLAGS: ${{ matrix.flags }}
+        run: >-
+          cmake -S . -B build/ci -DENGINE_BUILD_GRAPHICS=OFF
+          -DBUILD_SIEGE=${{ matrix.siege }} -DCMAKE_BUILD_TYPE=${{ matrix.build }}
+      - run: cmake --build build/ci --parallel 4
+      - run: ctest --test-dir build/ci --output-on-failure --no-tests=error
+
+  macos:
+    name: macOS / Build renderer and test without a desktop
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: brew install vulkan-headers vulkan-loader shaderc
+      - name: Configure
+        run: >-
+          cmake -S . -B build/ci -DENGINE_BUILD_GRAPHICS=ON -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_PREFIX_PATH="$(brew --prefix)"
+      - run: cmake --build build/ci --parallel 4
+      - run: ctest --test-dir build/ci -LE desktop --output-on-failure --no-tests=error

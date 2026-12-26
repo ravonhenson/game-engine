@@ -1,0 +1,198 @@
+#include "vulkan/context.h"
+
+#include <algorithm>
+#include <array>
+#include <format>
+#include <iostream>
+#include <optional>
+#include <string_view>
+#include <vector>
+
+#include "vulkan/check.h"
+
+namespace gpu {
+namespace {
+constexpr std::string_view kPortabilitySubset = "VK_KHR_portability_subset";
+// Called by the validation layer whenever we misuse the API.
+VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+                                             VkDebugUtilsMessageTypeFlagsEXT,
+                                             const VkDebugUtilsMessengerCallbackDataEXT* data,
+                                             void*) {
+    const auto level =
+        severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT ? "error" : "warning";
+    std::cerr << std::format("[vulkan {}] {}\n", level, data->pMessage);
+    return VK_FALSE;  // VK_TRUE would make the offending call fail
+}
+
+}  // namespace
+
+VkResult Context::init(platform::Window* owner, bool scene, engine::profile::RendererStats& stats) {
+    window = owner;
+    VK_TRY(createInstance());
+    surface = platform::create_surface(window, instance);
+    if (!surface) return VK_ERROR_SURFACE_LOST_KHR;
+    VK_TRY(pickPhysicalDevice(scene, stats));
+    VK_TRY(createLogicalDevice());
+    return createCommandBuffer();
+}
+
+Context::~Context() {
+    if (device) {
+        vkDestroyCommandPool(device, commandPool, nullptr);
+        vkDestroyDevice(device, nullptr);
+    }
+    if (surface) vkDestroySurfaceKHR(instance, surface, nullptr);
+    if (messenger) destroyMessenger(instance, messenger, nullptr);
+    if (instance) vkDestroyInstance(instance, nullptr);
+}
+VkResult Context::createInstance() {
+    const VkApplicationInfo appInfo{
+        .sType              = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .pApplicationName   = "Game Engine",
+        .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
+        .pEngineName        = "Game Engine",
+        .engineVersion      = VK_MAKE_VERSION(1, 0, 0),
+        .apiVersion         = VK_API_VERSION_1_3,
+    };
+
+    const auto platformExtensions = platform::required_instance_extensions();
+    std::vector<const char*> extensions(platformExtensions.begin(), platformExtensions.end());
+
+    extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+    extensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+
+    const std::array layers = {"VK_LAYER_KHRONOS_validation"};
+
+    const VkDebugUtilsMessengerCreateInfoEXT debugInfo{
+        .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
+
+        .messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
+                           VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
+
+        .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
+                       VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
+                       VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT,
+
+        .pfnUserCallback = debugCallback,
+    };
+
+    const VkInstanceCreateInfo createInfo{
+        .sType                   = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pNext                   = &debugInfo,
+        .flags                   = VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR,
+        .pApplicationInfo        = &appInfo,
+        .enabledLayerCount       = static_cast<uint32_t>(layers.size()),
+        .ppEnabledLayerNames     = layers.data(),
+        .enabledExtensionCount   = static_cast<uint32_t>(extensions.size()),
+        .ppEnabledExtensionNames = extensions.data(),
+    };
+    VK_TRY(vkCreateInstance(&createInfo, nullptr, &instance));
+    const auto createMessenger = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(
+        vkGetInstanceProcAddr(instance, "vkCreateDebugUtilsMessengerEXT"));
+    destroyMessenger = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
+        vkGetInstanceProcAddr(instance, "vkDestroyDebugUtilsMessengerEXT"));
+    if (!createMessenger || !destroyMessenger) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    return createMessenger(instance, &debugInfo, nullptr, &messenger);
+}
+// Physical device + queue family
+VkResult Context::pickPhysicalDevice(bool scene, engine::profile::RendererStats& stats) {
+    std::vector<VkPhysicalDevice> candidates;
+    VK_TRY(enumerate(candidates, vkEnumeratePhysicalDevices, instance));
+    for (VkPhysicalDevice candidate : candidates) {
+        VkPhysicalDeviceDriverProperties driver{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
+        };
+        VkPhysicalDeviceProperties2 properties{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            .pNext = &driver,
+        };
+        vkGetPhysicalDeviceProperties2(candidate, &properties);
+
+        if (driver.driverID == VK_DRIVER_ID_MOLTENVK) {
+            physicalDevice            = candidate;
+            stats.timestamp_period_ns = properties.properties.limits.timestampPeriod;
+            std::cout << std::format("GPU: {} ({} {})\n", properties.properties.deviceName,
+                                     driver.driverName, driver.driverInfo);
+            break;
+        }
+    }
+    if (physicalDevice == VK_NULL_HANDLE) return VK_ERROR_INITIALIZATION_FAILED;
+
+    uint32_t count = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &count, nullptr);
+    std::vector<VkQueueFamilyProperties> families(count);
+    vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &count, families.data());
+    std::optional<uint32_t> found;
+    for (uint32_t i = 0; i < families.size(); ++i) {
+        VkBool32 canPresent = VK_FALSE;
+        VK_TRY(vkGetPhysicalDeviceSurfaceSupportKHR(physicalDevice, i, surface, &canPresent));
+        if ((families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && canPresent &&
+            (!scene || (families[i].queueFlags & VK_QUEUE_COMPUTE_BIT))) {
+            found = i;
+            break;
+        }
+    }
+    if (!found) return VK_ERROR_INITIALIZATION_FAILED;
+    queueFamily          = *found;
+    stats.timestamp_bits = families[queueFamily].timestampValidBits;
+    return VK_SUCCESS;
+}
+VkResult Context::createLogicalDevice() {
+    std::vector<const char*> extensions = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+
+    // MoltenVK isn't 100% conformant (Metal lacks a few features). It advertises this
+    // extension to say so, and the spec requires us to enable it when present.
+
+    std::vector<VkExtensionProperties> available;
+    VK_TRY(enumerate(available, vkEnumerateDeviceExtensionProperties, physicalDevice, nullptr));
+    if (std::ranges::any_of(available, [](const VkExtensionProperties& e) {
+            return e.extensionName == kPortabilitySubset;
+        })) {
+        extensions.push_back(kPortabilitySubset.data());
+    }
+
+    VkPhysicalDeviceVulkan13Features features13{
+        .sType            = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+        .synchronization2 = VK_TRUE,  // simpler barriers and submits
+        .dynamicRendering = VK_TRUE,  // no VkRenderPass / VkFramebuffer objects
+    };
+
+    const float priority = 1.0f;
+    const VkDeviceQueueCreateInfo queueInfo{
+        .sType            = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = queueFamily,
+        .queueCount       = 1,
+        .pQueuePriorities = &priority,
+    };
+
+    const VkDeviceCreateInfo createInfo{
+        .sType                   = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .pNext                   = &features13,
+        .queueCreateInfoCount    = 1,
+        .pQueueCreateInfos       = &queueInfo,
+        .enabledExtensionCount   = static_cast<uint32_t>(extensions.size()),
+        .ppEnabledExtensionNames = extensions.data(),
+    };
+    VK_TRY(vkCreateDevice(physicalDevice, &createInfo, nullptr, &device));
+    vkGetDeviceQueue(device, queueFamily, 0, &queue);
+    return VK_SUCCESS;
+}
+VkResult Context::createCommandBuffer() {
+    const VkCommandPoolCreateInfo poolInfo{
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,  // re-record every frame
+        .queueFamilyIndex = queueFamily,
+    };
+    VK_TRY(vkCreateCommandPool(device, &poolInfo, nullptr, &commandPool));
+
+    const VkCommandBufferAllocateInfo allocInfo{
+        .sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool        = commandPool,
+        .level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1,
+    };
+    VK_TRY(vkAllocateCommandBuffers(device, &allocInfo, &commandBuffer));
+    return VK_SUCCESS;
+}
+
+}  // namespace gpu

@@ -1,0 +1,118 @@
+#include "engine/engine.h"
+
+#include <iostream>
+
+#include "vulkan/state.h"
+
+namespace engine {
+struct Engine::Impl {
+    platform::Window* window = nullptr;
+    std::unique_ptr<VulkanState> state;
+    ~Impl() {
+        state.reset();
+        if (window) platform::destroy_window(window);
+    }
+};
+Engine::Engine()  = default;
+Engine::~Engine() = default;
+bool Engine::open(int width, int height, const char* title,
+                  std::span<const EffectProgram> effects) {
+    if (impl || width <= 0 || height <= 0 || !title) return false;
+    for (const auto& program : effects) {
+        if (program.surface.empty() && program.resolve.empty()) return false;
+        if (program.packed && (program.surface.empty() || program.resolve.empty())) return false;
+    }
+    auto next    = std::make_unique<Impl>();
+    next->window = platform::create_window(width, height, title);
+    if (!next->window) return false;
+    next->state = std::make_unique<VulkanState>();
+    for (const auto& program : effects)
+        next->state->pipelines.effects.push_back({program});
+    const auto result = next->state->init(next->window, true);
+    if (result != VK_SUCCESS) {
+        std::cerr << "Renderer initialization failed (" << result << ")\n";
+        return false;
+    }
+    impl = std::move(next);
+    return true;
+}
+bool Engine::enable_profiling() {
+    return impl && impl->state->profiler.enable(impl->state->context.device) == VK_SUCCESS;
+}
+profile::RendererStats Engine::stats() const {
+    if (!impl) return {};
+    const auto& state    = *impl->state;
+    auto result          = state.profiler.stats;
+    result.width         = state.target.extent.width;
+    result.height        = state.target.extent.height;
+    result.device_memory = state.resources.allocations;
+    result.assets        = state.resources.resident();
+    return result;
+}
+bool Engine::poll(Input& input) {
+    if (!impl) return false;
+    platform::poll_events(impl->window, &input);
+    return !platform::should_close(impl->window);
+}
+Mesh Engine::load_mesh(const char* path) {
+    return impl ? impl->state->assets.loadMesh(path) : Mesh{};
+}
+Texture Engine::load_texture(const char* path) {
+    return impl ? impl->state->assets.loadTexture(path) : Texture{};
+}
+std::vector<Draw> Engine::load_model(const char* path) {
+    if (!impl) return {};
+    return impl->state->assets.loadModel(path);
+}
+bool Engine::release_assets() {
+    return impl && impl->state->assets.release();
+}
+bool Engine::render(const Camera& camera, std::span<const Draw> objects, PointLight light,
+                    Lighting lighting, const char* capture, const InstanceScene& instances) {
+    if (!impl) return false;
+    if (dot(lighting.sun_direction, lighting.sun_direction) < 1e-8f || lighting.exposure < 0 ||
+        !(lighting.shadow_extent > 0))
+        return false;
+    const auto& effects = impl->state->pipelines.effects;
+    if (lighting.effect.slot >= effects.size()) return false;
+    const bool packed = effects[lighting.effect.slot].program.packed;
+    auto valid        = [&](const Draw& item) {
+        // A packed frame and its resolve must agree on the meaning of every pixel.
+        if (const auto selected = item.material.effect) {
+            if (packed || selected->slot >= effects.size() ||
+                effects[selected->slot].program.packed)
+                return false;
+        }
+        return impl->state->assets.owns(item.mesh, item.material.texture) && item.scale.x &&
+               item.scale.y && item.scale.z;
+    };
+    for (const auto& item : objects)
+        if (!valid(item)) return false;
+    if (!instances.instances.empty()) {
+        // Bound all indexing before touching GPU memory or acquiring a swapchain image.
+        if (instances.instances.size() > 65535u * 64 || instances.models.size() > 65535 ||
+            instances.occluders.size() > 65535 || instances.poses.size() > (1u << 21) ||
+            (instances.joints == 0) != instances.poses.empty() ||
+            (instances.joints && instances.poses.size() % instances.joints))
+            return false;
+        for (const auto& model : instances.models) {
+            if (!(model.radius > 0) || !(model.lod_distance >= 0)) return false;
+            for (const Draw* item : {&model.near_mesh, &model.far_mesh}) {
+                if (!valid(*item)) return false;
+                if (instances.joints &&
+                    impl->state->resources.mesh(item->mesh).maxJoint >= instances.joints)
+                    return false;
+            }
+        }
+        const size_t poses = instances.joints ? instances.poses.size() / instances.joints : 1;
+        for (const auto& inst : instances.instances)
+            if (inst.model >= instances.models.size() || inst.pose >= poses || !(inst.scale > 0))
+                return false;
+    }
+    const auto result =
+        impl->state->drawFrame(camera, objects, light, lighting, capture, instances);
+    if (result != VK_SUCCESS) std::cerr << "Draw failed (" << result << ")\n";
+    return result == VK_SUCCESS;
+}
+
+}  // namespace engine

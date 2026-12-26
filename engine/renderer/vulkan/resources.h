@@ -5,9 +5,14 @@
 #include <memory>
 #include <vector>
 
-#include "assets/mesh.h"
-#include "engine/engine.h"
+#include "engine/camera.h"
+#include "engine/profile.h"
+#include "engine/scene.h"
 #include "platform/platform.h"
+
+namespace assets {
+struct Geometry;
+}
 
 namespace gpu {
 struct Allocation {
@@ -23,6 +28,7 @@ struct Buffer : Allocation {
     Buffer(const Buffer&)            = delete;
     Buffer& operator=(const Buffer&) = delete;
     ~Buffer();
+    void swap(Buffer& other) noexcept;
     void reset();
     VkResult write(const void* data, VkDeviceSize size);
 };

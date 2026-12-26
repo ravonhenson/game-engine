@@ -142,7 +142,7 @@ int run(const Options& opt) {
     if (opt.capture)
         draw(r.start);
     else if (opt.benchmark)
-        battlefield::measure(app, recording, r, draw);
+        battlefield::measure(app, recording, r, eye, scene, draw);
     else {
         sandbox::Viewer viewer(sandbox::courtyard);
         viewer.flight.max.y      = 95;

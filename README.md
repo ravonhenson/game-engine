@@ -63,7 +63,9 @@ Run `./build/gatehouse` to see physically based shading on a medieval courtyard 
 
 The scene demos share [controls and camera settings](apps/sandbox/controls.h). Move with WASD, hold Shift for speed, drag the left mouse button to look around, and use Q/E to descend or ascend. The camera can fly through objects. Escape exits each demo, including the minimal `./build/triangle` example. See [how to rebind a key or mouse button](engine/input/README.md) for per-demo overrides.
 
-Run `ctest --test-dir build --output-on-failure` with a desktop session and Metal access to exercise both rendering paths, keyboard focus, resizes, glTF material import and resource cleanup.
+Run `ctest --test-dir build --output-on-failure` with a desktop session and Metal access. Add `-L desktop` to isolate graphics tests, including [failed submission recovery](tests/frame_recovery.mm). Use `-LE desktop` to skip windowed tests. If CMake finds Python 3.9+, it also enables the [benchmark checks](tests/battlefield_profile.py).
+
+The [CI workflow](.github/workflows/ci.yml) tests Linux headless builds with GCC, Clang sanitizers and Siege disabled in a separate build. The macOS job compiles the renderer and shaders and runs the tests that need no desktop.
 
 ## Profiling
 
@@ -86,6 +88,6 @@ Start in [apps/sandbox/playground.cpp](apps/sandbox/playground.cpp). The [public
 - [engine_ecs](engine/ecs/README.md) provides a single-threaded world with chunked archetypes, typed queries and deferred structural changes. Games supply the components and rules.
 - [engine_simulation](engine/simulation/README.md) resolves collisions between equal-sized squares and static rectangles on an integer plane. Games choose the units, map and order of movement.
 - [engine_input](engine/input/README.md) exposes physical keys, button drags and signed axes. Applications map these to actions. The camera controller takes movement and look values without depending on a window.
-- [siege_simulation](games/siege/include/siege/world.h) links both libraries and owns the siege rules, spawn layout, commands and snapshots in stable player-ID order. The [sawmill](apps/headless/sawmill.cpp) links the same two engine libraries directly.
+- [siege_simulation](games/siege/include/siege/world.h) owns the siege rules, spawn layout, commands and [snapshot publication](research/SIMULATION.md#snapshot-ownership). The [sawmill](apps/headless/sawmill.cpp) links the same ECS and collision libraries directly.
 - The playground uses the public `engine` target, which exposes input and rendering types. The renderer privately uses `engine_assets` for glTF, `engine_platform` for macOS services and Vulkan for drawing. The low-level triangle and graphics test opt into `engine_vulkan`.
-- [battlefield_playback](apps/battlefield/playback.cpp) converts verified Siege snapshots into instance data. It links `siege_simulation` and the header-only `engine_scene` target, so interpolation tests can run headlessly. The [viewer](apps/battlefield/main.cpp) owns timing, controls and graphics handles.
+- [battlefield_playback](apps/battlefield/playback.cpp) converts Siege snapshots into instances using only `siege_simulation` and the header-only [engine_scene](engine/renderer/include/engine/scene.h) target. Both live interpolation and offline replay run headlessly. The [viewer](apps/battlefield/main.cpp) owns timing, controls and graphics handles.

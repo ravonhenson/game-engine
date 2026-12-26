@@ -54,6 +54,12 @@ The [viewer](../apps/battlefield/playback.cpp) runs the [same replay reader](../
 - Linux and macOS verified the same 8,192-player, 240-tick checksum of `11996162437181235753`. The earlier 720-tick recording still verifies as `2890438845040811698`.
 - At 2.5 s the individual, direct and CPU-indirect captures matched byte for byte. Across three repeated captures at each of 2.5, 2.508333 and 3.25 s, direct instancing was repeatable. Both compute variants differed from direct by zero to four pixels per 1,440,000-pixel frame. This is consistent with atomic compaction changing draw order at depth ties. Use the default path for image comparisons.
 
+### Live presentation and benchmark checks
+
+`Recording::sample` smooths facing using up to four future ticks available in an offline replay. For live data, [battlefield::interpolate](../apps/battlefield/playback.h) derives position and facing from just the two supplied snapshots. Pass an interpolation fraction from 0 to 1. Gaps, changed IDs, wrong output sizes and invalid fractions leave the previous frame intact. The [headless tests](../tests/playback.cpp) cover both paths.
+
+Since Milestone 5.5 the benchmark recomputes visibility and near counts on the CPU after the timed loop, including the wall test for occlusion. The [runner](../tools/profile_battlefield.py) checks each frame against these counts. CPU paths must match exactly. GPU paths allow a difference of one soldier at a floating-point boundary. The archived Milestone 5 measurements predate the `reference_visible` and `reference_detailed` fields.
+
 ## Reproduce
 
 Run on macOS with the [graphics prerequisites](../README.md#macos-graphics-build) and Python 3.9+. Keep the original window size and avoid concurrent GPU workloads. Assets are checked in. Regenerate them with `python3 tools/battlefield.py`.

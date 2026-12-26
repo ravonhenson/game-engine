@@ -5,6 +5,8 @@
 #include <limits>
 #include <stdexcept>
 
+#include "assets/mesh.h"
+
 namespace gpu {
 namespace {
 // Distinguish both scene changes and different engines, even at a reused address.

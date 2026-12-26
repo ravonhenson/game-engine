@@ -1,8 +1,10 @@
 #include "playback.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <sstream>
 
 #define CHECK(...)                                                                \
@@ -19,8 +21,11 @@ int main() {
     std::stringstream stream;
     stream << "BREACH1 2 8 7\n";
     const siege::Movement walk[] = {{1, 0, 1}, {2, 0, -1}};
+    const auto initial           = world.snapshot();
+    siege::PublishedSnapshot first;
     for (unsigned i = 0; i < 8; ++i) {
         CHECK(world.step(walk));
+        if (i == 0) first = world.snapshot();
         stream << "71 " << i + 1 << ' ' << world.checksum() << '\n';
     }
     siege::Replay trace(stream);
@@ -28,6 +33,27 @@ int main() {
     CHECK(view.checksum() == world.checksum() && view.ticks() == 8 && view.seed() == 7);
     CHECK(view.bytes() == 9 * 2 * sizeof(siege::Player));
     std::array<engine::Instance, 2> units;
+    // Two retained frames suffice for live presentation even after the world has advanced.
+    for (double alpha : {0., .5, 1.}) {
+        std::array<engine::Instance, 2> live;
+        CHECK(interpolate(*initial, *first, alpha, live));
+        view.sample(alpha / siege::tick_rate, units);
+        for (unsigned i = 0; i < live.size(); ++i) {
+            CHECK(live[i].position.z == units[i].position.z && live[i].pose == units[i].pose);
+            CHECK(live[i].yaw == units[i].yaw && live[i].model == i);
+        }
+    }
+    auto malformed              = *first;
+    malformed.players.back().id = 1;
+    units[0].pose               = 1234;
+    CHECK(!interpolate(*initial, malformed, .5, units));
+    CHECK(!interpolate(*initial, *initial, .5, units));
+    CHECK(!interpolate(*first, *initial, .5, units));
+    CHECK(!interpolate(*first, *world.snapshot(), .5, units));
+    CHECK(!interpolate(*initial, *first, .5, std::span(units).first(1)));
+    for (double alpha : {-1., 1.1, std::numeric_limits<double>::quiet_NaN()})
+        CHECK(!interpolate(*initial, *first, alpha, units));
+    CHECK(units[0].pose == 1234);
     // Seek in both directions. Sampling never steps or filters the verified recording.
     for (int i : {0, 1, 16, 3, 4, 7, 8, -2, 30}) {
         view.sample(i / 120., units);

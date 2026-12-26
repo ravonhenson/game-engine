@@ -7,7 +7,7 @@ class Instancing {
 public:
     VkDescriptorSetLayout layout{};
     VkDescriptorSet set{};
-    VkResult init(Resources& resources, VkShaderModule shader);
+    VkResult init(Resources& resources);
     void clear(VkDevice device);
     VkResult collect(VkDevice device, engine::profile::Frame& frame);
     VkResult prepare(Resources& resources, const engine::InstanceScene& scene,

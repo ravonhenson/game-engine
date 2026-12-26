@@ -4,20 +4,18 @@
 #include <bit>
 #include <cstring>
 
-namespace gpu {
-#define VK_TRY(call)                             \
-    do {                                         \
-        auto status = (call);                    \
-        if (status != VK_SUCCESS) return status; \
-    } while (false)
+#include "vulkan/check.h"
+#include "vulkan/shader.h"
 
+namespace gpu {
 VkResult Instancing::reserve(Resources& r, Slot slot, size_t bytes) {
     if (capacity_[slot] >= bytes) return VK_SUCCESS;
-    auto& b = buffers_[slot];
-    b.reset();
-    capacity_[slot] = 0;
+    // Preserve the bound descriptor if growing its replacement fails.
+    Buffer next;
     const auto size = std::bit_ceil(bytes);
-    VK_TRY(r.makeStream(b, size, slot == arguments ? VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT : 0));
+    VK_TRY(r.makeStream(next, size, slot == arguments ? VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT : 0));
+    auto& b = buffers_[slot];
+    b.swap(next);
     capacity_[slot] = size;
     const VkDescriptorBufferInfo info{b.handle, 0, size};
     const VkWriteDescriptorSet write{.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -30,7 +28,9 @@ VkResult Instancing::reserve(Resources& r, Slot slot, size_t bytes) {
     return VK_SUCCESS;
 }
 
-VkResult Instancing::init(Resources& r, VkShaderModule shader) {
+VkResult Instancing::init(Resources& r) {
+    Shader shader{r.device};
+    VK_TRY(shader.load("cull.comp.spv"));
     VkDescriptorSetLayoutBinding bindings[slots]{};
     for (unsigned i = 0; i < slots; ++i) {
         VkShaderStageFlags stages = 0;
@@ -68,7 +68,7 @@ VkResult Instancing::init(Resources& r, VkShaderModule shader) {
         .sType  = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .stage  = {.sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                    .stage  = VK_SHADER_STAGE_COMPUTE_BIT,
-                   .module = shader,
+                   .module = shader.module,
                    .pName  = "main"},
         .layout = computeLayout_};
     return vkCreateComputePipelines(r.device, VK_NULL_HANDLE, 1, &pipeline, nullptr, &pipeline_);
@@ -172,6 +172,7 @@ VkResult Instancing::prepare(Resources& r, const engine::InstanceScene& scene,
     if (indirect_) VK_TRY(upload(arguments, std::span(commands_).first(2 * modelCount_)));
     if (compute_) VK_TRY(upload(bounds, std::span(bounds_)));
     if (!std::ranges::equal(palette_, scene.poses)) {
+        palette_.clear();
         VK_TRY(upload(poses, scene.poses));
         palette_.assign(scene.poses.begin(), scene.poses.end());
     }

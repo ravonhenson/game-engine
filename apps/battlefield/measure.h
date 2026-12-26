@@ -1,10 +1,12 @@
 #pragma once
 
+#include <algorithm>
 #include <format>
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
 
+#include "engine/engine.h"
 #include "playback.h"
 
 namespace battlefield {
@@ -19,9 +21,34 @@ struct Sample {
     engine::profile::Frame frame;
 };
 
+// Re-evaluate the actual sampled transforms on the CPU, including the wall test.
+// A smaller tally than frustum culling alone cannot prove correct occlusion.
+struct Visibility {
+    unsigned visible = 0, detailed = 0;
+};
+inline Visibility reference_counts(const engine::Frustum& frustum, engine::Vec3 eye,
+                                   const engine::InstanceScene& scene) {
+    Visibility result;
+    for (const auto& unit : scene.instances) {
+        const auto& model  = scene.models[unit.model];
+        const auto center  = unit.position + engine::Vec3{0, model.center_y * unit.scale, 0};
+        const float radius = model.radius * unit.scale;
+        if (!frustum.intersects(center, radius)) continue;
+        if (scene.submission == engine::Submission::GpuOcclusion &&
+            std::ranges::any_of(scene.occluders,
+                                [&](const auto& wall) { return wall.hides(eye, center, radius); }))
+            continue;
+        ++result.visible;
+        const auto delta = center + eye * -1.f;
+        if (dot(delta, delta) < model.lod_distance * model.lod_distance) ++result.detailed;
+    }
+    return result;
+}
+
 // Drive the same fractional ticks for every backend, regardless of presentation speed.
 template <class Draw>
-void measure(engine::Engine& app, const Recording& recording, const Workload& run, Draw draw) {
+void measure(engine::Engine& app, const Recording& recording, const Workload& run,
+             const engine::Camera& camera, engine::InstanceScene scene, Draw draw) {
     using namespace engine;
     if (!app.enable_profiling()) throw std::runtime_error("profiling unavailable");
     const auto first = app.stats();
@@ -63,15 +90,23 @@ void measure(engine::Engine& app, const Recording& recording, const Workload& ru
                samples.front().frame.previous_instances->buffer_bytes, mem.count - allocated,
                stats.timestamp_bits, stats.timestamp_period_ns)
         << '\n';
-    for (const auto& sample : samples) {
-        const auto& f   = sample.frame;
-        const auto& pop = *f.previous_instances;
+    // Keep reference work out of all timed frames and avoid changing the caller's scene.
+    const Frustum frustum(view_projection(camera.position, camera.yaw, camera.pitch,
+                                          float(stats.width) / stats.height));
+    std::vector<Instance> reference(recording.players());
+    scene.instances = reference;
+    for (unsigned i = 0; i < samples.size(); ++i) {
+        recording.sample(run.start + double(i + run.warmup) / run.fps, reference);
+        const auto expected = reference_counts(frustum, camera.position, scene);
+        const auto& sample  = samples[i];
+        const auto& f       = sample.frame;
+        const auto& pop     = *f.previous_instances;
         std::cout
             << std::format(
-                   R"({{"event":"frame","wall_ms":{},"sample_ms":{},"prepare_ms":{},"record_ms":{},"submit_ms":{},"fence_ms":{},"acquire_ms":{},"present_ms":{},"gpu_ms":{},"visible":{},"detailed":{},"draws":{}}})",
+                   R"({{"event":"frame","wall_ms":{},"sample_ms":{},"prepare_ms":{},"record_ms":{},"submit_ms":{},"fence_ms":{},"acquire_ms":{},"present_ms":{},"gpu_ms":{},"visible":{},"detailed":{},"draws":{},"reference_visible":{},"reference_detailed":{}}})",
                    sample.wall_ms, sample.sample_ms, f.instances_ms, f.record_ms, f.submit_ms,
                    f.fence_ms, f.acquire_ms, f.present_ms, *f.previous_gpu_ms, pop.visible,
-                   pop.detailed, pop.draws)
+                   pop.detailed, pop.draws, expected.visible, expected.detailed)
             << '\n';
     }
 }

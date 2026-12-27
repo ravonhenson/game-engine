@@ -2,7 +2,7 @@
 
 **At 336 simulated players on the Linux bridge, the first resource we could isolate was the server socket's receive buffer.** Increasing only its requested size changed strict delivery from 0/3 to 3/3 passes. The worst dispatch p99 in the passing runs was 7.498 ms. The Mac loopback runs exposed a second problem. Long send and repair passes can consume all the time available to read incoming packets.
 
-These are local results from one Apple M5. The bridge uses separate Linux network namespaces in one VM. It isolates socket counters but shares CPU and physical hardware. The [independent-host study](BASELINE.md#independent-hosts) is deferred. No sustainable internet or physical-network capacity follows from these results.
+These are local results from one Apple M5. The bridge uses separate Linux network namespaces in one VM. It isolates socket counters but shares CPU and physical hardware. The subsequent [EC2 study](EC2.md) completed the independent-host comparison and verified generator headroom, link utilization and clock drift.
 
 ## Controlled receive-buffer comparison
 

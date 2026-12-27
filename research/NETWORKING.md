@@ -81,7 +81,7 @@ python3 tools/verify_match.py research/results/udp-bridge/server.txt \
 
 The [server](results/udp-bridge/server.txt) completed all 120 ticks with **5.119 ms dispatch p99** and 17,400 ACKs. Each snapshot needed two fragments. Nine injected losses on player 73 led to 18 repair datagrams. The [first worker](results/udp-bridge/left.txt) verified 1,244,160 remote updates and the [second](results/udp-bridge/right.txt) verified 1,261,440. Their startup uncertainty estimates were 23 µs and 9 µs. Both reached checksum `17929489914395795981`.
 
-The three containers used separate IPv4 addresses on the same Colima Linux VM. This checks routing and group accounting. The [clock test](../tests/network_groups.py) separately shifts the server's time origin by 9,000 seconds and drops the first probe. The [Milestone 7 study](RECEIVE.md) adds closing clock samples and per-namespace UDP counters. Independent physical machines remain a deferred check.
+The three containers used separate IPv4 addresses on the same Colima Linux VM. This checks routing and group accounting. The [clock test](../tests/network_groups.py) separately shifts the server's time origin by 9,000 seconds and drops the first probe. The [Milestone 7 study](RECEIVE.md) adds closing clock samples and per-namespace UDP counters. The [EC2 study](EC2.md) tested independent hosts. Sustained capacity with default socket buffers remains open.
 
 ### Local regression at 320 clients
 
@@ -119,6 +119,8 @@ A tick sequences each player's input stream. Session, tick and zero-based fragme
 
 ## Recovery and convergence
 
+The [delivery window](../games/siege/replication.cpp) accepts an ACK for published tick `t` when the session and owning endpoint match and the server read time falls in `[cutoff(t), cutoff(t + 3))`. At 60 Hz the interval is 50 ms. The upper bound is exclusive even if the socket wait wakes late. Each player counts once per tick. This rule also expires the final frames when no newer snapshot will reuse their slots.
+
 | Policy | After the initial full send |
 | --- | --- |
 | Strict | At the next two cutoffs, resend all fragments of each unacknowledged tick only to its missing recipients. Report failure if any required receipt is still unacknowledged after the final drain. |
@@ -145,7 +147,7 @@ Defaults are 64 players, 3,600 ticks, seed 2026, player 1, strict recovery, a lo
 | Control | Effect |
 | --- | --- |
 | Arrows | Take over the marked soldier. Left/right move along X, up/down along −Z/+Z. Release to stop. |
-| Space | Resume the recorded input stream at the next unsent tick. |
+| Space | Resume recorded input, or return to idle in single-player endpoint mode. |
 | P / I | Toggle predicted vs confirmed local position, and interpolated vs latest verified remote positions. Both switches affect presentation only. |
 | WASD, Q/E, Shift, drag | Fly, descend/ascend, accelerate and look. Movement releases follow. |
 | F / H | Toggle follow camera and diagnostics respectively. |
@@ -155,9 +157,17 @@ The gold diamond identifies the local soldier. The mint ring shows the latest co
 
 ![Player 12 at the breach with a 35 mm prediction correction highlighted in pink](results/live-m63/correction.png)
 
+### One player with headless bots
+
+Run `python3 tools/live_battlefield.py --split --players 64 --player 12` on the graphics build. The viewer joins as player 12 with a single socket. Two headless groups own IDs 1–11 and 13–64. A player at the edge of the roster needs just one group. The controlled soldier starts idle. Arrow keys steer it and Space returns it to idle.
+
+The launcher passes `--live --players 64 --ticks 3600 --player 12` to the viewer. The [player driver](../apps/network/player.cpp) starts with Siege's fixed spawn layout and uses verified UDP snapshots from tick 1. It keeps bounded prediction and assembly history. Only the bot processes need a recording. They use `siege_client --bots --replay FILE --player FIRST --count N` to send their assigned commands.
+
+The [shared session](../apps/network/session.cpp) manages joining, input deadlines, fragment reassembly, duplicate ACKs and the final drain. Each [replica](../games/siege/include/siege/replication.h) owns one player's protocol state. The viewer and bots report final checksums under `player` and `bots`. These interactive runs cannot verify an independent replay checksum after the player changes the match. Keep them out of capacity studies.
+
 ### Prediction and interpolation decisions
 
-- The [network worker](../apps/network/client.cpp) samples steering when sending a command. Other players follow their recorded commands. An independent world steps exactly the submitted inputs to check the resulting snapshots even when steering changes the original trace. The [viewer](../apps/battlefield/live.cpp) consumes the common spawn state and verified UDP snapshots. The checking world never supplies positions to draw after spawn. Rendering and socket work run on separate threads.
+- In the default replay mode, the [network worker](../apps/network/client.cpp) samples steering when sending a command. Other players follow their recorded commands. An independent world steps exactly the submitted inputs to check the resulting snapshots even when steering changes the original trace. The [viewer](../apps/battlefield/live.cpp) consumes the common spawn state and verified UDP snapshots. The checking world never supplies positions to draw after spawn. Rendering and socket work run on separate threads.
 - The [predictor](../games/siege/prediction.cpp) moves only the local soldier against the last verified positions of the others. It uses the same integer movement, wall and collision rules as the server. Crowd motion can change which moves succeed. On a newer confirmation, compare the stored prediction for that tick with its authoritative position, restore the confirmed roster, retire commands through that tick and replay later local commands. An older repair cannot rewind the local player. If more than 32 commands are pending, show confirmed motion until a snapshot covers the missing history.
 - The [feed](../apps/battlefield/live_feed.cpp) keeps 32 tagged snapshot slots because arrivals can skip or repair ticks. The remote playhead follows the 60 Hz cutoff clock, delayed by `--buffer-ticks` (0–8, default 2). Blend only between consecutive snapshots. A gap holds the latest available state at or before the playhead. Late repairs can fill the gap. **HOLD** signals a missing pair or suspended prediction. Increasing the buffer can reduce holds at the cost of more intentional display delay. The viewer plays through the final verified tick and excludes the wait for final ACKs from hold counts.
 - `--frame-trace` records one row per rendered frame from the first cutoff. It includes the player ID, monotonic time, confirmed and sent ticks, cutoff and verification times, lower remote tick, blend fraction, local positions, correction and replay counts, latest confirmation error, holds and display modes. Tick zero has no network timestamps. Several confirmations can occur between frames. Use the receiver measurements below for delivery percentiles. The extra checking and rendering work in a live run can affect scheduling.
@@ -198,6 +208,16 @@ Every timeline row is keyed by scheduled tick. Per-client verification time is r
 The client also counts receiver delays of 25,000 µs or more as late for comparison. Missing observations rank as infinite and appear separately from finite late arrivals. A missing exact snapshot costs N−1 logical remote updates. A complete trial requires N(N−1) × ticks exact remote updates for strict delivery. Convergence never credits a replacement to that exact total. A valid trial may still exceed the dispatch budget.
 
 The first-input clock and the cutoff clock answer different questions. Keep both when comparing lead settings. The load process shares CPU time among its sockets and records O(N × ticks) observations. Check generator capacity, scheduler delays, socket limits, queue growth and sustained throughput before drawing scaling conclusions.
+
+## Failed sends and scoring
+
+The server retries interrupted system calls. It stops immediately on any other send failure, including temporary socket pressure. The `server_failure` line identifies the phase, dispatch tick, affected snapshot, player ID, zero-based fragment, error number, temporary status and effective socket buffers. Dispatch tick zero denotes a control exchange outside the tick loop. A repair can target a snapshot older than the dispatch tick.
+
+With `--trace`, a row is complete only after that tick's initial send and scheduled repairs finish. Dispatch time still ends after the initial send. The baseline and sweep retain the completed rows under `partial_trace`. A failure during the final drain disqualifies the run even if every simulation row was written. No partial run receives a timing score. The [send failure test](../tests/send_failure.py) covers initial delivery, repair and drain using the real server loop and a scripted socket.
+
+Both capacity runners give the server the original replay. The server reports `replay_checked=1` when it compares every sealed batch to the recording. A [shared check](../tools/verify_match.py) requires identical commands, including warm-up ticks where movement may be blocked and produce the same checksum. Manual overrides are marked `workload=interactive`. The [archive reader](../tools/baseline_report.py) rechecks worker send p99, late batches, whole-tick p99 and missing observations against the samples used at capture. A missing whole-tick maximum bounds missing recipients between one and the worker's group size for that tick.
+
+These checks apply to new measurements. Historical server logs without individual ACK times cannot establish how many receipts crossed the deadline. Keep the original benchmark revision with its measurements.
 
 ## Dispatch sweep
 

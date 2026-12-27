@@ -28,10 +28,13 @@ if(TARGET siege_simulation)
     add_executable(protocol_test protocol.cpp)
     target_link_libraries(protocol_test PRIVATE siege_protocol)
     add_test(NAME protocol_test COMMAND protocol_test)
+    add_executable(replication_test replication.cpp)
+    target_link_libraries(replication_test PRIVATE siege_protocol)
+    add_test(NAME replication_test COMMAND replication_test)
     if(TARGET siege_client)
         add_executable(live_feed_test live_feed.cpp)
         target_include_directories(live_feed_test PRIVATE "${PROJECT_SOURCE_DIR}/apps/sandbox")
-        target_link_libraries(live_feed_test PRIVATE battlefield_feed engine_input)
+        target_link_libraries(live_feed_test PRIVATE battlefield_feed siege_clients engine_input)
         add_test(NAME live_feed_test COMMAND live_feed_test)
         add_executable(delivery_test delivery.cpp)
         target_include_directories(delivery_test PRIVATE "${PROJECT_SOURCE_DIR}/apps/network")
@@ -43,6 +46,18 @@ if(TARGET siege_simulation)
         set(profile_test "${CMAKE_CURRENT_SOURCE_DIR}/battlefield_profile.py")
         add_test(NAME profile_counts_test COMMAND Python3::Interpreter -B "${profile_test}")
         if(TARGET siege_client)
+            add_executable(failing_server failing_udp.cpp
+                           "${PROJECT_SOURCE_DIR}/apps/network/siege_server.cpp")
+            target_include_directories(failing_server PRIVATE "${PROJECT_SOURCE_DIR}/networking/include")
+            target_link_libraries(failing_server PRIVATE siege_protocol)
+            add_test(NAME udp_send_failure COMMAND Python3::Interpreter -B
+                     "${CMAKE_CURRENT_SOURCE_DIR}/send_failure.py" $<TARGET_FILE:failing_server>)
+            if(TARGET battlefield)
+                set(trace_viewer $<TARGET_FILE:battlefield>)
+            endif()
+            add_test(NAME trace_paths COMMAND Python3::Interpreter -B
+                     "${CMAKE_CURRENT_SOURCE_DIR}/trace_paths.py" $<TARGET_FILE_DIR:siege_server>
+                     ${trace_viewer})
             add_test(NAME udp_loopback COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/network.py" $<TARGET_FILE_DIR:siege_server>)
             add_test(NAME udp_groups COMMAND Python3::Interpreter -B
@@ -51,7 +66,9 @@ if(TARGET siege_simulation)
                      "${CMAKE_CURRENT_SOURCE_DIR}/udp_baseline.py" $<TARGET_FILE_DIR:siege_server>)
             add_test(NAME udp_hosts COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/udp_hosts.py" $<TARGET_FILE_DIR:siege_server>)
-            set_tests_properties(udp_loopback udp_groups udp_baseline udp_hosts PROPERTIES
+            add_test(NAME udp_aws_study COMMAND Python3::Interpreter -B
+                     "${CMAKE_CURRENT_SOURCE_DIR}/aws_study.py" $<TARGET_FILE_DIR:siege_server>)
+            set_tests_properties(udp_loopback udp_groups udp_baseline udp_hosts udp_aws_study PROPERTIES
                                  TIMEOUT 25 LABELS loopback RUN_SERIAL TRUE)
         endif()
     endif()

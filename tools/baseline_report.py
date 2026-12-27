@@ -4,11 +4,14 @@ from collections import defaultdict
 import json
 from pathlib import Path
 
-from baseline import score
+from baseline import BUDGET_US, DROP_EVERY, HZ, LEAD, score
 
 
 def read_matrix(path):
     head, *runs = map(json.loads, path.read_text().splitlines())
+    if (head["budget_us"], head["hz"], head["lead_ticks"], head["drop_every"]) != (
+            BUDGET_US, HZ, LEAD, DROP_EVERY):
+        raise ValueError("archive settings disagree with scorer")
     profiles = ([("integrated", w) for w in head["workers"]] if "hosts" in head else
                 [("simulation", 0)] + [(m, w) for w in head["workers"]
                                        for m in ("replication", "integrated")])
@@ -26,19 +29,17 @@ def read_matrix(path):
                 raise ValueError(f"unscored trial {key}")
             continue
         samples = run["samples"]
-        if (len(run["groups"]) != run["workers"] or
-                run["expected"] != head["recordings"][str(run["n"])]["checksum"] or
-                any(len(v) != length for v in samples.values()) or
-                any(len(v) != length for g in run["groups"] for v in g["samples"].values())):
+        if (run["expected"] != head["recordings"][str(run["n"])]["checksum"] or
+                int(run["server"]["ticks"]) != length):
             raise ValueError(f"inconsistent samples for {key}")
+        checked = run.copy()
+        score(checked, head["warmup"])
         if run["workers"]:
             parts = ("seal_us", "update_us", "encode_us", "fanout_us")
             if any(sum(samples[k][i] for k in parts) != delay
                    for i, delay in enumerate(samples["dispatch_us"])):
                 raise ValueError(f"stages disagree with dispatch for {key}")
-        checked = run.copy()
-        score(checked, head["warmup"])
-        if any(checked[k] != run[k] for k in ("valid", "passed", "timings_us")):
+        if any(checked.get(k) != run.get(k) for k in ("valid", "passed", "timings_us", "budget_met")):
             raise ValueError(f"scores disagree with samples for {key}")
     if remaining:
         raise ValueError(f"missing {len(remaining)} trials")

@@ -19,7 +19,8 @@ int main() {
     {
         World simulation(8192);
         Breach agents(2026);
-        auto initial       = simulation.snapshot();
+        auto initial = simulation.snapshot();
+        CHECK(*initial == spawn_state(max_players));
         const auto* buffer = initial->players.data();
         retained           = std::move(initial);
         CHECK(retained->players.data() == buffer);

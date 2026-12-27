@@ -196,6 +196,12 @@ std::span<const Movement> InputBuffer::seal() {
     return batch_;
 }
 
+bool Assembler::verified(const Fragment& p) const {
+    const auto& slot = slots_[p.tick % slots_.size()];
+    return p.tick == slot.state.tick && slot.verified && p.checksum == slot.checksum &&
+           p.session == session_ && p.players == players_ && valid(p);
+}
+
 PublishedSnapshot Assembler::receive(const Fragment& p) {
     if (!valid(p) || p.session != session_ || p.players != players_) return {};
     auto& slot = slots_[p.tick % slots_.size()];
@@ -205,6 +211,7 @@ PublishedSnapshot Assembler::receive(const Fragment& p) {
         slot.state.players.resize(players_);
         slot.checksum  = p.checksum;
         slot.remaining = groups(players_);
+        slot.verified  = false;
         slot.seen.assign(slot.remaining, false);
     }
     if (slot.checksum != p.checksum || slot.seen[p.index]) return {};
@@ -220,6 +227,7 @@ PublishedSnapshot Assembler::receive(const Fragment& p) {
     if (state_checksum(p.tick, slot.state.players) != slot.checksum)
         throw std::runtime_error("corrupt snapshot at tick " + std::to_string(p.tick));
     auto verified = std::make_shared<const Snapshot>(std::move(slot.state));
+    slot.verified = true;
     if (!latest_ || p.tick > latest_->tick) {
         previous_ = latest_ && p.tick - latest_->tick == 1 ? latest_ : nullptr;
         latest_   = verified;

@@ -2,8 +2,8 @@
 #include <atomic>
 #include <mutex>
 
-#include "client.h"
 #include "playback.h"
+#include "player.h"
 #include "siege/prediction.h"
 
 namespace battlefield {

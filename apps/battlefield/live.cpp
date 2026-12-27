@@ -5,10 +5,12 @@
 #include <iostream>
 #include <thread>
 
+#include "client.h"
 #include "common.h"
 #include "field.h"
 #include "live_controls.h"
 #include "siege/replay.h"
+#include "trace_paths.h"
 
 namespace battlefield {
 namespace {
@@ -17,7 +19,7 @@ using engine::udp::now;
 using experiment::number;
 struct Options {
     experiment::ClientOptions client;
-    unsigned player = 1, buffer = 2;
+    unsigned player = 1, buffer = 2, players = 0, ticks = 0;
     std::string trace, capture;
     double capture_time = 0;
 };
@@ -29,6 +31,10 @@ Options parse(int argc, char** argv) {
         const std::string_view key = argv[i], value = argv[i + 1];
         if (key == "--replay")
             opt.client.replay = value;
+        else if (key == "--players")
+            opt.players = number(value, 1, siege::max_players);
+        else if (key == "--ticks")
+            opt.ticks = number(value);
         else if (key == "--player")
             opt.player = number(value, 1, siege::max_players);
         else if (key == "--port")
@@ -53,10 +59,20 @@ Options parse(int argc, char** argv) {
         } else
             throw std::invalid_argument("invalid live option " + std::string(key));
     }
-    if (opt.client.replay.empty() || opt.trace == opt.client.replay ||
-        opt.capture == opt.client.replay || (!opt.capture.empty() && opt.capture == opt.trace) ||
+    experiment::check_trace_paths({opt.client.replay, opt.trace, opt.capture});
+    if (!opt.client.replay.empty()) {
+        if (opt.players || opt.ticks)
+            throw std::invalid_argument("--replay already sets --players and --ticks");
+        std::ifstream input(opt.client.replay);
+        const siege::Replay replay(input);
+        opt.players = replay.players();
+        opt.ticks   = replay.ticks();
+    } else if (!opt.players || !opt.ticks) {
+        throw std::invalid_argument("expected --replay or both --players and --ticks");
+    }
+    if (opt.player > opt.players || opt.capture_time > double(opt.ticks) / siege::tick_rate ||
         (opt.capture.empty() && opt.capture_time > 0))
-        throw std::invalid_argument("expected --replay and distinct live outputs");
+        throw std::invalid_argument("invalid player or capture time");
     return opt;
 }
 
@@ -111,23 +127,21 @@ Lighting diagnostics(const LiveFrame& frame, const LiveControls& controls, bool 
 }  // namespace
 
 int run_live(int argc, char** argv) {
-    const auto opt = parse(argc, argv);
-    std::ifstream input(opt.client.replay);
-    siege::Replay replay(input);
-    if (opt.player > replay.players() ||
-        opt.capture_time > double(replay.ticks()) / siege::tick_rate)
-        throw std::invalid_argument("player or capture time outside recording");
+    const auto opt    = parse(argc, argv);
+    const bool single = opt.client.replay.empty();
     const std::array programs{
         EffectProgram{SANDBOX_SHADER_DIR "toon.frag.spv", LIVE_SHADER_DIR "live.frag.spv"},
         EffectProgram{{}, LIVE_SHADER_DIR "live.frag.spv"}};
     Engine app;
-    if (!app.open(960, 540,
-                  "Breach Live   /   Arrows move  •  Space auto  •  WASD fly  •  F follow  •  P "
-                  "predict  •  I smooth  •  H HUD",
-                  programs))
+    if (!app.open(
+            960, 540,
+            single ? "Breach Live   /   Arrows move  •  Space idle  •  WASD fly  •  F follow"
+                   : "Breach Live   /   Arrows move  •  Space auto  •  WASD fly  •  F follow  •  "
+                     "P predict  •  I smooth  •  H HUD",
+            programs))
         return 1;
     const Field assets(app);
-    std::vector<Instance> units(replay.players());
+    std::vector<Instance> units(opt.players);
     auto scene = assets.scene(units);
     std::array models{assets.models[0], assets.models[1], assets.models[(opt.player - 1) % 2]};
     for (auto* draw : {&models.back().near_mesh, &models.back().far_mesh}) {
@@ -137,12 +151,14 @@ int run_live(int argc, char** argv) {
     scene.models = models;
     Camera eye{{3, 4, 8}, -.30f, -.70f};
     LiveControls controls;
-    LiveFeed feed(opt.player, replay.ticks());
+    LiveFeed feed(opt.player, opt.ticks);
     std::vector<Sample> samples;
     unsigned rendered = 0, holds = 0, interpolated = 0;
     bool captured = false;
-    auto worker =
-        std::async(std::launch::async, [&] { return experiment::run_clients(opt.client, &feed); });
+    auto worker   = std::async(std::launch::async, [&] {
+        if (single) return experiment::run_player(opt.client, opt.players, opt.ticks, feed);
+        return experiment::run_clients(opt.client, &feed);
+    });
     struct Cancel {
         LiveFeed& feed;
         ~Cancel() { feed.stop = true; }
@@ -193,8 +209,7 @@ int run_live(int argc, char** argv) {
         }
         // A long presentation buffer can outlive the worker's final ACK interval.
         // Only drain through the final tick if it actually arrived.
-        if (done && (frame.latest->tick != replay.ticks() || frame.lower->tick == replay.ticks()))
-            break;
+        if (done && (frame.latest->tick != opt.ticks || frame.lower->tick == opt.ticks)) break;
     }
     const int result = worker.get();
     if (!feed.cancelled() && !opt.capture.empty() && !captured)

@@ -32,6 +32,8 @@ struct Snapshot {
     bool operator==(const Snapshot&) const = default;
 };
 using PublishedSnapshot = std::shared_ptr<const Snapshot>;
+// The fixed spawn layout is also the initial state for a joining client.
+[[nodiscard]] Snapshot spawn_state(PlayerId count);
 [[nodiscard]] std::uint64_t state_checksum(std::uint64_t tick, std::span<const Player> players);
 
 // Single simulation thread. Only published snapshots may outlive the world

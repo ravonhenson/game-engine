@@ -123,9 +123,21 @@ The siege is the first demo for an engine shared by our games. Review each chang
 
 **Local exit check passed.** Another engineer can reproduce the baseline and inspect the first saturated resource. On the Linux bridge, changing only the server receive-buffer request moved strict delivery from 0/3 to 3/3 passes. The worst passing dispatch p99 was 7.498 ms. The Mac loopback traces also show long send and repair passes leaving no time to receive inputs.
 
-**Deferred validation**
+**7b. Independent-host validation complete**
 
-- [ ] Repeat the study on [independent physical hosts](research/BASELINE.md#independent-hosts) and verify generator headroom, link utilization and clock drift before claiming a sustainable network limit.
+- [x] Repeat the study on [independent hosts](research/EC2.md) and verify [generator headroom, link utilization and clock drift](research/EC2.md#checks-on-the-setup).
+
+The EC2 study identified server socket buffers as the first bottleneck. Sustained capacity remains a separate research question.
+
+### 7.5. Engine hardening before optimization
+
+- [x] Apply the same [ACK deadline](research/NETWORKING.md#recovery-and-convergence) during play and the final drain. Test receipt times on both sides of the boundary.
+- [x] Protect replay files from aliased capture and trace paths, including existing hard links.
+- [x] Keep completed ticks and [failure details](research/NETWORKING.md#failed-sends-and-scoring) when UDP sends fail. Exclude interrupted runs from performance scores.
+- [x] Check sealed commands in both strict sweeps and validate worker samples when importing an archive.
+- [x] Separate the [one-player session](research/NETWORKING.md#one-player-with-headless-bots) from replay verification. Exercise a human-controlled endpoint alongside separate bot processes.
+
+**Local exit check passed.** The [review](research/ARCHITECTURE_REVIEW.md) records the original failures. The UDP tests cover a manually steered player, bot and server converging on the same final state. The original Milestone 7 captures retain their original revision and scoring rules.
 
 ### 8. Rendering and networking experiments
 

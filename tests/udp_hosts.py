@@ -70,6 +70,7 @@ def local(build, folder):
           "shared counters duplicated or missing")
     check(run["diagnostics"]["source_ips"] == 1, "loopback reported multiple source IPs")
     check(run["server"]["acked"] == "98/98" and int(run["server"]["rcvbuf_bytes"]) > 0 and
+          int(run["server"]["sndbuf_bytes"]) > 0 and
           run["server"]["requested_rcvbuf_bytes"] == "0",
           "incomplete server report")
     check(len(run["samples"]["receive_window_us"]) == 14, "wrong receive window count")

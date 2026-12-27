@@ -7,6 +7,7 @@
 #include "live.h"
 #include "measure.h"
 #include "styles.h"
+#include "trace_paths.h"
 #include "viewer.h"
 
 namespace {
@@ -88,6 +89,7 @@ Options parse(int argc, char** argv) {
         opt.submission = Submission::GpuOcclusion;
     else
         throw std::invalid_argument("unknown submission mode");
+    if (opt.replay && opt.capture) experiment::check_trace_paths({opt.replay, opt.capture});
     return opt;
 }
 
@@ -159,7 +161,8 @@ int main(int argc, char** argv) try {
     std::cerr
         << "battlefield: " << e.what()
         << "\n"
-           "Usage: battlefield --live --replay FILE [--port N] [--player ID] [--buffer-ticks N]\n"
+           "Usage: battlefield --live (--replay FILE | --players N --ticks N) [--player ID] "
+           "[--port N]\n"
            "       battlefield [--replay FILE | --players N --ticks N --seed N] [--time SECONDS] "
            "[--fps N]\n"
            "    [--camera gate|overview] [--mode individual|instanced|indirect|gpu|occlusion]\n"

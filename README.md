@@ -104,6 +104,8 @@ python3 tools/live_battlefield.py --player 12
 
 Use the **arrow keys** to steer the marked soldier and **Space** to resume recorded commands. **WASD** flies the camera away and **F** returns to follow. **P** toggles local prediction, **I** toggles remote interpolation, **H** hides the overlay and **Escape** exits.
 
+To play through a single UDP endpoint, run `python3 tools/live_battlefield.py --split --player 12`. Headless workers drive the other soldiers. Your soldier starts idle, the arrow keys move it and Space returns it to idle. The viewer needs no replay in [this mode](research/NETWORKING.md#one-player-with-headless-bots).
+
 The gold diamond marks the controlled player. The mint ring tracks the latest confirmed position. Pink flashes show prediction corrections. See [live diagnostics](research/NETWORKING.md#live-battlefield) for the timing controls, loss settings and frame traces.
 
 ### Other scenes

@@ -2,6 +2,7 @@
 #include <iostream>
 #include <stdexcept>
 
+#include "client.h"
 #include "engine/udp.h"
 #include "live_controls.h"
 
@@ -30,7 +31,10 @@ int main(int argc, char** argv) {
         opt.port   = std::stoi(argv[2]);
         keys.set(Key::Up, true);
         CHECK(controls.read(keys, feed, camera, .016f) && feed.manual());
-        CHECK(!experiment::run_clients(opt, &feed));
+        if (opt.replay == "--single")
+            CHECK(!experiment::run_player(opt, 2, 12, feed));
+        else
+            CHECK(!experiment::run_clients(opt, &feed));
         const auto frame = feed.frame(engine::udp::now(), 0, false);
         CHECK(frame.local.confirmed == 12 && frame.local.position == Player{1, 375, -3100});
         CHECK(frame.latest && frame.latest->players[0] == frame.local.position);

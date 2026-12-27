@@ -96,16 +96,18 @@ def authority(build):
                 client.sendto(struct.pack("!4sQQIB", b"SG\x01\x03", epoch, 1, 1, 9), address)
                 frame = client.recv(1200)
                 check(struct.unpack("!ii", frame[34:]) == (375, -2500), "missing input moved player")
+                other.sendto(struct.pack("!4sQQI", b"SG\x01\x04", epoch, 1, 1), address)
                 client.sendto(struct.pack("!4sQQI", b"SG\x01\x04", epoch, 1, 1), address)
             summary = fields(server.communicate(timeout=3)[0])
             check(server.returncode == 1 and summary["missing_inputs"] == "1" and
-                  summary["rejected"] == "2", "missing input should invalidate run")
+                  summary["rejected"] == "3" and summary["acked"] == "1/1",
+                  "bad endpoint or missing input accepted")
         finally:
             if server.poll() is None:
                 server.kill()
 
 
-def manual(build, folder):
+def manual(build, folder, split=False):
     path = folder / "manual.trace"
     subprocess.run([build / "breach", "--players", "2", "--ticks", "12", "--record", path],
                    check=True)
@@ -113,10 +115,31 @@ def manual(build, folder):
     with subprocess.Popen(args, stdout=subprocess.PIPE, text=True) as server:
         try:
             port = fields(server.stdout.readline())["port"]
-            subprocess.run([build / "live_feed_test", path, port], timeout=5, check=True)
+            if split:
+                bot = [build / "siege_client", "--bots", "--replay", path, "--player", "2",
+                       "--port", port]
+                with subprocess.Popen(bot, stdout=subprocess.PIPE, text=True) as worker:
+                    try:
+                        player = subprocess.check_output([build / "live_feed_test", "--single", port],
+                                                         text=True, timeout=5)
+                        bots, _ = worker.communicate(timeout=3)
+                        check(worker.returncode == 0 and bots.startswith("bots first=2 clients=1")
+                              and player.startswith("player id=1 "), "incorrect player ownership")
+                    finally:
+                        if worker.poll() is None:
+                            worker.kill()
+            else:
+                log = subprocess.check_output([build / "live_feed_test", path, port],
+                                              text=True, timeout=5)
+                check(fields(log)["workload"] == "interactive", "unlabelled manual override")
             output, _ = server.communicate(timeout=3)
-            check(server.returncode == 0 and fields(output)["missing_inputs"] == "0",
+            check(server.returncode == 0 and fields(output)["missing_inputs"] == "0" and
+                  fields(output)["replay_checked"] == "0",
                   "manual inputs missed the server")
+            if split:
+                check(fields(output)["acked"] == "24/24" and fields(bots)["checksum"] ==
+                      fields(player)["checksum"] == fields(output)["checksum"],
+                      "independent player and bot did not receive the same final state")
         finally:
             if server.poll() is None:
                 server.kill()
@@ -127,4 +150,5 @@ if __name__ == "__main__":
         dispatch(Path(sys.argv[1]), Path(path))
         policies(Path(sys.argv[1]), Path(path))
         manual(Path(sys.argv[1]), Path(path))
+        manual(Path(sys.argv[1]), Path(path), split=True)
     authority(Path(sys.argv[1]))

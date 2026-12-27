@@ -8,30 +8,8 @@ import sys
 import tempfile
 
 from network_study import fields, rows
-
-
-BUDGET_US = 25_000
-
-
-def percentile(samples, percent):
-    return sorted(samples)[(len(samples) * percent - 1) // 100]
-
-
-def measure(timeline, warmup, ticks):
-    if len(timeline) != warmup + ticks:
-        raise ValueError("incomplete dispatch trace")
-    start = timeline[0]["cutoff_us"]
-    delays = []
-    for i, row in enumerate(timeline):
-        cutoff = row["cutoff_us"]
-        if (row["tick"] != i + 1 or cutoff != start + i * 1_000_000 // 60 or
-                not cutoff <= row["sealed_us"] <= row["published_us"] <= row["dispatched_us"]):
-            raise ValueError("invalid dispatch trace")
-        delays.append(row["dispatched_us"] - cutoff)
-    window = delays[warmup:]
-    return dict(p50_us=percentile(window, 50), p95_us=percentile(window, 95),
-                p99_us=percentile(window, 99), late=sum(d >= BUDGET_US for d in window),
-                dispatch_us=delays)
+from verify_match import (BUDGET_US, DROP_EVERY, measure, percentile, send_failure,
+                          verify_server_samples, verify_summaries)
 
 
 def run(args, n, folder):
@@ -42,8 +20,9 @@ def run(args, n, folder):
     cmd = [args.build / "breach", *roster, "--seed", "2026", "--record", source]
     expected = fields(subprocess.check_output(cmd, text=True))["checksum"]
     target = str(min(n, 12))
-    host = [args.build / "siege_server", *roster, "--port", "0", "--policy", "strict",
-            "--drop-every", "13", "--drop-player", target, "--trace", trace]
+    host = [args.build / "siege_server", "--replay", source, "--mode", "integrated",
+            "--port", "0", "--policy", "strict", "--drop-every", str(DROP_EVERY),
+            "--drop-player", target, "--trace", trace]
     with subprocess.Popen(host, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as server:
         try:
             ready = fields(server.stdout.readline())
@@ -62,6 +41,8 @@ def run(args, n, folder):
         finally:
             if server.poll() is None:
                 server.kill()
+    if failure := send_failure(output, trace):
+        return failure
     if not trace.exists() or not output:
         return dict(passed=False, error=(error or client.stderr or "no server trace").strip())
     summary = fields(output)
@@ -70,19 +51,23 @@ def run(args, n, folder):
     exact = reports.get("exact", {})
     timeline = list(rows(trace))
     stats = measure(timeline, args.warmup, args.ticks)
-    if percentile(stats["dispatch_us"], 99) != int(summary["dispatch_p99_us"]):
-        raise ValueError("server percentile disagrees with trace")
+    if int(summary["session"]) != timeline[0]["cutoff_us"]:
+        raise ValueError("wrong server timeline")
+    samples = {key: [row[key] for row in timeline] for key in ("missing_inputs", "different_batch")}
+    verify_server_samples(summary, dict(samples, dispatch_us=stats["dispatch_us"]), n, "integrated")
     # Check correctness over the entire session, even during timing warm-up.
-    receipts = n * total
-    updates = receipts * (n - 1)
-    valid = (server.returncode == client.returncode == 0 and summary["checksum"] == expected
-             and summary["missing_inputs"] == "0" and summary["acked"] == f"{receipts}/{receipts}"
-             and receiver.get("mismatches") == exact.get("missing") == "0"
-             and receiver.get("remote_updates") == f"{updates}/{updates}"
-             and (not args.live or (reports.get("live", {}).get("confirmed") == str(total)
-                                    and reports["live"].get("cancelled") == "0")))
-    return dict(passed=valid and stats["p99_us"] < BUDGET_US, valid=valid, expected=expected,
-                server=summary, client=receiver, exact=exact, live=reports.get("live"), **stats)
+    result = dict(expected=expected, server=summary, client=receiver, exact=exact,
+                  live=reports.get("live"), **stats)
+    try:
+        verify_summaries(summary, [("client", receiver, exact)])
+        if server.returncode or client.returncode or summary["checksum"] != expected:
+            raise ValueError("nonzero exit or wrong final state")
+        if args.live and (reports.get("live", {}).get("confirmed") != str(total) or
+                          reports["live"].get("cancelled") != "0"):
+            raise ValueError("incomplete live view")
+    except (ValueError, KeyError) as exc:
+        return dict(result, valid=False, passed=False, error=str(exc))
+    return dict(result, valid=True, passed=stats["p99_us"] < BUDGET_US)
 
 
 def main():
@@ -117,7 +102,7 @@ def main():
                     except subprocess.TimeoutExpired as exc:
                         name = Path(exc.cmd[0]).name
                         result = dict(passed=False, error=f"{name} timed out after {exc.timeout:g} s")
-                    except RuntimeError as exc:
+                    except (OSError, KeyError, ValueError, RuntimeError) as exc:
                         result = dict(passed=False, error=str(exc))
                 passed[n] += result["passed"]
                 print(json.dumps(dict(n=n, run=index + 1, **result), separators=(",", ":")),

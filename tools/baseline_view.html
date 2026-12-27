@@ -87,6 +87,12 @@ function table(preferred){
     el('title').textContent=title(r);
     el('error').textContent=r.error||'';
     el('resources').textContent=r.timings_us?'CPU '+cpu(r.server)+' · Peak '+(r.server.peak_rss_kib/1024).toFixed(1)+' MiB':'';
+    if(r.server_failure){
+        const f=r.server_failure;
+        el('resources').textContent='Last complete tick '+f.last_complete_tick+' · Snapshot '+f.failed_tick+
+            ' · Player '+f.player+' · Fragment '+f.fragment+' · '+(f.temporary==='1'?'Temporary':'Other')+
+            ' send error · Send buffer '+fmt(f.sndbuf_bytes)+' B · Receive buffer '+fmt(f.rcvbuf_bytes)+' B';
+    }
     el('inspector').hidden=!r.timings_us;
     if(!r.timings_us)return;
     el('legend').replaceChildren();

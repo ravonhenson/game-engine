@@ -12,12 +12,13 @@ import sys
 import tempfile
 import time
 
-from dispatch_sweep import BUDGET_US, measure, percentile
 from network_study import fields, rows
-from verify_match import verify_summaries
+from verify_match import (BUDGET_US, DROP_EVERY, measure, percentile, send_failure,
+                          verify_server_samples, verify_summaries)
 
 SEED, HZ, LEAD = 2026, 60, 2
-DELAY_US, JITTER_US, DROP_EVERY = 3000, 4000, 13
+DELAY_US, JITTER_US = 3000, 4000
+WORKER_SAMPLES = ("send_us", "queued", "overdue_us", "whole_us")
 
 
 def distribution(values):
@@ -61,27 +62,50 @@ def stages(timeline, warmup, ticks, simulation):
     return samples
 
 
-def read_batches(path, timeline, client, exact):
+def read_batches(path, timeline):
     batches = list(rows(path))
     if len(batches) != len(timeline) or any(
             b["tick"] != s["tick"] or b["cutoff_us"] != s["cutoff_us"]
             for b, s in zip(batches, timeline)):
         raise ValueError("worker and server timelines disagree")
-    data = {k: [b[k] for b in batches] for k in ("send_us", "queued", "overdue_us", "whole_us")}
+    return {k: [b[k] for b in batches] for k in WORKER_SAMPLES}
+
+
+def verify_worker_samples(data, client, exact, ticks):
+    """Check the same full-session evidence on capture and archive import."""
+    for key in WORKER_SAMPLES:
+        values = data.get(key)
+        minimum = -1 if key == "whole_us" else 0
+        if (not isinstance(values, list) or len(values) != ticks or
+                any(type(v) is not int or v < minimum for v in values)):
+            raise ValueError(f"invalid worker samples for {key}")
     whole = percentile([v if v >= 0 else float("inf") for v in data["whole_us"]], 99)
+    # A missing whole-tick maximum identifies at least one missing recipient.
+    # Per-recipient counts cannot be reconstructed from these maxima alone.
+    absent = data["whole_us"].count(-1)
     lead_us = LEAD * 1_000_000 // HZ
     if (percentile(data["send_us"], 99) != int(client["send_p99_us"]) or
             sum(t >= lead_us for t in data["send_us"]) != int(client["late_send_batches"]) or
-            (-1 in data["whole_us"]) != bool(int(exact["missing"])) or
+            not absent <= int(exact["missing"]) <= absent * int(client["clients"]) or
             ("missing" if whole == float("inf") else str(whole)) != exact["whole_p99_us"]):
         raise ValueError("worker samples disagree with report")
-    return data
 
 
 def score(trial, warmup):
     """Only a complete integrated trial can support a capacity claim."""
+    if "server_failure" in trial or "partial_trace" in trial:
+        raise ValueError("interrupted server dispatch")
     server = trial["server"]
     samples = trial["samples"]
+    if (len(trial["exit_codes"]) != trial["workers"] + 1 or
+            any(type(code) is not int for code in trial["exit_codes"]) or
+            len(trial["groups"]) != trial["workers"]):
+        raise ValueError("incomplete process set")
+    length = int(server["ticks"])
+    if (int(server["players"]) != trial["n"] or not 0 <= warmup < length or
+            any(not isinstance(values, list) or len(values) != length or
+                any(type(v) is not int or v < 0 for v in values) for values in samples.values())):
+        raise ValueError("invalid server samples")
     timings = {key[:-3]: distribution(values[warmup:])
                for key, values in samples.items() if key.endswith("_us")}
     errors = []
@@ -90,10 +114,10 @@ def score(trial, warmup):
     if server["checksum"] != trial["expected"]:
         errors.append("wrong final state")
     if trial["mode"] != "simulation":
-        if (percentile(samples["dispatch_us"], 99) != int(server["dispatch_p99_us"]) or
-                sum(samples["missing_inputs"]) != int(server["missing_inputs"]) or
-                sum(samples["different_batch"]) != int(server["different_batches"])):
-            raise ValueError("server samples disagree with report")
+        verify_server_samples(server, samples, trial["n"], trial["mode"])
+        for group in trial["groups"]:
+            verify_worker_samples(group["samples"], group["client"], group["exact"],
+                                  len(samples["dispatch_us"]))
         try:
             verify_summaries(server, [(i, w["client"], w["exact"])
                                       for i, w in enumerate(trial["groups"], 1)])
@@ -155,21 +179,22 @@ def read_trial(trial, warmup, ticks, trace, logs, batch_traces):
         raise ValueError("incomplete worker set")
     if any(trial["exit_codes"]):
         trial["logs"] = logs
+    if failure := send_failure(logs[0], trace):
+        trial.update(failure)
+        raise RuntimeError(failure["error"])
     if not trace.is_file():
         raise RuntimeError(logs[0].strip() or "no server trace")
     summary = trial["server"] = fields(logs[0])
     timeline = list(rows(trace))
     if (not timeline or int(summary["players"]) != n or int(summary["ticks"]) != total or
-            (not simulation and (summary["mode"] != mode or
-                                 int(summary["session"]) != timeline[0]["cutoff_us"] or
-                                 int(summary["injected_drops"]) != total // DROP_EVERY))):
+            (not simulation and int(summary["session"]) != timeline[0]["cutoff_us"])):
         raise ValueError("wrong workload")
     trial["samples"] = stages(timeline, warmup, ticks, simulation)
     trial["groups"] = []
     for i, log in enumerate(logs[1:]):
         reports = {line.split()[0]: fields(line) for line in log.splitlines() if line.strip()}
         client = reports["client"]
-        batches = read_batches(batch_traces[i], timeline, client, reports["exact"])
+        batches = read_batches(batch_traces[i], timeline)
         trial["groups"].append(dict(client=client, exact=reports["exact"], samples=batches))
     score(trial, warmup)
 

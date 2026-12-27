@@ -1,14 +1,23 @@
 """Run the authoritative server and the interactive Vulkan client on localhost."""
 import argparse
+from contextlib import ExitStack
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
 
+def launch(stack, command):
+    process = stack.enter_context(subprocess.Popen(command, stdout=subprocess.PIPE, text=True))
+    stack.callback(lambda: process.terminate() if process.poll() is None else None)
+    return process
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build", type=Path, default=Path("build"))
+    parser.add_argument("--split", action="store_true",
+                        help="join as one player and drive the other IDs in headless processes")
     parser.add_argument("--players", type=int, default=64)
     parser.add_argument("--player", type=int, default=1)
     parser.add_argument("--ticks", type=int, default=3600)
@@ -33,35 +42,45 @@ def main():
     with tempfile.TemporaryDirectory() as path:
         recording = Path(path) / "live.trace"
         roster = ["--players", str(args.players), "--ticks", str(args.ticks)]
-        subprocess.run([args.build / "breach", *roster, "--seed", str(args.seed),
-                        "--record", recording], check=True)
+        if not args.split or args.players > 1:
+            subprocess.run([args.build / "breach", *roster, "--seed", str(args.seed),
+                            "--record", recording], check=True)
         command = [args.build / "siege_server", *roster, "--port", "0", "--policy",
                    args.policy, "--drop-every", str(args.drop_every), "--drop-player", str(args.player)]
-        with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as server:
-            try:
-                ready = server.stdout.readline()
-                if not ready.startswith("listening port="):
-                    raise RuntimeError("could not start the loopback server")
-                port = ready.split()[1].split("=")[1]
-                view = [args.build / "battlefield", "--live", "--replay", recording, "--port", port,
-                        "--player", str(args.player), "--lead-ticks", str(args.lead_ticks),
-                        "--buffer-ticks", str(args.buffer_ticks), "--delay-us", str(args.delay_us),
-                        "--jitter-us", str(args.jitter_us)]
-                if args.capture:
-                    view.extend(["--capture", args.capture, "--time", str(args.time)])
-                if args.frame_trace:
-                    view.extend(["--frame-trace", args.frame_trace])
-                result = subprocess.run(view, stdout=subprocess.PIPE, text=True)
-                print(result.stdout, end="")
-                # Escape closes early. A completed match must include the server's verdict.
-                if result.returncode or "cancelled=1" in result.stdout:
-                    return result.returncode
-                output, _ = server.communicate(timeout=3)
+        with ExitStack() as stack:
+            server = launch(stack, command)
+            ready = server.stdout.readline()
+            if not ready.startswith("listening port="):
+                raise RuntimeError("could not start the loopback server")
+            port = ready.split()[1].split("=")[1]
+            connection = ["--port", port, "--lead-ticks", str(args.lead_ticks),
+                          "--delay-us", str(args.delay_us), "--jitter-us", str(args.jitter_us)]
+            workers = []
+            if args.split:
+                # Split at the controlled ID. Nobody else may claim that endpoint.
+                for first, count in ((1, args.player - 1),
+                                     (args.player + 1, args.players - args.player)):
+                    if count:
+                        workers.append(launch(stack, [args.build / "siege_client", "--bots",
+                                              "--replay", recording, "--player", str(first),
+                                              "--count", str(count), *connection]))
+            source = roster if args.split else ["--replay", recording]
+            view = [args.build / "battlefield", "--live", *source, *connection,
+                    "--player", str(args.player), "--buffer-ticks", str(args.buffer_ticks)]
+            if args.capture:
+                view.extend(["--capture", args.capture, "--time", str(args.time)])
+            if args.frame_trace:
+                view.extend(["--frame-trace", args.frame_trace])
+            result = subprocess.run(view, stdout=subprocess.PIPE, text=True)
+            print(result.stdout, end="")
+            if result.returncode or "cancelled=1" in result.stdout:
+                return result.returncode
+            for process in [*workers, server]:
+                output, _ = process.communicate(timeout=3)
                 print(output, end="")
-                return result.returncode or server.returncode
-            finally:
-                if server.poll() is None:
-                    server.terminate()
+                if process.returncode:
+                    return process.returncode
+            return 0
 
 
 if __name__ == "__main__":

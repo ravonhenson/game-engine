@@ -3,6 +3,8 @@
 
 #include "common.h"
 #include "recording.h"
+#include "siege/replication.h"
+#include "trace_paths.h"
 
 namespace {
 using namespace experiment;
@@ -56,9 +58,9 @@ Options parse(int argc, char** argv) {
     }
     if (opt.mode != "integrated" && opt.replay.empty())
         throw std::invalid_argument("simulation and replication require --replay FILE");
-    if (!opt.replay.empty() && (shape || opt.trace == opt.replay || opt.policy != Policy::strict))
-        throw std::invalid_argument(
-            "replay sets players and ticks, requires strict policy and a distinct trace");
+    if (!opt.replay.empty() && (shape || opt.policy != Policy::strict))
+        throw std::invalid_argument("replay sets players and ticks and requires strict policy");
+    check_trace_paths({opt.replay, opt.trace});
     if (opt.mode == "simulation" && network)
         throw std::invalid_argument("simulation does not accept network options");
     return opt;
@@ -67,11 +69,6 @@ Options parse(int argc, char** argv) {
 struct Peer {
     Endpoint endpoint{};
     Time nonce{};
-};
-struct Delivery {
-    Tick tick{};
-    std::vector<Bytes> packets;
-    std::vector<bool> acknowledged;
 };
 struct Sample {
     Time cutoff, sealed, published, encoded, dispatched, first_input;
@@ -100,43 +97,38 @@ public:
                   << std::endl;
         join();
         InputBuffer inputs(session_, opt_.players);
+        DeliveryWindow deliveries(session_, opt_.players, opt_.ticks, opt_.policy);
         const Usage start;
         // Two final repair opportunities and one last ACK interval. Never wait
         // for receipts to advance the simulation.
         for (Tick t = 1; t <= Tick(opt_.ticks) + retries + 1; ++t) {
+            dispatch_tick_           = t;
             const auto deadline      = cutoff(session_, t);
             const auto receive_start = now();
             unsigned received        = 0;
             while (auto packet = socket_.receive_until(deadline)) {
                 ++received;
-                if (!handle(*packet, inputs)) ++rejected_;
+                if (!handle(*packet, inputs, deliveries)) ++rejected_;
             }
+            Sample sample{};
             std::span<const Movement> batch;
             if (t <= opt_.ticks) {
                 batch             = inputs.seal();
                 const auto sealed = now();
                 state = simulation ? simulation->advance(batch) : recording.frames[t - 1].snapshot;
                 const auto published = now();
-                auto& frame          = frames_[t % frames_.size()];
-                frame.tick           = t;
-                frame.packets        = encode(session_, *state);
-                frame.acknowledged.assign(opt_.players, false);
-                const auto encoded = now();
+                const auto& frame    = deliveries.publish(*state);
+                const auto encoded   = now();
                 send(frame, false);
-                samples_.push_back({deadline, sealed, published, encoded, now(),
-                                    inputs.first_received().value_or(0), inputs.missing(),
-                                    receive_start, received});
+                sample = {deadline,         sealed,        published,
+                          encoded,          now(),         inputs.first_received().value_or(0),
+                          inputs.missing(), receive_start, received};
                 missing_ += inputs.missing();
             }
             const auto before = repairs_;
-            for (unsigned age = 1; age <= retries && age < t; ++age) {
-                const auto tick = t - age;
-                if (tick > opt_.ticks || (opt_.policy == Policy::eventual && tick < opt_.ticks))
-                    continue;
-                send(frames_[tick % frames_.size()], true);
-            }
+            for (unsigned age = 1; age <= retries; ++age)
+                if (const auto* frame = deliveries.repair(t, age)) send(*frame, true);
             if (t <= opt_.ticks) {
-                auto& sample    = samples_.back();
                 sample.finished = now();
                 sample.repairs  = repairs_ - before;
                 // A precomputed snapshot cannot reveal a wrong command. Compare
@@ -146,8 +138,10 @@ public:
                     sample.different = true;
                     ++different_;
                 }
+                samples_.push_back(sample);
             }
         }
+        dispatch_tick_   = 0;
         const auto usage = Usage().since(start);
         // Freeze the match before the closing clock exchange. Late commands
         // and ACKs cannot change the outcome during the diagnostic interval.
@@ -159,7 +153,7 @@ public:
                     reply_clock(std::get<ClockProbe>(*msg), *packet);
             }
         }
-        return report(*state, usage);
+        return report(*state, usage, deliveries);
     }
 
 private:
@@ -167,14 +161,32 @@ private:
     SocketSet socket_;
     std::vector<Peer> peers_;
     Time session_{};
-    std::array<Delivery, retries + 1> frames_;
+    Tick dispatch_tick_{};
     std::vector<Sample> samples_;
-    std::uint64_t missing_{}, rejected_{}, bytes_{}, repairs_{}, dropped_{}, acks_{};
+    std::uint64_t missing_{}, rejected_{}, bytes_{}, repairs_{}, dropped_{};
     std::uint64_t late_inputs_{}, different_{};
 
+    void transmit(PlayerId id, std::span<const std::uint8_t> bytes, std::string_view phase,
+                  Tick tick = 0, unsigned fragment = 0) {
+        const auto result = socket_.try_send(0, peers_[id - 1].endpoint, bytes);
+        if (result) return;
+
+        // Stop on the first failed datagram. An interrupted fanout or repair
+        // never contributes a row to the completed dispatch samples.
+        std::cout << "server_failure phase=" << phase << " session=" << session_
+                  << " dispatch_tick=" << dispatch_tick_ << " failed_tick=" << tick
+                  << " last_complete_tick=" << samples_.size() << " player=" << id
+                  << " fragment=" << fragment << " errno=" << result.error.value()
+                  << " temporary=" << result.temporary() << " payload_bytes=" << bytes_
+                  << " repair_packets=" << repairs_
+                  << " sndbuf_bytes=" << socket_.send_buffer_bytes()
+                  << " rcvbuf_bytes=" << socket_.receive_buffer_bytes() << std::endl;
+        write_trace();
+        throw std::system_error(result.error, "UDP sendto");
+    }
     void welcome(PlayerId id) {
         const auto& peer = peers_[id - 1];
-        socket_.send(0, peer.endpoint, encode(Start{peer.nonce, id, session_, opt_.policy}));
+        transmit(id, encode(Start{peer.nonce, id, session_, opt_.policy}), "start");
     }
     void join() {
         std::set<Endpoint> endpoints;
@@ -200,10 +212,11 @@ private:
         if (p.session != session_ || !p.id || p.id > peers_.size() ||
             peers_[p.id - 1].endpoint != packet.from)
             return false;
-        socket_.send(0, packet.from, encode(ClockReply{p, packet.received, now()}));
+        transmit(p.id, encode(ClockReply{p, packet.received, now()}), "clock");
         return true;
     }
-    bool handle(const engine::udp::Datagram& packet, InputBuffer& inputs) {
+    bool handle(const engine::udp::Datagram& packet, InputBuffer& inputs,
+                DeliveryWindow& deliveries) {
         const auto msg = decode(packet.bytes);
         if (!msg) return false;
         auto owns = [&](PlayerId id) {
@@ -226,12 +239,7 @@ private:
             return false;
         }
         const auto* a = std::get_if<Ack>(&*msg);
-        if (!a || !owns(a->id) || a->session != session_) return false;
-        auto& frame = frames_[a->tick % frames_.size()];
-        if (frame.tick != a->tick) return false;
-        if (!frame.acknowledged[a->id - 1]) ++acks_;
-        frame.acknowledged[a->id - 1] = true;
-        return true;
+        return a && owns(a->id) && deliveries.acknowledge(*a, packet.received);
     }
     void send(const Delivery& frame, bool repair) {
         for (unsigned i = 0; i < peers_.size(); ++i) {
@@ -244,53 +252,53 @@ private:
                     continue;
                 }
                 const auto& bytes = frame.packets[part];
-                socket_.send(0, peers_[i].endpoint, bytes);
+                transmit(i + 1, bytes, repair ? "repair" : "initial", frame.tick, part);
                 bytes_ += bytes.size();
                 if (repair) ++repairs_;
             }
         }
     }
-    int report(const Snapshot& state, const Usage& usage) const {
+    void write_trace() const {
+        if (opt_.trace.empty()) return;
+        auto out = output(opt_.trace);
+        out << "tick,cutoff_us,sealed_us,published_us,dispatched_us,first_input_us,missing_"
+               "inputs,encoded_us,finished_us,repair_packets,different_batch,receive_start_us,"
+               "datagrams_read\n";
+        Tick tick = 0;
+        for (const auto& s : samples_)
+            out << ++tick << ',' << s.cutoff << ',' << s.sealed << ',' << s.published << ','
+                << s.dispatched << ',' << s.first_input << ',' << s.missing << ',' << s.encoded
+                << ',' << s.finished << ',' << s.repairs << ',' << s.different << ','
+                << s.receive_start << ',' << s.received << '\n';
+        out.close();
+    }
+    int report(const Snapshot& state, const Usage& usage, const DeliveryWindow& deliveries) const {
         std::vector<Time> dispatch, ingress;
         for (const auto& s : samples_) {
             dispatch.push_back(s.dispatched - s.cutoff);
             ingress.push_back(s.first_input ? s.published - s.first_input : missing);
         }
-        if (!opt_.trace.empty()) {
-            auto out = output(opt_.trace);
-            out << "tick,cutoff_us,sealed_us,published_us,dispatched_us,first_input_us,missing_"
-                   "inputs,encoded_us,finished_us,repair_packets,different_batch,receive_start_us,"
-                   "datagrams_read\n";
-            Tick tick = 0;
-            for (const auto& s : samples_)
-                out << ++tick << ',' << s.cutoff << ',' << s.sealed << ',' << s.published << ','
-                    << s.dispatched << ',' << s.first_input << ',' << s.missing << ',' << s.encoded
-                    << ',' << s.finished << ',' << s.repairs << ',' << s.different << ','
-                    << s.receive_start << ',' << s.received << '\n';
-            out.close();
-        }
+        write_trace();
         const auto expected = Tick(opt_.players) * opt_.ticks;
-        const auto& last    = frames_[opt_.ticks % frames_.size()];
         std::set<IPv4> sources;
         for (const auto& peer : peers_)
             sources.insert(peer.endpoint.address);
-        const bool complete =
-            opt_.policy == Policy::strict
-                ? acks_ == expected
-                : std::ranges::all_of(last.acknowledged, [](bool bit) { return bit; });
         std::cout << "server policy=" << name(opt_.policy) << " ticks=" << state.tick
                   << " players=" << opt_.players << " session=" << session_
                   << " checksum=" << state_checksum(state.tick, state.players)
                   << " missing_inputs=" << missing_ << " rejected=" << rejected_
-                  << " acked=" << acks_ << "/" << expected << " payload_bytes=" << bytes_
-                  << " injected_drops=" << dropped_ << " repair_packets=" << repairs_
+                  << " acked=" << deliveries.acknowledged() << "/" << expected
+                  << " payload_bytes=" << bytes_ << " injected_drops=" << dropped_
+                  << " repair_packets=" << repairs_
                   << " first_input_to_publish_p99_us=" << p99(ingress)
                   << " dispatch_p99_us=" << p99(dispatch) << " mode=" << opt_.mode
+                  << " replay_checked=" << !opt_.replay.empty()
                   << " different_batches=" << different_ << " late_inputs=" << late_inputs_
                   << " requested_rcvbuf_bytes=" << opt_.receive_bytes
                   << " rcvbuf_bytes=" << socket_.receive_buffer_bytes()
+                  << " sndbuf_bytes=" << socket_.send_buffer_bytes()
                   << " source_ips=" << sources.size() << usage << '\n';
-        return missing_ || different_ || !complete ? 1 : 0;
+        return missing_ || different_ || !deliveries.complete() ? 1 : 0;
     }
 };
 }  // namespace

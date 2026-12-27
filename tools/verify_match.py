@@ -2,8 +2,59 @@
 import argparse
 from pathlib import Path
 
-from dispatch_sweep import BUDGET_US
-from network_study import fields
+from network_study import fields, rows
+
+BUDGET_US = 25_000
+DROP_EVERY = 13
+
+
+def percentile(samples, percent):
+    return sorted(samples)[(len(samples) * percent - 1) // 100]
+
+
+def measure(timeline, warmup, ticks):
+    if len(timeline) != warmup + ticks:
+        raise ValueError("incomplete dispatch trace")
+    start = timeline[0]["cutoff_us"]
+    delays = []
+    for i, row in enumerate(timeline):
+        cutoff = row["cutoff_us"]
+        if (row["tick"] != i + 1 or cutoff != start + i * 1_000_000 // 60 or
+                not cutoff <= row["sealed_us"] <= row["published_us"] <= row["dispatched_us"]):
+            raise ValueError("invalid dispatch trace")
+        delays.append(row["dispatched_us"] - cutoff)
+    window = delays[warmup:]
+    return dict(p50_us=percentile(window, 50), p95_us=percentile(window, 95),
+                p99_us=percentile(window, 99), late=sum(d >= BUDGET_US for d in window),
+                dispatch_us=delays)
+
+
+def send_failure(log, trace):
+    """Keep completed rows for diagnosis, even if the error came during the final drain."""
+    for line in log.splitlines():
+        if line.startswith("server_failure "):
+            info = fields(line)
+            message = (f"UDP send failure during {info['phase']} at dispatch tick "
+                       f"{info['dispatch_tick']} (errno {info['errno']})")
+            return dict(server_failure=info, partial_trace=list(rows(trace)) if trace.is_file() else [],
+                        error=message, passed=False, valid=False)
+    return None
+
+
+def verify_server_samples(server, samples, n, mode):
+    dispatch = samples["dispatch_us"]
+    # Historical baseline captures predate the explicit replay marker.
+    if server.get("replay_checked", "1") != "1":
+        raise ValueError("server did not compare sealed commands to the recording")
+    if (int(server["players"]) != n or int(server["ticks"]) != len(dispatch) or
+            server["mode"] != mode or int(server["injected_drops"]) != len(dispatch) // DROP_EVERY):
+        raise ValueError("wrong server workload")
+    if (any(v not in (0, 1) for v in samples["different_batch"]) or
+            any(not 0 <= v <= n for v in samples["missing_inputs"]) or
+            percentile(dispatch, 99) != int(server["dispatch_p99_us"]) or
+            sum(samples["missing_inputs"]) != int(server["missing_inputs"]) or
+            sum(samples["different_batch"]) != int(server["different_batches"])):
+        raise ValueError("server samples disagree with report")
 
 
 def report(path, kind):
@@ -26,11 +77,15 @@ def verify_summaries(server, groups):
         raise ValueError("expected a nonempty strict session")
     if int(server["missing_inputs"]) or server["acked"] != f"{receipts}/{receipts}":
         raise ValueError("server missed inputs or acknowledgements")
+    # The original standalone group logs predate replay comparison. Both
+    # capacity runners separately require the field in verify_server_samples.
     if int(server.get("different_batches", 0)):
         raise ValueError("server received commands differing from the recording")
 
     ranges = []
     for path, client, exact in groups:
+        if client.get("workload", "replay") != "replay":
+            raise ValueError(f"{path} used interactive inputs")
         if (int(client["roster"]) != n or any(client[key] != server[key]
                 for key in ("session", "ticks", "policy", "checksum"))):
             raise ValueError(f"{path} belongs to a different session, workload or state")

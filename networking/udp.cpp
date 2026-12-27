@@ -16,6 +16,13 @@ namespace {
 [[noreturn]] void fail(const char* operation) {
     throw std::system_error(errno, std::generic_category(), operation);
 }
+int buffer_bytes(int socket, int option) {
+    int bytes{};
+    socklen_t size = sizeof(bytes);
+    if (getsockopt(socket, SOL_SOCKET, option, &bytes, &size))
+        fail(option == SO_SNDBUF ? "UDP SO_SNDBUF" : "UDP SO_RCVBUF");
+    return bytes;
+}
 sockaddr_in address(Endpoint endpoint) {
     sockaddr_in addr{};
     addr.sin_family      = AF_INET;
@@ -73,11 +80,11 @@ std::uint16_t SocketSet::port(std::size_t local) const {
 }
 
 int SocketSet::receive_buffer_bytes(std::size_t local) const {
-    int bytes{};
-    socklen_t size = sizeof(bytes);
-    if (getsockopt(sockets_.at(local).fd, SOL_SOCKET, SO_RCVBUF, &bytes, &size))
-        fail("UDP SO_RCVBUF");
-    return bytes;
+    return buffer_bytes(sockets_.at(local).fd, SO_RCVBUF);
+}
+
+int SocketSet::send_buffer_bytes(std::size_t local) const {
+    return buffer_bytes(sockets_.at(local).fd, SO_SNDBUF);
 }
 
 void SocketSet::request_receive_buffer(int bytes, std::size_t local) {
@@ -86,7 +93,8 @@ void SocketSet::request_receive_buffer(int bytes, std::size_t local) {
         fail("UDP SO_RCVBUF request");
 }
 
-void SocketSet::send(std::size_t local, Endpoint to, std::span<const std::uint8_t> bytes) const {
+SendResult SocketSet::try_send(std::size_t local, Endpoint to,
+                               std::span<const std::uint8_t> bytes) const {
     if (!to.address || !to.port || bytes.empty() || bytes.size() > max_payload)
         throw std::invalid_argument("invalid UDP destination or datagram length");
     const auto addr = address(to);
@@ -95,8 +103,14 @@ void SocketSet::send(std::size_t local, Endpoint to, std::span<const std::uint8_
         n = sendto(sockets_.at(local).fd, bytes.data(), bytes.size(), MSG_DONTWAIT,
                    reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
     } while (n < 0 && errno == EINTR);
-    if (n < 0) fail("UDP sendto");
-    if (std::size_t(n) != bytes.size()) throw std::runtime_error("short UDP send");
+    if (n < 0) return {{errno, std::generic_category()}};
+    if (std::size_t(n) != bytes.size()) return {std::make_error_code(std::errc::io_error)};
+    return {};
+}
+
+void SocketSet::send(std::size_t local, Endpoint to, std::span<const std::uint8_t> bytes) const {
+    if (auto result = try_send(local, to, bytes); !result)
+        throw std::system_error(result.error, "UDP sendto");
 }
 
 std::optional<Datagram> SocketSet::receive_until(Time deadline) {

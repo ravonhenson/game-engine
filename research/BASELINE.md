@@ -112,6 +112,8 @@ Process CPU is 100 × (user + system) / elapsed wall time, where 100% is one cor
 
 ## Independent hosts
 
+For a temporary three-machine setup, follow the [EC2 lab guide](../infra/aws/README.md). Its runner checks rack-level spread placement and automates both worker counts. The following manual procedure also works on a private LAN.
+
 Use [host_study.py](../tools/host_study.py) on a dedicated private network with the same source and Release build on each machine. It generates the workload locally, saves one process log, counter delta and CSV per trial, and records platform, source revision, executable hash and recording hash. Run the server on one physical host and the workers on separate physical hosts. Record the actual machine and switch assignments with the results. A count of distinct IP addresses cannot establish physical separation.
 
 Run the following in separate terminals on those machines. Substitute the private IPv4 address of the server, the local network interface and its negotiated speed on each machine. Start all roles within the 30-second registration window. The default port is UDP 4040.

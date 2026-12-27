@@ -17,19 +17,27 @@ engine::PointXZ movement_delta(Movement input) {
     return {input.dx * speed, input.dz * speed};
 }
 
-World::World(PlayerId count) : grid_(make_collision_grid()) {
+Snapshot spawn_state(PlayerId count) {
     if (!count || count > max_players) throw std::invalid_argument("invalid player count");
+    Snapshot spawn;
+    spawn.players.reserve(count);
+    for (PlayerId i = 0; i < count; ++i) {
+        const int slot = i / 2;
+        const int x    = (slot % 2 ? -1 : 1) * (375 + 750 * ((slot % 64) / 2));
+        const int z    = (i % 2 ? 1 : -1) * (2500 + 750 * (slot / 64));
+        spawn.players.push_back({i + 1, x, z});
+    }
+    return spawn;
+}
+
+World::World(PlayerId count) : players_(spawn_state(count).players), grid_(make_collision_grid()) {
     moves_.resize(count);
-    players_.resize(count);
     // Spawn each side together. IDs still alternate sides in the replay protocol.
     for (PlayerId side = 0; side < 2; ++side) {
         for (PlayerId i = side; i < count; i += 2) {
-            int slot    = i / 2;
-            int x       = (slot % 2 ? -1 : 1) * (375 + 750 * ((slot % 64) / 2));
-            int z       = (side ? 1 : -1) * (2500 + 750 * (slot / 64));
-            players_[i] = {i + 1, x, z};
-            (void)entities_.create(players_[i]);
-            if (!grid_.insert({x, z})) throw std::logic_error("invalid spawn layout");
+            const auto& player = players_[i];
+            (void)entities_.create(player);
+            if (!grid_.insert({player.x, player.z})) throw std::logic_error("invalid spawn layout");
         }
     }
 }

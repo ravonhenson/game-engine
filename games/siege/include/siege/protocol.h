@@ -96,6 +96,8 @@ class Assembler {
 public:
     Assembler(Time session, unsigned players) : session_(session), players_(players) {}
     [[nodiscard]] PublishedSnapshot receive(const Fragment& part);
+    // Only completed slots still in the assembly window can trigger a repeat ACK.
+    [[nodiscard]] bool verified(const Fragment& part) const;
     // Late repairs are still returned for accounting. They never rewind the replica.
     [[nodiscard]] PublishedSnapshot latest() const { return latest_; }
     [[nodiscard]] PublishedSnapshot previous() const { return previous_; }
@@ -106,6 +108,7 @@ private:
         std::uint64_t checksum{};
         std::vector<bool> seen;
         unsigned remaining{};
+        bool verified{};
     };
     Time session_;
     unsigned players_;

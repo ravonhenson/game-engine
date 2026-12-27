@@ -39,3 +39,11 @@ with tempfile.TemporaryDirectory() as folder:
         raise AssertionError("presentation failed to reach the last snapshot")
     if any(int(b["confirmed"]) < int(a["confirmed"]) for a, b in zip(frames, frames[1:])):
         raise AssertionError("a late packet rewound the displayed replica")
+
+    split = subprocess.check_output([sys.executable, "-B", launcher, "--build", sys.argv[1],
+                                     "--split", "--players", "6", "--player", "3",
+                                     "--ticks", "30", "--drop-every", "5"], text=True, timeout=10)
+    if ("bots first=1 clients=2" not in split or "bots first=4 clients=3" not in split or
+            "player id=3 " not in split or "acked=180/180" not in split or
+            "confirmed=30" not in split or "client policy=" in split):
+        raise AssertionError(split)

@@ -1,4 +1,5 @@
 """Check all baseline controls, accounting boundaries and a false-positive replay."""
+from copy import deepcopy
 import json
 from pathlib import Path
 import socket
@@ -6,11 +7,14 @@ import struct
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
+from unittest.mock import patch
 
 tools = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(tools))
 from baseline import score, stages
 from baseline_report import read_matrix
+import dispatch_sweep
 from dispatch_sweep import percentile
 from network_study import fields
 
@@ -35,6 +39,38 @@ def boundaries():
         raise AssertionError("accepted an unordered stage")
 
 
+def contradictory_archives(header, runs, folder):
+    index = next(i for i, run in enumerate(runs) if run["workers"] == 1)
+    invalid = folder / "invalid.jsonl"
+
+    def reject(change):
+        altered = deepcopy(runs)
+        run = altered[index]
+        change(run, run["groups"][0])
+        invalid.write_text("\n".join(map(json.dumps, [header, *altered])))
+        try:
+            read_matrix(invalid)
+        except ValueError:
+            return
+        raise AssertionError("accepted contradictory worker evidence")
+
+    def corrupt_sample(key, tick, value):
+        def change(run, worker):
+            worker["samples"][key][tick] = value
+        reject(change)
+
+    corrupt_sample("whole_us", 1, -1)
+    corrupt_sample("send_us", 0, 1_000_000)
+    corrupt_sample("overdue_us", 0, -1)
+    reject(lambda r, w: w["client"].update(late_send_batches="99"))
+    reject(lambda r, w: w["samples"].pop("queued"))
+    reject(lambda r, w: w["client"].update(workload="interactive"))
+    reject(lambda r, w: r["server"].update(replay_checked="0"))
+    reject(lambda r, w: r.update(budget_met=not r["budget_met"]))
+    reject(lambda r, w: r.update(partial_trace=[]))
+    reject(lambda r, w: r.update(exit_codes=[]))
+
+
 def matrix(build, folder):
     path = folder / "short.jsonl"
     cmd = [sys.executable, "-B", tools / "baseline.py", "--build", build, "--out", path,
@@ -51,6 +87,7 @@ def matrix(build, folder):
                    timeout=3, check=True)
     embedded = html.read_text().split('id="results">')[1].split('</script>')[0]
     check(json.loads(embedded)["runs"] == runs, "report lost trial samples")
+    contradictory_archives(header, runs, folder)
     truncated = folder / "truncated.jsonl"
     truncated.write_text("\n".join(path.read_text().splitlines()[:-1]))
     try:
@@ -67,7 +104,8 @@ def matrix(build, folder):
         if not r["workers"]:
             check("dispatch" not in r["timings_us"] and not r["groups"], "synthetic dispatch")
             continue
-        check(server["acked"] == "70/70" and server["injected_drops"] == "1", "wrong delivery")
+        check(server["acked"] == "70/70" and server["injected_drops"] == "1" and
+              server["replay_checked"] == "1", "wrong delivery or missing replay comparison")
         check(sum(int(w["client"]["clients"]) for w in r["groups"]) == 5, "wrong roster")
         check(all(len(w["samples"]["send_us"]) == 14 for w in r["groups"]), "lost batch")
         dispatch = samples["dispatch_us"]
@@ -81,6 +119,30 @@ def matrix(build, folder):
         server["different_batches"] = "1"
         score(r, 1)
         check(not r["valid"] and not r["passed"], "wrong warm-up commands accepted")
+
+
+def sweep_wrong_input(build, folder):
+    # A blocked movement and neutral input give identical states for the whole match.
+    # Only the worker reads this modified recording. Tick 51 is in warm-up.
+    run = subprocess.run
+
+    def altered_worker(cmd, *args, **kwargs):
+        if cmd[0] == build / "siege_client":
+            idx = cmd.index("--replay") + 1
+            lines = cmd[idx].read_text().splitlines(keepends=True)
+            check(lines[51][24] == "6", "unexpected workload")
+            lines[51] = lines[51][:24] + "4" + lines[51][25:]
+            cmd = list(cmd)
+            cmd[idx] = folder / "alternate.trace"
+            cmd[idx].write_text("".join(lines))
+        return run(cmd, *args, **kwargs)
+
+    options = SimpleNamespace(build=build, ticks=9, warmup=51, live=False)
+    with patch.object(subprocess, "run", altered_worker):
+        result = dispatch_sweep.run(options, 32, folder)
+    check(result["server"]["acked"] == "1920/1920" and result["client"]["mismatches"] == "0"
+          and result["server"]["different_batches"] == "1" and not result["valid"]
+          and not result["passed"] and "differing" in result["error"], "false sweep pass")
 
 
 def wrong_input(build, folder):
@@ -119,4 +181,5 @@ if __name__ == "__main__":
     boundaries()
     with tempfile.TemporaryDirectory() as folder:
         matrix(Path(sys.argv[1]), Path(folder))
+        sweep_wrong_input(Path(sys.argv[1]), Path(folder))
         wrong_input(Path(sys.argv[1]), Path(folder))

@@ -1,5 +1,7 @@
 # Breach crowd rendering
 
+The replay viewer opens at [Cinder Gate at dusk](#cinder-gate-at-dusk). The original study below uses `--scene classic`, which is still the default for the profiling script and the live UDP viewer.
+
 At 1600 × 900 on an Apple M5, direct instancing drew **8,192 animated soldiers in 49 draw calls** including the environment, shadows and fullscreen pass. The same overhead view with one draw per soldier required 16,429 calls. Frame time at p99 fell from **16.55 to 8.70 ms**. Direct instancing remains the default.
 
 [Gate capture](results/battlefield-m5/gate.png) · [Overview capture](results/battlefield-m5/overview.png) · [Run summaries](results/battlefield-m5/report.json) · [5,400 frame samples](results/battlefield-m5/frames.jsonl.gz)
@@ -69,9 +71,43 @@ cmake -S . -B build/release -DENGINE_BUILD_GRAPHICS=ON -DCMAKE_BUILD_TYPE=Releas
 cmake --build build/release -j
 ctest --test-dir build/release --output-on-failure
 python3 tools/profile_battlefield.py
-./build/release/battlefield --replay build/release/replays/8192.trace --camera gate --time 2.5
+./build/release/battlefield --replay build/release/replays/8192.trace --scene classic --camera gate --time 2.5
 ```
 
 The [runner](../tools/profile_battlefield.py) writes recordings to `build/release/replays/` and the chart, report and gzip-compressed JSON lines to `build/release/battlefield-m5/`. Each line holds one launch's configuration and measured frames. The report records commands, hardware, compiler, executable and trace digests, run order and pooled nearest-rank percentiles.
 
 Each case uses seed 2026, a four-second recording, 24 warm-up frames and 180 measured frames. Sampling starts at 2 s and advances by 1/120 s regardless of wall time. The last unmeasured submission retrieves the preceding timestamps and counts. The second pass reverses case order, giving 360 frames per point. The archived runs used AppleClang 21, MoltenVK 1.4.2, Vulkan validation, a single frame in flight and FIFO presentation. The sweep stops at Siege's current population limit. It establishes no saturation point.
+
+## Cinder Gate at dusk
+
+![The attackers approach Cinder Gate at 2.5 seconds](results/cinder-gate/breach.png)
+
+The `breach` camera faces the defenders' keep from behind the red army. The [new environment](../tools/cinder_gate.py) preserves the eight-meter opening and both opaque wall rectangles. The [surface shader](../apps/battlefield/shaders/dusk.frag) shades masonry, armor and cloth in bands with cool shadows and warm firelight. The [sky](../apps/battlefield/shaders/dusk_resolve.frag) and four flame meshes use replay time, so pausing and seeking work across the whole scene. The flames cast shadows from the sun. Their local light uses a falloff calculation without additional shadow maps.
+
+Player IDs select footmen, guards or standard-bearers within each faction. This is cosmetic. All three share the same ten-joint gait. The [mesh test](../tests/infantry.cpp) checks every skinned vertex against the culling sphere for both detail levels and all 64 poses. Tall standards use larger bounds, which can move a soldier across a visibility or detail threshold.
+
+### Matched replay results
+
+**Keep direct instancing.** With 8,192 soldiers in the recording, GPU wall occlusion reduced the median main-pass count by 29.5%. GPU p99 changed by only 0.018 ms and the ordering reversed between runs. Every soldier still cast a shadow. The extra work in the dusk scene raised CPU preparation p99 by 0.35 ms and tracked device memory by 2.10 MiB over classic with direct instancing.
+
+| Soldiers | Scene and submission | Median visible | Draws | CPU prep p99 | GPU p99 | Frame p99 |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 2,048 | Classic instanced | 1,831 | 51 | 1.290 ms | 6.220 ms | 8.696 ms |
+| 2,048 | Dusk instanced | 1,831 | 69 | 1.598 ms | 6.220 ms | 8.780 ms |
+| 8,192 | Classic instanced | 5,022 | 51 | 1.653 ms | 6.151 ms | 8.755 ms |
+| 8,192 | Dusk instanced | 5,023 | 69 | 2.005 ms | 6.263 ms | 8.676 ms |
+| 8,192 | Dusk occlusion | 3,539 | 69 | 1.955 ms | 6.280 ms | 8.736 ms |
+
+The [report](results/cinder-gate/report.json) and [1,800 frame samples](results/cinder-gate/frames.jsonl.gz) cover the five cases above followed by the reverse order on an Apple M5 with MoltenVK 1.4.2, Release, 1600 × 900. Both scenes used the same `breach` camera, recording per population, and sampling schedule described above. No tracked Vulkan allocation occurred during measurement. FIFO presentation and the short runs limit conclusions about small differences. These are offline replay timings.
+
+At 2.5 seconds in the 8,192-soldier dusk replay, the direct and CPU-indirect captures matched exactly. GPU occlusion changed one of 1,440,000 decoded pixels against the direct reference. The largest channel difference was 152/255. This single image check cannot rule out errors at other camera positions.
+
+### Reproduce the breach view
+
+The glTF assets are checked in. Run `python3 -B tools/cinder_gate.py` to rebuild the dusk assets. Use the Release build above and repeat the benchmark with `--scene classic` or `--mode occlusion` to compare the same frame sequence. The full gate and overhead sweep also accepts `python3 -B tools/profile_battlefield.py --scene dusk`.
+
+```sh
+./build/release/breach --players 8192 --ticks 240 --seed 2026 --record build/cinder.trace
+./build/release/battlefield --replay build/cinder.trace --scene dusk --camera breach --time 2.5 --capture build/cinder.png
+./build/release/battlefield --replay build/cinder.trace --scene dusk --camera breach --mode instanced --benchmark --time 2 --fps 120 --warmup 24 --frames 180
+```

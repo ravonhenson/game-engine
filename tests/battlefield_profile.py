@@ -25,16 +25,18 @@ def check_rejections():
         raise AssertionError(f"Incorrect wall counts passed validation {wrong}")
 
 
-def check_viewer(executable):
+def check_viewer(executable, scene, camera):
     cases = {}
     for mode in ("instanced", "occlusion"):
-        output = run([executable, "--benchmark", "--mode", mode, "--camera", "gate",
+        output = run([executable, "--benchmark", "--mode", mode, "--scene", scene,
+                      "--camera", camera,
                       "--players", "2048", "--ticks", "150", "--time", "2",
                       "--warmup", "2", "--frames", "6"])
         info, *frames = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
-        if info["mode"] != mode or len(frames) != 6 or info["loop_allocations"]:
+        if (info["mode"] != mode or info["scene"] != scene or info["camera"] != camera or
+                len(frames) != 6 or info["loop_allocations"]):
             raise AssertionError("Incomplete or unstable benchmark")
-        cases[2048, "gate", mode] = frames
+        cases[2048, camera, mode] = frames
     check_counts(cases)
     direct, occlusion = cases.values()
     if not all(0 < b["visible"] < a["visible"] for a, b in zip(direct, occlusion)):
@@ -44,4 +46,5 @@ def check_viewer(executable):
 if __name__ == "__main__":
     check_rejections()
     if len(sys.argv) == 2:
-        check_viewer(sys.argv[1])
+        check_viewer(sys.argv[1], "classic", "gate")
+        check_viewer(sys.argv[1], "dusk", "breach")

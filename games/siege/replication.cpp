@@ -49,6 +49,29 @@ const Delivery* DeliveryWindow::repair(Tick dispatch_tick, unsigned age) const {
     return frame.tick == target ? &frame : nullptr;
 }
 
+std::vector<RepairPass> DeliveryWindow::repairs(Tick dispatch_tick, unsigned first) const {
+    static_assert(retries == 2);
+    const auto* last  = repair(dispatch_tick, 2);
+    const auto* fresh = repair(dispatch_tick, 1);
+    // A player that acknowledged the other frame lost a packet. A player missing
+    // both has stalled, so more traffic is less likely to help. Within each
+    // group the older frame goes first because this is its final attempt.
+    std::vector<RepairPass> passes;
+    for (bool stalled : {false, true})
+        for (const auto* frame : {last, fresh}) {
+            if (!frame) continue;
+            const auto* other = frame == last ? fresh : last;
+            RepairPass pass{frame, {}};
+            for (unsigned n = 0; n < players_; ++n) {
+                const auto i = (first + n) % players_;
+                if (!frame->acknowledged[i] && (other && !other->acknowledged[i]) == stalled)
+                    pass.players.push_back(i);
+            }
+            if (!pass.players.empty()) passes.push_back(std::move(pass));
+        }
+    return passes;
+}
+
 bool DeliveryWindow::complete() const {
     if (published_ != ticks_) return false;
     if (policy_ == Policy::strict) return acknowledged_ == Tick(players_) * ticks_;

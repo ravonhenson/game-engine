@@ -48,6 +48,8 @@ Options parse(int argc, char** argv) {
             opt.capture = argv[i];
         else if (flag == "--camera")
             r.camera = argv[i];
+        else if (flag == "--scene")
+            r.scene = argv[i];
         else if (flag == "--mode")
             r.mode = argv[i];
         else if (flag == "--frames")
@@ -74,8 +76,11 @@ Options parse(int argc, char** argv) {
                 throw std::invalid_argument("unknown option");
         }
     }
+    if (r.scene != "dusk" && r.scene != "classic") throw std::invalid_argument("unknown scene");
+    if (r.camera.empty()) r.camera = r.dusk() ? "breach" : "gate";
     if ((opt.replay && generate) || (opt.benchmark && opt.capture) || !r.fps || !r.frames ||
-        r.warmup > 1000000 || r.frames > 1000000 || (r.camera != "gate" && r.camera != "overview"))
+        r.warmup > 1000000 || r.frames > 1000000 ||
+        (r.camera != "gate" && r.camera != "overview" && r.camera != "breach"))
         throw std::invalid_argument("invalid combination, frame count or camera");
     if (r.mode == "individual")
         opt.submission = Submission::Individual;
@@ -106,26 +111,38 @@ int run(const Options& opt) {
     if (r.start > recording.duration() ||
         (opt.benchmark && r.start + double(r.warmup + r.frames - 1) / r.fps > recording.duration()))
         throw std::invalid_argument("requested time exceeds the recording duration");
+    const bool dusk = r.dusk();
+    const EffectProgram sunset{LIVE_SHADER_DIR "dusk.frag.spv",
+                               LIVE_SHADER_DIR "dusk_resolve.frag.spv"};
+    const std::array programs{dusk ? sunset : sandbox::programs.front()};
     Engine app;
     if (!app.open(800, 450,
                   "Breach   /   WASD fly   •   Drag to look   •   Space pause   •   T shading   •  "
                   " O outlines   •   Esc exit",
-                  std::span{sandbox::programs}.first<1>()))
+                  programs))
         return 1;
-    const battlefield::Field assets(app);
+    battlefield::Field assets(app, dusk);
     const auto& field = assets.field;
     std::vector<Instance> units(recording.players());
     const auto scene = assets.scene(units, opt.submission);
-    Camera eye       = r.camera == "gate" ? Camera{{5, 4.8f, 11.2f}, -.44f, -.205f}
-                                          : Camera{{-22, 48, 0}, 1.5707963f, -1.2f};
+    Camera eye{{-3.35f, 4.45f, -13.5f}, 2.911f, -.041f};
+    if (r.camera == "gate") eye = {{5, 4.8f, 11.2f}, -.44f, -.205f};
+    if (r.camera == "overview") eye = {{-22, 48, 0}, 1.5707963f, -1.2f};
     Lighting light{{-.74f, 1, .53f}, {4.6f, 4.08f, 3.55f}};
+    if (dusk) light = {{.405f, .264f, 1}, {6.8f, 3.35f, 1.45f}};
     light.shadow_extent = 58;
     sandbox::Style style{.outline_pixels = 1, .fog_density = .004f};
     auto draw = [&](double time) {
         const auto start = profile::Clock::now();
-        recording.sample(time, units);
+        battlefield::sample_armies(recording, time, units, dusk);
+        assets.animate(float(time));
         const auto sample_ms = profile::elapsed_ms(start);
-        if (!app.render(eye, field, {}, style.apply(light), opt.capture, scene))
+        auto lighting        = style.apply(light, float(time));
+        if (dusk) {
+            const auto p           = battlefield::Field::brazier;
+            lighting.parameters[6] = {p.x, p.y, p.z, 0};
+        }
+        if (!app.render(eye, field, {}, lighting, opt.capture, scene))
             throw std::runtime_error("render failed");
         return sample_ms;
     };
@@ -165,7 +182,8 @@ int main(int argc, char** argv) try {
            "[--port N]\n"
            "       battlefield [--replay FILE | --players N --ticks N --seed N] [--time SECONDS] "
            "[--fps N]\n"
-           "    [--camera gate|overview] [--mode individual|instanced|indirect|gpu|occlusion]\n"
+           "    [--scene dusk|classic] [--camera breach|gate|overview]\n"
+           "    [--mode individual|instanced|indirect|gpu|occlusion]\n"
            "    [--capture FILE.png | --benchmark --frames N --warmup N]\n";
     return 1;
 }

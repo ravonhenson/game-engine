@@ -125,7 +125,7 @@ def exercise(build, root):
     lab["placement"] = dict(group, verified_at="now")
     args = SimpleNamespace(out=root / "study", key=None, smoke=True, revision="HEAD",
                            isolate=False, server_receive_default=None, server_send_default=None,
-                           worker_receive_default=None, receive_bytes=0)
+                           worker_receive_default=None, receive_bytes=0, repair_limit=None)
     with patch.object(study, "inventory", return_value=lab), \
          patch.object(study, "wait_for_host", return_value=""), \
          patch.object(study, "bundle", return_value=("test", b"")), \

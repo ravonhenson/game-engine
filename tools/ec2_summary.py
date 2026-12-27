@@ -66,6 +66,8 @@ def reduce_trial(head, run):
         late_inputs=int(server["late_inputs"]), acked=server["acked"],
         remote_updates=[c["remote_updates"] for c in clients],
         injected_drops=int(server["injected_drops"]), repair_packets=int(server["repair_packets"]),
+        repair_limit=int(server.get("repair_limit", 0)),
+        repair_deferred=int(server.get("repair_deferred", 0)),
         payload_bytes=int(server["payload_bytes"]),
         min_receive_window_us=min(samples["receive_window_us"][1:]),
         max_datagrams_read=max(samples["datagrams_read"]),

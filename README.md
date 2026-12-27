@@ -104,11 +104,13 @@ cmake --build build -j
 ./build/battlefield
 ```
 
-**Breach** opens a 2,048-soldier replay at the castle gate. Press **Space** to pause while moving the camera, **T** to compare toon and PBR, and **O** to toggle outlines. Run `./build/battlefield --players 8192 --camera overview` to see the full battlefield. Add `--fps 30` to cap the viewer while the recording stays at 60 ticks per second.
+**Breach** opens a 2,048-soldier replay at [Cinder Gate](research/BATTLEFIELD.md#cinder-gate-at-dusk). Fly with **WASD**, drag to look and use **Q/E** to descend or ascend. **Space** pauses the armies, fires and sky while the camera stays free. **T** switches between toon and PBR. **O** toggles outlines.
 
-![The two armies converging at the breach](research/results/battlefield-m5/gate.png)
+![Two armies and their standards at Cinder Gate at dusk](research/results/cinder-gate/breach.png)
 
-Record inputs with the headless runner and view the same encounter from either camera. The viewer verifies the checksum at every tick before opening the window. See the [crowd scaling curve and draw comparisons](research/BATTLEFIELD.md) for measurements and reproduction instructions.
+Choose `--camera breach` for the attackers' view, `--camera gate` for the defenders or `--camera overview` for the full field. Use `--scene classic` for the original daylight scene and camera. Add `--fps 30` to cap presentation while the recording stays at 60 ticks per second.
+
+Record inputs with the headless runner and view the same encounter from any camera. The viewer verifies the checksum at every tick before opening the window. See the [crowd scaling curve and draw comparisons](research/BATTLEFIELD.md) for measurements and reproduction instructions.
 
 ```sh
 ./build/breach --players 8192 --ticks 720 --seed 2026 --record build/army.trace

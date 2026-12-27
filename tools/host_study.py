@@ -27,8 +27,13 @@ def fixed_settings(args):
     """One server configuration for the whole series, in the buffer study's archive format."""
     if not args.receive_bytes:
         return {}
-    return dict(send_batches=[args.send_batch], drain_limits=[args.drain_limit],
-                snapshot_format=args.snapshot_format, receive_requests=[args.receive_bytes])
+    fixed = dict(send_batches=[args.send_batch], drain_limits=[args.drain_limit],
+                 snapshot_format=args.snapshot_format, receive_requests=[args.receive_bytes])
+    if args.repair_limit is not None:
+        fixed["repair_limit"] = args.repair_limit
+    if args.worker_hosts:
+        fixed["worker_hosts"] = args.worker_hosts
+    return fixed
 
 
 def capture(args, role, folder, barrier=None):
@@ -72,6 +77,8 @@ def capture(args, role, folder, barrier=None):
                         "--send-batch", str(args.send_batch),
                         "--drain-limit", str(args.drain_limit),
                         "--snapshot-format", args.snapshot_format]
+                if args.repair_limit is not None:
+                    cmd += ["--repair-limit", str(args.repair_limit)]
         # Count shared loopback traffic just once. A remote interface is
         # sampled separately on each participating machine.
         if barrier:
@@ -135,7 +142,8 @@ def merge(folders, out):
             if "receive_requests" in plan:
                 trial.update(send_batch=plan["send_batches"][0], drain_limit=plan["drain_limits"][0],
                              snapshot_format=plan["snapshot_format"],
-                             receive_request=plan["receive_requests"][0])
+                             receive_request=plan["receive_requests"][0],
+                             **{k: plan[k] for k in ("repair_limit", "worker_hosts") if k in plan})
             try:
                 logs = [json.loads((folder / f"{name}.json").read_text()) for folder in folders]
                 trial["exit_codes"] = [item["exit"] for item in logs]
@@ -166,19 +174,21 @@ def main():
         p = modes.add_parser(mode)
         p.add_argument("--build", type=Path, default=Path("build/release"))
         p.add_argument("--players", nargs="+", type=int, required=True)
-        p.add_argument("--workers", type=int, choices=(1, 2, 4), required=True)
+        p.add_argument("--workers", type=int, choices=(1, 2, 4, 6), required=True)
         p.add_argument("--ticks", type=int, default=600)
         p.add_argument("--warmup", type=int, default=60)
         p.add_argument("--repeats", type=int, default=3)
         p.add_argument("--port", type=int, default=4040)
         p.add_argument("--receive-bytes", type=int, default=0,
-                       help="server receive buffer request, enables the three options below")
+                       help="server receive buffer request, enables the options below")
         p.add_argument("--send-batch", type=int, default=1)
         p.add_argument("--drain-limit", type=int, default=0)
+        p.add_argument("--repair-limit", type=int, help="snapshots resent per tick, 0 for no limit")
+        p.add_argument("--worker-hosts", type=int, help="distinct worker addresses to expect")
         p.add_argument("--snapshot-format", choices=SNAPSHOT_FORMATS, default="full32")
         if mode == "capture":
-            p.add_argument("--role", type=int, choices=range(5), required=True,
-                           help="0 for the server, 1 to 4 for a worker")
+            p.add_argument("--role", type=int, choices=range(7), required=True,
+                           help="0 for the server, 1 to 6 for a worker")
             p.add_argument("--server", required=True, help="server private IPv4")
             p.add_argument("--interface", required=True)
             p.add_argument("--link-mbps", type=int, help="negotiated interface speed")
@@ -194,7 +204,8 @@ def main():
         if args.mode == "merge":
             return merge(args.folders, args.out)
         if not args.receive_bytes and (args.send_batch != 1 or args.drain_limit or
-                                       args.snapshot_format != "full32"):
+                                       args.snapshot_format != "full32" or args.worker_hosts or
+                                       args.repair_limit is not None):
             parser.error("server options require --receive-bytes")
         ip = ipaddress.IPv4Address(args.server)
         if args.mode == "capture" and not any(ip in ipaddress.ip_network(block)

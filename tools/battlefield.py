@@ -22,7 +22,29 @@ def swatches(file, team):
     (root/file).write_bytes(png + chunk(b"IDAT", zlib.compress(b"\0"+row)) + chunk(b"IEND", b""))
 
 
-def warrior(far):
+def standard(far):
+    """A folded company standard attached to the weapon hand in both LODs."""
+    pole = .272
+    c.beam(("boot", 5), (pole, .23, .22), (pole, 3.28, .22), .029, count=4 if far else 7)
+    c.beam(("brass", 5), (pole, 3.19, .22), (pole, 3.41, .22), .078, 0, 5)
+    c.beam(("brass", 5), (-.13, 3.12, .22), (.69, 3.12, .22), .027, count=4)
+
+    def p(u, v, lift=0):
+        return pole+u, 3.1-v, .157+.18*u+.08*max(0, v-.49)+lift
+
+    for lo, hi, mat in ((-.36,-.314,"brass"), (-.314,.314,"coat"), (.314,.36,"brass")):
+        c.face((mat, 5), p(lo, 0), p(hi, 0), p(hi, .49), p(lo, .49))
+        c.face((mat, 5), p(lo, .49), p(hi, .49), p(hi, 1.-.62*abs(hi)), p(lo, 1.-.62*abs(lo)))
+    c.face(("coat", 5), p(-.314, .805), p(.314, .805), p(0, 1.))
+    # Straddle the fold and offset the device on both faces.
+    for side in (-1, 1):
+        for mat, k, shift in (("linen", .219, .006), ("dark", .118, .012), ("brass", .063, .018)):
+            lift = side*shift
+            for sign in (-1, 1):
+                c.face((mat, 5), p(-k, .49, lift), p(k, .49, lift), p(0, .49+sign*1.52*k, lift))
+
+
+def warrior(far, role="footman"):
     c.groups.clear()
     box, beam, ring = c.box, c.beam, c.tower_ring
     # Legs and boots, with distinct knee pivots.
@@ -62,9 +84,14 @@ def warrior(far):
         box(("brass",1),0,1.44,.211,.035,.22,.033)
         for side in (-1,1):
             box(("linen",1),side*.077,1.417,.182,.034,.044,.034)
-        ring(("brass",1),0,1.77,0,.061,.063,.049,5)
-        beam(("plume",1),(0,1.81,0),(0,1.925,-.10),.038,.08,5)
-        beam(("coat",1),(0,1.925,-.1),(0,1.743,-.365),.081,.022,5)
+        if role == "guard":
+            ring(("steel",1),0,1.52,0,.09,.302,.185,8)
+            ring(("brass",1),0,1.51,0,.026,.302,.301,8)
+            ring(("iron",1),0,1.76,0,.095,.083,.008,5)
+        else:
+            ring(("brass",1),0,1.77,0,.061,.063,.049,5)
+            beam(("plume",1),(0,1.81,0),(0,1.925,-.10),.038,.08,5)
+            beam(("coat",1),(0,1.925,-.1),(0,1.743,-.365),.081,.022,5)
         # Beveled kite shield and a contrasting lozenge on both shield and surcoat.
         for key, k, z in [("brass",1,.283),("coat",.855,.29)]:
             c.face((key,3), *((-.221+x*k,.956+y*k,z) for x,y in
@@ -74,15 +101,22 @@ def warrior(far):
                 c.face((key,bone),(x-k,.96,z),(x,.96-.15*k/.094,z),
                        (x+k,.96,z),(x,.96+.15*k/.094,z))
                 z += .005 if bone else -.005
-        beam(("brass",5),(.169,1.037,.22),(.395,1.0,.22),.026,.026,4)
-        beam(("silver",5),(.276,1.01,.22),(.389,1.79,.24),.049,.027,4)
-        beam(("silver",5),(.389,1.79,.24),(.398,1.884,.246),.027,0,4)
+        if role != "bearer":
+            beam(("brass",5),(.169,1.037,.22),(.395,1.0,.22),.026,.026,4)
+            beam(("silver",5),(.276,1.01,.22),(.389,1.79,.24),.049,.027,4)
+            beam(("silver",5),(.389,1.79,.24),(.398,1.884,.246),.027,0,4)
     else:
         box(("coat",0),0,.88,0,.41,.77,.38)
         box(("steel",1),0,1.48,0,.36,.43,.36)
-        c.face(("plume",1),(-.084,1.67,.09),(.084,1.67,.09),(0,1.90,-.18))
+        if role == "guard":
+            box(("brass",1),0,1.544,0,.52,.068,.52)
+        else:
+            c.face(("plume",1),(-.084,1.67,.09),(.084,1.67,.09),(0,1.90,-.18))
         c.face(("coat",3),(-.375,1.18,.29),(-.226,.66,.29),(-.07,1.18,.29))
-        c.face(("silver",5),(.24,1,.22),(.30,1,.22),(.38,1.75,.22))
+        if role != "bearer":
+            c.face(("silver",5),(.24,1,.22),(.30,1,.22),(.38,1.75,.22))
+    if role == "bearer":
+        standard(far)
 
     # One shared geometry per detail level. UV centers index the two team palettes.
     table, indices = {}, []
@@ -102,7 +136,7 @@ def warrior(far):
                                (32,5121,"VEC4"),(36,5126,"VEC4")]]
     accessors[0].update(min=list(map(min,zip(*table)))[:3],max=list(map(max,zip(*table)))[:3])
     accessors.append(dict(bufferView=1,componentType=5125,count=len(indices),type="SCALAR"))
-    name = "footman_far" if far else "footman"
+    name = role + ("_far" if far else "")
     nodes = [dict(mesh=0,skin=0)] + [dict(name=k) for k in joints]
     nodes[1]["children"] = [2,3,5,7,9]
     for parent in [3,5,7,9]:

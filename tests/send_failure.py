@@ -12,9 +12,9 @@ from network_study import rows
 from verify_match import report, send_failure
 
 
-def run(server, trace, scenario, batch, limit=0):
+def run(server, trace, scenario, batch, limit=0, repairs=0):
     return subprocess.run([server, "--players", "145", "--ticks", "3", "--trace", trace,
-                           "--send-batch", str(batch), "--drop-every", "1", "--drain-limit", str(limit)],
+                           "--send-batch", str(batch), "--drop-every", "1", "--drain-limit", str(limit), "--repair-limit", str(repairs)],
                           env=dict(os.environ, TEST_SEND_FAILURE=scenario),
                           capture_output=True, text=True, timeout=3)
 
@@ -31,7 +31,7 @@ def check(server, trace, scenario, code, dispatch, failed, completed, batch):
     # on initial sends. Each interruption is at player two's second fragment.
     initial_sent, repair_sent = {
         "first": (2, 0), "initial": (289 + 2, 0),
-        "repair": (2 * 289, 3), "drain": (3 * 289, 3 * 290 + 3),
+        "repair": (2 * 289, 3), "drain": (3 * 289, 4 * 290 + 3),
     }[scenario]
     expected = dict(phase="initial" if initial else "repair", player="2", send_api=api,
                     send_batch=str(batch), initial_partial=str(int(batch > 1 and initial)),
@@ -70,12 +70,12 @@ def interleave(server, folder, batch):
     # A forged player, a sealed command and duplicates must never change
     # the input set. Exactly one future command and one ACK were accepted.
     if (result.returncode != 1 or info["acked"] != "1/435" or info["drain_inputs"] != "1" or
-            int(info["drain_packets"]) != 104 or (int(info["initial_partial"]) > 0) != (batch > 1)):
+            int(info["drain_packets"]) != 102 or (int(info["initial_partial"]) > 0) != (batch > 1)):
         raise AssertionError(result)
     data = stages(timeline, 0, 3, False)
     expected = dict(missing_inputs=[145, 144, 145], drain_inputs=[1, 0, 0],
-                    drain_gaps=[9, 17, 26], drain_full=[9, 17, 26], drain_packets=[18, 34, 52],
-                    dispatch_us=[18]*3, initial_drain_us=[18]*3, repair_drain_us=[0, 16, 34],
+                    drain_gaps=[9, 17, 25], drain_full=[9, 17, 25], drain_packets=[18, 34, 50],
+                    dispatch_us=[18]*3, initial_drain_us=[18]*3, repair_drain_us=[0, 16, 32],
                     repair_packets=[0, 288, 578], datagrams_read=[0]*3)
     if any(data[k] != v for k, v in expected.items()):
         raise AssertionError(data)
@@ -109,3 +109,15 @@ if __name__ == "__main__":
             if (int(batched[phase + "_calls"]) != passes * (36 * 3 + 1) or
                     int(batched[phase + "_partial"]) != passes * 36 * 2):
                 raise AssertionError(batched)
+
+        # Nobody acknowledges. Each simulated tick resends ten whole snapshots
+        # and counts the rest. The final drain is exempt and still sends both passes.
+        for batch in (1, 8):
+            trace, log = Path(folder) / "limit.csv", Path(folder) / "limit.txt"
+            result = run(sys.argv[1], trace, "limit", batch, repairs=10)
+            log.write_text(result.stdout)
+            info, data = report(log, "server"), stages(list(rows(trace)), 0, 3, False)
+            if (result.returncode != 1 or data["repair_packets"] != [0, 20, 20] or
+                    data["repair_deferred"] != [0, 135, 280] or info["repair_limit"] != "10" or
+                    info["repair_deferred"] != "415" or int(info["repair_packets"]) != 40 + 3 * 290):
+                raise AssertionError((result, data))

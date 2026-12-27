@@ -65,8 +65,8 @@ def profiles(head, repeat=0):
 def verify_bridge_buffers(run, request, observed):
     """Use kernel-reported sizes, since two requests can hit the same cap."""
     server = run["server"]
-    # Four workers run as two processes on each of two hosts.
-    if (type(request) is not int or int(server["source_ips"]) != min(run["workers"], 2) or
+    # Extra workers run as several processes on each host.
+    if (type(request) is not int or int(server["source_ips"]) != run.get("worker_hosts", min(run["workers"], 2)) or
             int(server["requested_rcvbuf_bytes"]) != request):
         raise ValueError("unexpected bridge setup")
     receive = int(server["rcvbuf_bytes"])
@@ -102,6 +102,8 @@ def verify_snapshot_traffic(trial):
             int(server["initial_bytes"]) != first or repairs < 0 or repairs % fragments or
             int(server["payload_bytes"]) != first + repairs // fragments * snapshot):
         raise ValueError("snapshot payload accounting disagrees with server")
+    if "repair_limit" in server:
+        verify_repair_limit(trial, fragments, ticks)
     if "send_batch" in trial:
         batch = trial["send_batch"]
         api = "sendto" if batch == 1 else "sendmmsg"
@@ -134,6 +136,18 @@ def verify_snapshot_traffic(trial):
                 raise ValueError(f"inconsistent {phase} UDP submissions")
         if "drain_limit" in trial or "drain_limit" in server:
             verify_drains(trial, full, batch)
+
+
+def verify_repair_limit(trial, fragments, ticks):
+    """Deferral is allowed only after the tick used its whole allowance."""
+    server, data = trial["server"], trial["samples"]
+    limit, deferred = int(server["repair_limit"]), data.get("repair_deferred")
+    if (trial.get("repair_limit", limit) != limit or deferred is None or len(deferred) != ticks or
+            sum(deferred) != int(server["repair_deferred"]) or
+            any(limit and sent > limit * fragments or
+                skipped and (not limit or sent != limit * fragments)
+                for sent, skipped in zip(data["repair_packets"], deferred))):
+        raise ValueError("resends disagree with the repair limit")
 
 
 def verify_drains(trial, full, batch):
@@ -186,6 +200,8 @@ def stages(timeline, warmup, ticks, simulation):
             raise ValueError(f"invalid {name} interval")
     for key in ("repair_packets", "missing_inputs", "different_batch"):
         samples[key] = [row[key] for row in timeline]
+    if "repair_deferred" in timeline[0]:
+        samples["repair_deferred"] = [row["repair_deferred"] for row in timeline]
     if "drain_gaps" in timeline[0]:
         for key in DRAIN_SAMPLES:
             samples[key] = [row[key] for row in timeline]

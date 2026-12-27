@@ -64,6 +64,28 @@ run "reject_long_lab" {
   expect_failures = [var.shutdown_minutes]
 }
 
+run "extra_worker" {
+  variables {
+    worker_hosts = 3
+  }
+  override_data {
+    target = data.aws_servicequotas_service_quota.standard
+    values = { value = 16 }
+  }
+  assert {
+    condition     = length(output.lab.hosts) == 4 && aws_instance.host[3].tags.Name == "siege-worker-3"
+    error_message = "Expected one server and three workers."
+  }
+}
+
+run "extra_worker_needs_quota" {
+  command = plan
+  variables {
+    worker_hosts = 3
+  }
+  expect_failures = [aws_vpc.lab]
+}
+
 run "reject_small_quota" {
   command = plan
   override_data {

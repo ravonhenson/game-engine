@@ -26,14 +26,16 @@ def run(command):
     return result.stdout
 
 
-def profile(executable, replay, camera, mode):
+def profile(executable, replay, camera, mode, scene="classic"):
     cmd = [str(executable), "--replay", str(replay), "--camera", camera, "--mode", mode,
-           "--benchmark", "--fps", "120", "--time", "2", "--warmup", "24", "--frames", "180"]
+           "--scene", scene, "--benchmark", "--fps", "120", "--time", "2",
+           "--warmup", "24", "--frames", "180"]
     lines = run(cmd).splitlines()
     gpu = next(line[5:] for line in lines if line.startswith("GPU: "))
     info, *frames = [json.loads(line) for line in lines if line.startswith("{")]
     if (info["event"] != "run" or info["build"] != "Release" or info["loop_allocations"] or
-            len(frames) != info["frames"] or info["camera"] != camera or info["mode"] != mode):
+            len(frames) != info["frames"] or info["camera"] != camera or info["mode"] != mode or
+            info["scene"] != scene):
         raise ValueError(f"Unexpected benchmark configuration {info}")
     for row in frames:
         if row.pop("event") != "frame" or not 0 <= row["detailed"] <= row["visible"] <= info["players"]:
@@ -79,7 +81,7 @@ def chart(report, path):
            '<rect width="960" height="428" fill="#fafbfc"/>',
            '<g font-family="Helvetica,Arial,sans-serif" font-size="15" fill="#26394d">',
            '<text x="36" y="40" font-weight="bold" font-size="24">Breach  /  Frame time at p99</text>',
-           f'<text x="36" y="66">Direct instancing   ·   Overhead view   ·   {config["width"]} × {config["height"]} px   ·   '
+           f'<text x="36" y="66">{config.get("scene", "classic").title()}   ·   Direct instancing   ·   Overhead view   ·   {config["width"]} × {config["height"]} px   ·   '
            f'{data[COUNTS[0]]["wall_ms"]["count"]} frames per point</text>']
     for i in range(6):
         y = 348-48*i
@@ -105,8 +107,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build", type=Path, default=Path("build/release"))
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--scene", choices=("classic", "dusk"), default="classic")
     args = parser.parse_args()
-    out = args.output or args.build / "battlefield-m5"
+    out = args.output or args.build / ("battlefield-m5" if args.scene == "classic" else "battlefield-dusk")
     out.mkdir(parents=True, exist_ok=True)
     raw = args.build / "replays"
     raw.mkdir(exist_ok=True)
@@ -127,8 +130,8 @@ def main():
     with gzip.open(out / "frames.jsonl.gz", "wt") as archive:
         for index, key in enumerate(cases + cases[::-1]):
             n, camera, mode = key
-            info, frames = profile(exe, traces[n], camera, mode)
-            config = {k: info[k] for k in ("build", "compiler", "gpu", "width", "height", "seed",
+            info, frames = profile(exe, traces[n], camera, mode, args.scene)
+            config = {k: info[k] for k in ("scene", "build", "compiler", "gpu", "width", "height", "seed",
                       "ticks", "start", "fps", "warmup", "frames", "timestamp_bits", "period_ns")}
             if (config != report.setdefault("config", config) or info["players"] != n or
                     info["checksum"] != checksums.setdefault(n, info["checksum"])):

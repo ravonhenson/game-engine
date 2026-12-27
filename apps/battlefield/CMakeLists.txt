@@ -9,9 +9,10 @@ endif()
 
 if(TARGET engine)
     set(live_dir "${CMAKE_CURRENT_BINARY_DIR}/shaders")
-    engine_compile_shaders(live_shader "${live_dir}" shaders/live.frag)
+    engine_compile_shaders(battlefield_shaders "${live_dir}"
+        shaders/live.frag shaders/dusk.frag shaders/dusk_resolve.frag)
     add_executable(battlefield main.cpp live.cpp)
-    add_dependencies(battlefield live_shader)
+    add_dependencies(battlefield battlefield_shaders)
     target_link_libraries(battlefield PRIVATE battlefield_feed siege_clients engine sandbox_styles)
     target_compile_definitions(battlefield PRIVATE LIVE_SHADER_DIR="${live_dir}/")
     target_compile_definitions(battlefield PRIVATE ASSET_DIR="${PROJECT_SOURCE_DIR}/assets/"

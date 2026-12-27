@@ -122,4 +122,27 @@ int main() {
     CHECK(restored.ack && restored.state && *restored.state == initial);
     CHECK(compact.acknowledge(*restored.ack, cutoff(session, 2)));
     CHECK(frame.acknowledged[288] && compact.acknowledged() == 1);
+
+    // Resends go to isolated losses first, with each player's final attempt ahead
+    // of a first one. Players missing both frames come last.
+    DeliveryWindow window(session, 5, 4, Policy::strict);
+    auto crowd = spawn_state(5);
+    crowd.tick = 1;
+    CHECK(window.publish(crowd).tick == 1 && window.repairs(1, 0).empty());
+    auto ack = [&](Tick tick, PlayerId id) {
+        return window.acknowledge({session, tick, id}, cutoff(session, 2) + 1);
+    };
+    // Player 1 has everything, 2 lost the old frame, 3 the new one, 4 and 5 both.
+    CHECK(ack(1, 1) && ack(1, 3));
+    auto passes = window.repairs(2, 0);
+    CHECK(passes.size() == 1 && passes[0].frame->tick == 1);
+    CHECK(passes[0].players == std::vector<unsigned>{1, 3, 4});
+    crowd.tick = 2;
+    CHECK(window.publish(crowd).tick == 2 && ack(2, 1) && ack(2, 2));
+    passes = window.repairs(3, 4);
+    CHECK(passes.size() == 4);
+    CHECK(passes[0].frame->tick == 1 && passes[0].players == std::vector<unsigned>{1});
+    CHECK(passes[1].frame->tick == 2 && passes[1].players == std::vector<unsigned>{2});
+    CHECK(passes[2].frame->tick == 1 && passes[2].players == std::vector<unsigned>{4, 3});
+    CHECK(passes[3].frame->tick == 2 && passes[3].players == std::vector<unsigned>{4, 3});
 }

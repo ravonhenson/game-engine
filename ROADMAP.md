@@ -148,7 +148,7 @@ The EC2 study identified server socket buffers as the first bottleneck. Sustaine
 - [x] Repeat the larger buffers on [independent hosts](research/CAPACITY.md). 1,152 players passed three five-minute trials with a 16 MiB server send buffer.
 - [ ] Request the send buffer in the server, survive a full one and limit resends to slow clients.
 - [ ] Compare shared serialization, delta snapshots, memory layouts and parallel replication individually.
-- [ ] Test graphics optimizations against identical replay traces. Track image quality, latency and cost.
+- [x] Compare [wall occlusion and direct instancing at Cinder Gate](research/BATTLEFIELD.md#cinder-gate-at-dusk) on the same replay. Check rendered pixels, frame time, GPU time and memory.
 - [ ] Compare state accuracy, tail latency and bandwidth with the baseline. Report regressions and negative results.
 
 **Exit check:** Publish before-and-after curves and isolate the contribution of each retained change.

@@ -1,5 +1,8 @@
 #include <array>
 #include <iostream>
+#include <limits>
+#include <numeric>
+#include <optional>
 #include <set>
 
 #include "common.h"
@@ -14,6 +17,8 @@ struct Options {
     unsigned players = 4, ticks = 120, drop_every = 0, drop_player = 1;
     unsigned send_batch   = 1;
     unsigned drain_limit  = 0;
+    // Snapshots resent per simulated tick. Zero removes the limit.
+    std::optional<unsigned> repair_limit;
     std::uint16_t port    = 4040;
     IPv4 bind             = engine::udp::loopback;
     Policy policy         = Policy::strict;
@@ -51,6 +56,8 @@ Options parse(int argc, char** argv) {
             opt.send_batch = number(value, 1, engine::udp::max_send_batch);
         else if (key == "--drain-limit")
             opt.drain_limit = number(value, 0, 256);
+        else if (key == "--repair-limit")
+            opt.repair_limit = number(value, 0, retries * max_players);
         else if (key == "--drop-every")
             opt.drop_every = number(value, 0);
         else if (key == "--drop-player")
@@ -92,6 +99,12 @@ struct Peer {
 struct SendStats {
     std::uint64_t calls{}, partial{}, packets{}, bytes{};
 };
+// Whole snapshots only. A partial one cannot be verified by its recipient.
+struct RepairBudget {
+    std::size_t left = std::numeric_limits<std::size_t>::max();
+    std::uint64_t deferred{};
+    std::optional<unsigned> next;
+};
 struct Destination {
     PlayerId player;
     unsigned fragment;
@@ -106,7 +119,7 @@ struct Sample {
     Time receive_start;
     unsigned received;
     Time finished{};
-    std::uint64_t repairs{};
+    std::uint64_t repairs{}, deferred{};
     bool different{};
     DrainStats drain{};
     Time initial_drain{};
@@ -117,6 +130,10 @@ class Server {
 public:
     explicit Server(Options opt)
         : opt_(std::move(opt)), socket_(1, {opt_.bind, opt_.port}), peers_(opt_.players) {
+        everyone_.resize(opt_.players);
+        std::iota(everyone_.begin(), everyone_.end(), 0u);
+        // Leave small matches alone. Large ones resend to 1/16 of the roster per tick.
+        repair_limit_ = opt_.repair_limit.value_or(std::max(32u, opt_.players / 16));
         if (opt_.receive_bytes) socket_.request_receive_buffer(opt_.receive_bytes);
     }
 
@@ -161,17 +178,23 @@ public:
                                         inputs.missing(),
                                         receive_start,
                                         received};
-                send(frame, false, between);
+                send(frame, everyone_, nullptr, between);
                 sample.dispatched    = now();
                 sample.initial_drain = sample.drain.elapsed;
                 missing_ += inputs.missing();
             }
             const auto before = repairs_.packets;
-            for (unsigned age = 1; age <= retries; ++age)
-                if (const auto* frame = deliveries.repair(t, age)) send(*frame, true, between);
+            // The final drain delays no later tick and already ends after two passes.
+            RepairBudget budget;
+            if (repair_limit_ && t <= opt_.ticks) budget.left = repair_limit_;
+            for (const auto& [frame, players] : deliveries.repairs(t, repair_start_))
+                send(*frame, players, &budget, between);
+            if (budget.next) repair_start_ = *budget.next;
+            deferred_ += budget.deferred;
             if (t <= opt_.ticks) {
                 sample.finished = now();
                 sample.repairs  = repairs_.packets - before;
+                sample.deferred = budget.deferred;
                 // A precomputed snapshot cannot reveal a wrong command. Compare
                 // all sealed inputs outside dispatch in both replay-driven runs.
                 if (!recording.frames.empty() &&
@@ -206,6 +229,9 @@ private:
     std::vector<Sample> samples_;
     std::uint64_t missing_{}, rejected_{}, dropped_{};
     SendStats initial_, repairs_;
+    std::vector<unsigned> everyone_;
+    unsigned repair_limit_{}, repair_start_{};
+    std::uint64_t deferred_{};
     std::array<engine::udp::Outbound, engine::udp::max_send_batch> pending_;
     std::array<Destination, engine::udp::max_send_batch> destinations_;
     std::uint64_t late_inputs_{}, different_{};
@@ -222,7 +248,8 @@ private:
                   << " repair_calls=" << repairs_.calls << " repair_partial=" << repairs_.partial
                   << " initial_packets=" << initial_.packets << " initial_bytes=" << initial_.bytes
                   << " payload_bytes=" << initial_.bytes + repairs_.bytes
-                  << " injected_drops=" << dropped_ << " repair_packets=" << repairs_.packets;
+                  << " injected_drops=" << dropped_ << " repair_packets=" << repairs_.packets
+                  << " repair_limit=" << repair_limit_ << " repair_deferred=" << deferred_;
     }
     void transmit(PlayerId id, std::span<const std::uint8_t> bytes, std::string_view phase,
                   Tick tick = 0, unsigned fragment = 0) {
@@ -321,7 +348,9 @@ private:
         if (read == opt_.drain_limit) ++stats.full;
         stats.elapsed += now() - start;
     }
-    void send(const Delivery& frame, bool repair, auto&& between) {
+    void send(const Delivery& frame, std::span<const unsigned> players, RepairBudget* budget,
+              auto&& between) {
+        const bool repair   = budget;
         auto& stats         = repair ? repairs_ : initial_;
         const auto phase    = repair ? "repair" : "initial";
         unsigned count      = 0;
@@ -344,8 +373,15 @@ private:
             }
             count = 0;
         };
-        for (unsigned i = 0; i < peers_.size(); ++i) {
+        for (const auto i : players) {
+            // An ACK can arrive between groups, after this pass was planned.
             if (repair && frame.acknowledged[i]) continue;
+            if (repair && !budget->left) {
+                if (!budget->next) budget->next = i;
+                ++budget->deferred;
+                continue;
+            }
+            if (repair) --budget->left;
             for (unsigned part = 0; part < frame.packets.size(); ++part) {
                 // Reproducible loss of a single fragment on the first path.
                 if (!repair && i + 1 == opt_.drop_player && !part && opt_.drop_every &&
@@ -383,7 +419,7 @@ private:
         out << "tick,cutoff_us,sealed_us,published_us,dispatched_us,first_input_us,missing_"
                "inputs,encoded_us,finished_us,repair_packets,different_batch,receive_start_us,"
                "datagrams_read,drain_gaps,drain_packets,drain_inputs,drain_full,initial_drain_us,"
-               "repair_drain_us\n";
+               "repair_drain_us,repair_deferred\n";
         Tick tick = 0;
         for (const auto& s : samples_)
             out << ++tick << ',' << s.cutoff << ',' << s.sealed << ',' << s.published << ','
@@ -391,7 +427,8 @@ private:
                 << ',' << s.finished << ',' << s.repairs << ',' << s.different << ','
                 << s.receive_start << ',' << s.received << ',' << s.drain.gaps << ','
                 << s.drain.packets << ',' << s.drain.inputs << ',' << s.drain.full << ','
-                << s.initial_drain << ',' << s.drain.elapsed - s.initial_drain << '\n';
+                << s.initial_drain << ',' << s.drain.elapsed - s.initial_drain << ','
+                << s.deferred << '\n';
         out.close();
     }
     int report(const Snapshot& state, const Usage& usage, const DeliveryWindow& deliveries) const {

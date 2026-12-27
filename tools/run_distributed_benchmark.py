@@ -1,4 +1,4 @@
-"""Run the existing host study over SSH on the three instances in infra/aws."""
+"""Run the existing host study over SSH on the instances in infra/aws."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -62,9 +62,9 @@ def inventory():
     lab = json.loads(subprocess.check_output(
         ["terraform", f"-chdir={INFRA}", "output", "-json", "lab"]))
     hosts = lab["hosts"]
-    if len(hosts) != 3 or any(len({h[field] for h in hosts}) != 3
+    if len(hosts) not in (3, 4) or any(len({h[field] for h in hosts}) != len(hosts)
                              for field in ("id", "public_ip", "private_ip")):
-        raise ValueError("expected three distinct EC2 instances")
+        raise ValueError("expected three or four distinct EC2 instances")
     for host in hosts:
         ipaddress.IPv4Address(host["public_ip"])
         if ipaddress.IPv4Address(host["private_ip"]) not in ipaddress.ip_network("10.77.0.0/24"):
@@ -186,9 +186,12 @@ exit "$code"
 def series(hosts, server, workers, workload, out, name, run_id, tuning=None, options=(),
            worker_tuning=None):
     roles = range(workers + 1)
-    # Four workers share the two worker machines, two processes on each. Interface and
-    # host counters then cover both processes, so do not add them up.
-    place = [hosts[0 if not i else 1 + (i - 1) % 2] for i in roles]
+    # Extra workers share the worker machines evenly. Interface and host counters
+    # then cover every process on a machine, so do not add them up.
+    machines = len(hosts) - 1
+    place = [hosts[0 if not i else 1 + (i - 1) % machines] for i in roles]
+    if options:
+        options = [*options, "--worker-hosts", str(min(workers, machines))]
     # A guest shutdown in the middle of a series would look like a game failure.
     needed = time_limit(workload) + 120
     left = min(host.remaining() for host in hosts)
@@ -197,7 +200,7 @@ def series(hosts, server, workers, workload, out, name, run_id, tuning=None, opt
     folder = out / name
     folder.mkdir()
     label = f"{run_id}-{name}"
-    labels = [label if i <= 2 else f"{label}-p{i}" for i in roles]
+    labels = [label if i <= machines else f"{label}-p{i}" for i in roles]
     print(f"Starting {name}", flush=True)
     with ThreadPoolExecutor(max_workers=len(roles)) as pool:
         # Keep management transfers outside every machine's measurement interval.
@@ -253,6 +256,8 @@ def run(args):
         tuning["net.core.rmem_max"] = args.receive_bytes
         options = ["--receive-bytes", str(args.receive_bytes), "--send-batch", str(args.send_batch),
                    "--drain-limit", str(args.drain_limit), "--snapshot-format", args.snapshot_format]
+        if args.repair_limit is not None:
+            options += ["--repair-limit", str(args.repair_limit)]
     manifest = dict(lab=lab, head=head, sha256=digest, work=work, run_id=run_id,
                     workload=workload, isolate=args.isolate,
                     server_tuning=tuning, server_options=options,
@@ -260,7 +265,7 @@ def run(args):
     (args.out / "lab.json").write_text(json.dumps(manifest, indent=2))
     known = args.out / "known_hosts"
     print(f"Waiting for EC2 bootstrap before sending headless sources at {head}", flush=True)
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=len(lab["hosts"])) as pool:
         keys = pool.map(lambda h: wait_for_host(lab["region"], h), lab["hosts"])
         known.write_text("".join(keys))
         hosts = [Host(h["public_ip"], args.key, known, work) for h in lab["hosts"]]
@@ -280,8 +285,8 @@ def main():
     parser.add_argument("--smoke", action="store_true",
                         help="short 8-player connectivity check, ignores the workload options")
     parser.add_argument("--players", nargs="+", type=int, default=STUDY["players"])
-    parser.add_argument("--workers", nargs="+", type=int, choices=(1, 2, 4), default=STUDY["workers"],
-                        help="client processes, four means two per worker machine")
+    parser.add_argument("--workers", nargs="+", type=int, choices=(1, 2, 4, 6), default=STUDY["workers"],
+                        help="client processes, spread evenly over the worker machines")
     parser.add_argument("--ticks", type=int, default=STUDY["ticks"], help="measured ticks")
     parser.add_argument("--warmup", type=int, default=STUDY["warmup"])
     parser.add_argument("--repeats", type=int, default=STUDY["repeats"])
@@ -294,14 +299,15 @@ def main():
     parser.add_argument("--worker-receive-default", type=int, metavar="BYTES",
                         help="separate experiment: net.core.rmem_default on the workers only")
     parser.add_argument("--receive-bytes", type=int, default=0,
-                        help="server receive buffer request, enables the three options below")
+                        help="server receive buffer request, enables the options below")
     parser.add_argument("--send-batch", type=int, default=1)
     parser.add_argument("--drain-limit", type=int, default=0)
+    parser.add_argument("--repair-limit", type=int, help="snapshots resent per tick, 0 for no limit")
     parser.add_argument("--snapshot-format", choices=SNAPSHOT_FORMATS, default="full32")
     args = parser.parse_args()
     if ((args.receive_bytes and args.receive_bytes < 4096) or not 1 <= args.send_batch <= 64 or
             not 0 <= args.drain_limit <= 256 or (not args.receive_bytes and (
-                args.send_batch != 1 or args.drain_limit or args.snapshot_format != "full32"))):
+                args.send_batch != 1 or args.drain_limit or args.repair_limit is not None or args.snapshot_format != "full32"))):
         parser.error("server options require --receive-bytes, sends of 1 to 64 and 0 to 256 reads")
     if not args.key.is_file() or args.out.exists():
         parser.error("provide an existing key and a new output directory")
@@ -312,7 +318,7 @@ def main():
                 for size in (args.server_receive_default, args.server_send_default,
                              args.worker_receive_default))):
         parser.error("invalid roster, worker list, duration or buffer size")
-    if args.worker_receive_default and 4 in args.workers:
+    if args.worker_receive_default and max(args.workers) > 2:
         parser.error("processes sharing a machine cannot tune and restore its buffers separately")
     try:
         return 0 if run(args) else 1

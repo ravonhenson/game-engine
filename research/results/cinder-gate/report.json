@@ -1,0 +1,694 @@
+{
+  "when": "2026-12-27T16:08:32.734769+00:00",
+  "host": "macOS-26.6-arm64-arm-64bit-Mach-O",
+  "viewer_sha256": "4a7812e7196e5c6bd284cd6f7b72eb8938f32324e623868cf5960a9dee827d4d",
+  "traces": {
+    "squad.trace": "957d961a93d033e48d6cdbf5cfa9d6f6f32d98132b8e838ad473ab23a164db97",
+    "army.trace": "2d985c9653e932536a6bc42cbee9e20d0e2d2b10deadd296fbbf55a7b9691ddd"
+  },
+  "runs": [
+    {
+      "command": [
+        "build/ember/battlefield",
+        "--replay",
+        "build/ember/squad.trace",
+        "--camera",
+        "breach",
+        "--mode",
+        "instanced",
+        "--scene",
+        "classic",
+        "--benchmark",
+        "--fps",
+        "120",
+        "--time",
+        "2",
+        "--warmup",
+        "24",
+        "--frames",
+        "180"
+      ],
+      "checksum": "0dccb7ebee6d86c7",
+      "n": 2048,
+      "scene": "classic",
+      "mode": "instanced",
+      "device_bytes": 38496856,
+      "loop_allocations": 0,
+      "frame_ms": {
+        "count": 180,
+        "mean": 8.334187,
+        "p50": 8.330375,
+        "p95": 8.573458,
+        "p99": 8.761792
+      },
+      "gpu_ms": {
+        "count": 180,
+        "mean": 5.281075,
+        "p50": 5.532,
+        "p95": 6.152667,
+        "p99": 6.220209
+      }
+    },
+    {
+      "command": [
+        "build/ember/battlefield",
+        "--replay",
+        "build/ember/squad.trace",
+        "--camera",
+        "breach",
+        "--mode",
+        "instanced",
+        "--scene",
+        "dusk",
+        "--benchmark",
+        "--fps",
+        "120",
+        "--time",
+        "2",
+        "--warmup",
+        "24",
+        "--frames",
+        "180"
+      ],
+      "checksum": "0dccb7ebee6d86c7",
+      "n": 2048,
+      "scene": "dusk",
+      "mode": "instanced",
+      "device_bytes": 40703492,
+      "loop_allocations": 0,
+      "frame_ms": {
+        "count": 180,
+        "mean": 8.332505,
+        "p50": 8.325084,
+        "p95": 8.556084,
+        "p99": 8.858708
+      },
+      "gpu_ms": {
+        "count": 180,
+        "mean": 5.326767,
+        "p50": 5.622125,
+        "p95": 6.050959,
+        "p99": 6.432791
+      }
+    },
+    {
+      "command": [
+        "build/ember/battlefield",
+        "--replay",
+        "build/ember/army.trace",
+        "--camera",
+        "breach",
+        "--mode",
+        "instanced",
+        "--scene",
+        "classic",
+        "--benchmark",
+        "--fps",
+        "120",
+        "--time",
+        "2",
+        "--warmup",
+        "24",
+        "--frames",
+        "180"
+      ],
+      "checksum": "a67aee2da0126229",
+      "n": 8192,
+      "scene": "classic",
+      "mode": "instanced",
+      "device_bytes": 38791768,
+      "loop_allocations": 0,
+      "frame_ms": {
+        "count": 180,
+        "mean": 8.331064,
+        "p50": 8.330542,
+        "p95": 8.563834,
+        "p99": 8.721
+      },
+      "gpu_ms": {
+        "count": 180,
+        "mean": 5.473647,
+        "p50": 5.287708,
+        "p95": 6.10375,
+        "p99": 6.1485
+      }
+    },
+    {
+      "command": [
+        "build/ember/battlefield",
+        "--replay",
+        "build/ember/army.trace",
+        "--camera",
+        "breach",
+        "--mode",
+        "instanced",
+        "--scene",
+        "dusk",
+        "--benchmark",
+        "--fps",
+        "120",
+        "--time",
+        "2",
+        "--warmup",
+        "24",
+        "--frames",
+        "180"
+      ],
+      "checksum": "a67aee2da0126229",
+      "n": 8192,
+      "scene": "dusk",
+      "mode": "instanced",
+      "device_bytes": 40998404,
+      "loop_allocations": 0,
+      "frame_ms": {
+        "count": 180,
+        "mean": 8.33217,
+        "p50": 8.331792,
+        "p95": 8.509459,
+        "p99": 8.625375
+      },
+      "gpu_ms": {
+        "count": 180,
+        "mean": 5.530378,
+        "p50": 5.968417,
+        "p95": 6.163375,
+        "p99": 6.285084
+      }
+    },
+    {
+      "command": [
+        "build/ember/battlefield",
+        "--replay",
+        "build/ember/army.trace",
+        "--camera",
+        "breach",
+        "--mode",
+        "occlusion",
+        "--scene",
+        "dusk",
+        "--benchmark",
+        "--fps",
+        "120",
+        "--time",
+        "2",
+        "--warmup",
+        "24",
+        "--frames",
+        "180"
+      ],
+      "checksum": "a67aee2da0126229",
+      "n": 8192,
+      "scene": "dusk",
+      "mode": "occlusion",
+      "device_bytes": 40999044,
+      "loop_allocations": 0,
+      "frame_ms": {
+        "count": 180,
+        "mean": 8.332275,
+        "p50": 8.332666,
+        "p95": 8.565334,
+        "p99": 8.907125
+      },
+      "gpu_ms": {
+        "count": 180,
+        "mean": 5.304307,
+        "p50": 5.643042,
+        "p95": 6.03975,
+        "p99": 6.28025
+      }
+    },
+    {
+      "command": [
+        "build/ember/battlefield",
+        "--replay",
+        "build/ember/army.trace",
+        "--camera",
+        "breach",
+        "--mode",
+        "occlusion",
+        "--scene",
+        "dusk",
+        "--benchmark",
+        "--fps",
+        "120",
+        "--time",
+        "2",
+        "--warmup",
+        "24",
+        "--frames",
+        "180"
+      ],
+      "checksum": "a67aee2da0126229",
+      "n": 8192,
+      "scene": "dusk",
+      "mode": "occlusion",
+      "device_bytes": 40999044,
+      "loop_allocations": 0,
+      "frame_ms": {
+        "count": 180,
+        "mean": 8.332948,
+        "p50": 8.331875,
+        "p95": 8.497041,
+        "p99": 8.613834
+      },
+      "gpu_ms": {
+        "count": 180,
+        "mean": 5.414811,
+        "p50": 5.774625,
+        "p95": 6.094708,
+        "p99": 6.389042
+      }
+    },
+    {
+      "command": [
+        "build/ember/battlefield",
+        "--replay",
+        "build/ember/army.trace",
+        "--camera",
+        "breach",
+        "--mode",
+        "instanced",
+        "--scene",
+        "dusk",
+        "--benchmark",
+        "--fps",
+        "120",
+        "--time",
+        "2",
+        "--warmup",
+        "24",
+        "--frames",
+        "180"
+      ],
+      "checksum": "a67aee2da0126229",
+      "n": 8192,
+      "scene": "dusk",
+      "mode": "instanced",
+      "device_bytes": 40998404,
+      "loop_allocations": 0,
+      "frame_ms": {
+        "count": 180,
+        "mean": 8.333441,
+        "p50": 8.32725,
+        "p95": 8.48875,
+        "p99": 8.772833
+      },
+      "gpu_ms": {
+        "count": 180,
+        "mean": 5.488965,
+        "p50": 5.893042,
+        "p95": 6.1395,
+        "p99": 6.262625
+      }
+    },
+    {
+      "command": [
+        "build/ember/battlefield",
+        "--replay",
+        "build/ember/army.trace",
+        "--camera",
+        "breach",
+        "--mode",
+        "instanced",
+        "--scene",
+        "classic",
+        "--benchmark",
+        "--fps",
+        "120",
+        "--time",
+        "2",
+        "--warmup",
+        "24",
+        "--frames",
+        "180"
+      ],
+      "checksum": "a67aee2da0126229",
+      "n": 8192,
+      "scene": "classic",
+      "mode": "instanced",
+      "device_bytes": 38791768,
+      "loop_allocations": 0,
+      "frame_ms": {
+        "count": 180,
+        "mean": 8.333572,
+        "p50": 8.335791,
+        "p95": 8.528209,
+        "p99": 8.794792
+      },
+      "gpu_ms": {
+        "count": 180,
+        "mean": 5.408575,
+        "p50": 5.205041,
+        "p95": 6.091875,
+        "p99": 6.161333
+      }
+    },
+    {
+      "command": [
+        "build/ember/battlefield",
+        "--replay",
+        "build/ember/squad.trace",
+        "--camera",
+        "breach",
+        "--mode",
+        "instanced",
+        "--scene",
+        "dusk",
+        "--benchmark",
+        "--fps",
+        "120",
+        "--time",
+        "2",
+        "--warmup",
+        "24",
+        "--frames",
+        "180"
+      ],
+      "checksum": "0dccb7ebee6d86c7",
+      "n": 2048,
+      "scene": "dusk",
+      "mode": "instanced",
+      "device_bytes": 40703492,
+      "loop_allocations": 0,
+      "frame_ms": {
+        "count": 180,
+        "mean": 8.332665,
+        "p50": 8.327458,
+        "p95": 8.501709,
+        "p99": 8.780333
+      },
+      "gpu_ms": {
+        "count": 180,
+        "mean": 5.265043,
+        "p50": 5.776084,
+        "p95": 6.139667,
+        "p99": 6.219625
+      }
+    },
+    {
+      "command": [
+        "build/ember/battlefield",
+        "--replay",
+        "build/ember/squad.trace",
+        "--camera",
+        "breach",
+        "--mode",
+        "instanced",
+        "--scene",
+        "classic",
+        "--benchmark",
+        "--fps",
+        "120",
+        "--time",
+        "2",
+        "--warmup",
+        "24",
+        "--frames",
+        "180"
+      ],
+      "checksum": "0dccb7ebee6d86c7",
+      "n": 2048,
+      "scene": "classic",
+      "mode": "instanced",
+      "device_bytes": 38496856,
+      "loop_allocations": 0,
+      "frame_ms": {
+        "count": 180,
+        "mean": 8.332042,
+        "p50": 8.328708,
+        "p95": 8.515042,
+        "p99": 8.611125
+      },
+      "gpu_ms": {
+        "count": 180,
+        "mean": 5.499527,
+        "p50": 5.857625,
+        "p95": 6.088042,
+        "p99": 6.22575
+      }
+    }
+  ],
+  "pooled": [
+    {
+      "scene": "classic",
+      "n": 2048,
+      "mode": "instanced",
+      "metrics": {
+        "draws": {
+          "count": 360,
+          "mean": 51.0,
+          "p50": 51,
+          "p95": 51,
+          "p99": 51
+        },
+        "visible": {
+          "count": 360,
+          "mean": 1823.627778,
+          "p50": 1831,
+          "p95": 1853,
+          "p99": 1853
+        },
+        "detailed": {
+          "count": 360,
+          "mean": 1171.427778,
+          "p50": 1180,
+          "p95": 1197,
+          "p99": 1197
+        },
+        "cpu_ms": {
+          "count": 360,
+          "mean": 0.806656,
+          "p50": 0.757666,
+          "p95": 1.231082,
+          "p99": 1.289543
+        },
+        "gpu_ms": {
+          "count": 360,
+          "mean": 5.390301,
+          "p50": 5.829667,
+          "p95": 6.12725,
+          "p99": 6.220209
+        },
+        "wall_ms": {
+          "count": 360,
+          "mean": 8.333115,
+          "p50": 8.32925,
+          "p95": 8.540084,
+          "p99": 8.695916
+        }
+      }
+    },
+    {
+      "scene": "classic",
+      "n": 8192,
+      "mode": "instanced",
+      "metrics": {
+        "draws": {
+          "count": 360,
+          "mean": 51.0,
+          "p50": 51,
+          "p95": 51,
+          "p99": 51
+        },
+        "visible": {
+          "count": 360,
+          "mean": 5002.494444,
+          "p50": 5022,
+          "p95": 5052,
+          "p99": 5052
+        },
+        "detailed": {
+          "count": 360,
+          "mean": 1276.127778,
+          "p50": 1296,
+          "p95": 1321,
+          "p99": 1321
+        },
+        "cpu_ms": {
+          "count": 360,
+          "mean": 0.810742,
+          "p50": 0.7865850000000001,
+          "p95": 1.478293,
+          "p99": 1.653375
+        },
+        "gpu_ms": {
+          "count": 360,
+          "mean": 5.441111,
+          "p50": 5.229584,
+          "p95": 6.101083,
+          "p99": 6.151459
+        },
+        "wall_ms": {
+          "count": 360,
+          "mean": 8.332318,
+          "p50": 8.335709,
+          "p95": 8.561917,
+          "p99": 8.755125
+        }
+      }
+    },
+    {
+      "scene": "dusk",
+      "n": 2048,
+      "mode": "instanced",
+      "metrics": {
+        "draws": {
+          "count": 360,
+          "mean": 69.0,
+          "p50": 69,
+          "p95": 69,
+          "p99": 69
+        },
+        "visible": {
+          "count": 360,
+          "mean": 1823.627778,
+          "p50": 1831,
+          "p95": 1853,
+          "p99": 1853
+        },
+        "detailed": {
+          "count": 360,
+          "mean": 1171.427778,
+          "p50": 1180,
+          "p95": 1197,
+          "p99": 1197
+        },
+        "cpu_ms": {
+          "count": 360,
+          "mean": 0.918917,
+          "p50": 0.805291,
+          "p95": 1.53271,
+          "p99": 1.597917
+        },
+        "gpu_ms": {
+          "count": 360,
+          "mean": 5.295905,
+          "p50": 5.717417,
+          "p95": 6.103459,
+          "p99": 6.219625
+        },
+        "wall_ms": {
+          "count": 360,
+          "mean": 8.332585,
+          "p50": 8.327292,
+          "p95": 8.555958,
+          "p99": 8.780333
+        }
+      }
+    },
+    {
+      "scene": "dusk",
+      "n": 8192,
+      "mode": "instanced",
+      "metrics": {
+        "draws": {
+          "count": 360,
+          "mean": 69.0,
+          "p50": 69,
+          "p95": 69,
+          "p99": 69
+        },
+        "visible": {
+          "count": 360,
+          "mean": 5003.372222,
+          "p50": 5023,
+          "p95": 5053,
+          "p99": 5053
+        },
+        "detailed": {
+          "count": 360,
+          "mean": 1277.005556,
+          "p50": 1297,
+          "p95": 1322,
+          "p99": 1322
+        },
+        "cpu_ms": {
+          "count": 360,
+          "mean": 0.998206,
+          "p50": 0.827585,
+          "p95": 1.9202499999999998,
+          "p99": 2.0045840000000004
+        },
+        "gpu_ms": {
+          "count": 360,
+          "mean": 5.509671,
+          "p50": 5.926708,
+          "p95": 6.143916,
+          "p99": 6.262625
+        },
+        "wall_ms": {
+          "count": 360,
+          "mean": 8.332805,
+          "p50": 8.329417,
+          "p95": 8.496959,
+          "p99": 8.676333
+        }
+      }
+    },
+    {
+      "scene": "dusk",
+      "n": 8192,
+      "mode": "occlusion",
+      "metrics": {
+        "draws": {
+          "count": 360,
+          "mean": 69.0,
+          "p50": 69,
+          "p95": 69,
+          "p99": 69
+        },
+        "visible": {
+          "count": 360,
+          "mean": 3520.066667,
+          "p50": 3539,
+          "p95": 3588,
+          "p99": 3590
+        },
+        "detailed": {
+          "count": 360,
+          "mean": 1176.111111,
+          "p50": 1195,
+          "p95": 1219,
+          "p99": 1219
+        },
+        "cpu_ms": {
+          "count": 360,
+          "mean": 1.060468,
+          "p50": 0.943208,
+          "p95": 1.826625,
+          "p99": 1.954625
+        },
+        "gpu_ms": {
+          "count": 360,
+          "mean": 5.359559,
+          "p50": 5.70625,
+          "p95": 6.081083,
+          "p99": 6.28025
+        },
+        "wall_ms": {
+          "count": 360,
+          "mean": 8.332612,
+          "p50": 8.332666,
+          "p95": 8.547125,
+          "p99": 8.735792
+        }
+      }
+    }
+  ],
+  "config": {
+    "build": "Release",
+    "compiler": "AppleClang-21.0.0.21000503",
+    "gpu": "Apple M5 (MoltenVK 1.4.2)",
+    "width": 1600,
+    "height": 900,
+    "camera": "breach",
+    "seed": 2026,
+    "ticks": 240,
+    "start": 2,
+    "fps": 120,
+    "warmup": 24,
+    "frames": 180,
+    "timestamp_bits": 64,
+    "period_ns": 1
+  }
+}

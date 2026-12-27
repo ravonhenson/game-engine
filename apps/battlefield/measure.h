@@ -7,13 +7,15 @@
 #include <string_view>
 
 #include "engine/engine.h"
-#include "playback.h"
+#include "infantry.h"
 
 namespace battlefield {
 struct Workload {
-    std::string_view mode = "instanced", camera = "gate";
+    std::string_view mode = "instanced", camera, scene = "dusk";
     unsigned warmup = 20, frames = 120, fps = 120;
     double start = 0;
+
+    bool dusk() const { return scene == "dusk"; }
 };
 
 struct Sample {
@@ -83,12 +85,12 @@ void measure(engine::Engine& app, const Recording& recording, const Workload& ru
     const auto& mem  = stats.device_memory;
     std::cout
         << std::format(
-               R"({{"event":"run","mode":"{}","camera":"{}","build":"{}","compiler":"{}","width":{},"height":{},"players":{},"seed":{},"ticks":{},"checksum":"{:016x}","start":{},"fps":{},"warmup":{},"frames":{},"snapshot_bytes":{},"device_bytes":{},"instance_bytes":{},"loop_allocations":{},"timestamp_bits":{},"period_ns":{}}})",
-               run.mode, run.camera, BUILD_CONFIG, BUILD_COMPILER, stats.width, stats.height,
-               recording.players(), recording.seed(), recording.ticks(), recording.checksum(),
-               run.start, run.fps, run.warmup, run.frames, recording.bytes(), mem.bytes,
-               samples.front().frame.previous_instances->buffer_bytes, mem.count - allocated,
-               stats.timestamp_bits, stats.timestamp_period_ns)
+               R"({{"event":"run","mode":"{}","camera":"{}","scene":"{}","build":"{}","compiler":"{}","width":{},"height":{},"players":{},"seed":{},"ticks":{},"checksum":"{:016x}","start":{},"fps":{},"warmup":{},"frames":{},"snapshot_bytes":{},"device_bytes":{},"instance_bytes":{},"loop_allocations":{},"timestamp_bits":{},"period_ns":{}}})",
+               run.mode, run.camera, run.scene, BUILD_CONFIG, BUILD_COMPILER, stats.width,
+               stats.height, recording.players(), recording.seed(), recording.ticks(),
+               recording.checksum(), run.start, run.fps, run.warmup, run.frames, recording.bytes(),
+               mem.bytes, samples.front().frame.previous_instances->buffer_bytes,
+               mem.count - allocated, stats.timestamp_bits, stats.timestamp_period_ns)
         << '\n';
     // Keep reference work out of all timed frames and avoid changing the caller's scene.
     const Frustum frustum(view_projection(camera.position, camera.yaw, camera.pitch,
@@ -96,7 +98,8 @@ void measure(engine::Engine& app, const Recording& recording, const Workload& ru
     std::vector<Instance> reference(recording.players());
     scene.instances = reference;
     for (unsigned i = 0; i < samples.size(); ++i) {
-        recording.sample(run.start + double(i + run.warmup) / run.fps, reference);
+        sample_armies(recording, run.start + double(i + run.warmup) / run.fps, reference,
+                      run.dusk());
         const auto expected = reference_counts(frustum, camera.position, scene);
         const auto& sample  = samples[i];
         const auto& f       = sample.frame;

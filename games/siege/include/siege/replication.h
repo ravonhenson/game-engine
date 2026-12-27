@@ -11,6 +11,12 @@ struct Delivery {
 
 // One authoritative match. The caller checks the sending endpoint and
 // supplies the server's monotonic receipt time, including during the final drain.
+// One resend pass over a single frame, with zero-based recipients in send order.
+struct RepairPass {
+    const Delivery* frame;
+    std::vector<unsigned> players;
+};
+
 class DeliveryWindow {
 public:
     DeliveryWindow(Time session, unsigned players, unsigned ticks, Policy policy,
@@ -18,6 +24,9 @@ public:
     [[nodiscard]] const Delivery& publish(const Snapshot& snapshot);
     [[nodiscard]] bool acknowledge(Ack ack, Time received);
     [[nodiscard]] const Delivery* repair(Tick dispatch_tick, unsigned age) const;
+    // Every unacknowledged recipient due at this cutoff, most recoverable first.
+    // Players start from the given index and wrap around within each pass.
+    [[nodiscard]] std::vector<RepairPass> repairs(Tick dispatch_tick, unsigned first) const;
     [[nodiscard]] std::uint64_t acknowledged() const { return acknowledged_; }
     [[nodiscard]] bool complete() const;
 

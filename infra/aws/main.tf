@@ -44,10 +44,20 @@ variable "shutdown_minutes" {
   }
 }
 
+variable "worker_hosts" {
+  description = "Load generator machines. Each needs 4 vCPUs of quota beyond the server."
+  type        = number
+  default     = 2
+  validation {
+    condition     = contains([2, 3], var.worker_hosts)
+    error_message = "Choose two or three worker machines."
+  }
+}
+
 locals {
   region        = substr(var.zone, 0, length(var.zone) - 1)
   instance_type = "c7i.xlarge"
-  roles         = ["server", "worker-1", "worker-2"]
+  roles         = concat(["server"], [for i in range(var.worker_hosts) : "worker-${i + 1}"])
 }
 
 provider "aws" {
@@ -76,8 +86,8 @@ resource "aws_vpc" "lab" {
   cidr_block = "10.77.0.0/24"
   lifecycle {
     precondition {
-      condition     = data.aws_servicequotas_service_quota.standard.value >= 12
-      error_message = "Three c7i.xlarge instances require at least 12 Standard On-Demand vCPUs in this region."
+      condition     = data.aws_servicequotas_service_quota.standard.value >= 4 * length(local.roles)
+      error_message = "Each c7i.xlarge instance requires 4 Standard On-Demand vCPUs in this region."
     }
   }
 }

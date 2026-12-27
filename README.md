@@ -55,7 +55,20 @@ cmake --build build/udp -j --target breach siege_server siege_client
 python3 tools/dispatch_sweep.py --build build/udp --players 320 400 432 --out build/udp/results.jsonl
 ```
 
-To split a match across machines on a trusted private network, use [independent client groups](research/NETWORKING.md#independent-client-groups). The server defaults to `127.0.0.1`. An explicit `--bind` selects a private interface. Each headless worker takes `--server`, `--player` and `--count`. The [match verifier](tools/verify_match.py) checks every group against the server log.
+The [dense-scene baseline](research/BASELINE.md) isolates simulation, UDP replication and the full server. Open `build/udp/baseline.html` after the first command below to inspect the archived trials by tick. The second command records a fresh comparison with one and two load generators.
+
+```sh
+python3 -B tools/baseline_report.py research/results/baseline/loopback.jsonl --html build/udp/baseline.html
+python3 -B tools/baseline.py --build build/udp --players 320 336 --out build/udp/baseline.jsonl
+```
+
+The [receive timing study](research/RECEIVE.md) adds per-tick input windows, OS buffer-drop counters and opening and closing clock samples. Inspect a failed trial with the same viewer.
+
+```sh
+python3 -B tools/baseline_report.py research/results/baseline/host-1.jsonl --html build/udp/receive.html
+```
+
+To split a match across machines on a trusted private network, use [independent client groups](research/NETWORKING.md#independent-client-groups) or [capture a complete series on each host](research/BASELINE.md#independent-hosts). The server defaults to `127.0.0.1`. An explicit `--bind` selects a private interface. Each headless worker takes `--server`, `--player` and `--count`. The [match verifier](tools/verify_match.py) checks every group against the server log.
 
 The [protocol and measurement decisions](research/NETWORKING.md) explain clock uncertainty, loss recovery and timing boundaries. The `loopback` CTest label requires permission to bind sockets on `127.0.0.1`.
 

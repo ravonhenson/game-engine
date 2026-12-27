@@ -39,6 +39,10 @@ public:
     SocketSet(const SocketSet&)            = delete;
     SocketSet& operator=(const SocketSet&) = delete;
     [[nodiscard]] std::uint16_t port(std::size_t local = 0) const;
+    // Kernel-reported SO_RCVBUF, including any platform accounting overhead.
+    [[nodiscard]] int receive_buffer_bytes(std::size_t local = 0) const;
+    // The OS may cap or adjust this request. Query receive_buffer_bytes afterwards.
+    void request_receive_buffer(int bytes, std::size_t local = 0);
     void send(std::size_t local, Endpoint to, std::span<const std::uint8_t> bytes) const;
     // The payload is borrowed until the next receive.
     [[nodiscard]] std::optional<Datagram> receive_until(Time deadline);

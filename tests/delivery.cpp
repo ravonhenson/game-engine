@@ -22,11 +22,19 @@ int main() {
         auto sample = start_window({{host + 1000, 1, local}, host + 10, host + 20}, local + 40);
         CHECK(sample && sample->earliest == local + 990 && sample->latest == local + 1020);
         CHECK(sample->midpoint() == local + 1005 && sample->uncertainty() == 16);
+        // A second exchange ten seconds later sees a +40 us change in offset.
+        auto end = closing_window(
+            {{host + 1000, 1, local + 10'000'040}, host + 10'000'010, host + 10'000'020},
+            local + 10'000'080);
+        CHECK(end && end->midpoint() == sample->midpoint() + 40 && end->uncertainty() == 16);
     }
     CHECK(!start_window({{1000, 1, 500}, 800, 901}, 600));
     CHECK(!start_window({{1000, 1, 500}, 999, 1001}, 600));
     CHECK(!start_window({{1000, 1, 500}, 800, 810}, 499));
     CHECK(!start_window({{1000, 1, 500}, 800, 810}, missing));
+    CHECK(!closing_window({{1000, 1, 500}, 900, 910}, 600));
+    CHECK(!closing_window({{1000, 1, 500}, 1510, 1520}, 600));
+    CHECK(!closing_window({{1000, 1, 500}, 1100, 1210}, 600));
     CHECK(private_address(lab_address("10.0.0.1")) && private_address(lab_address("172.31.255.1")));
     CHECK(private_address(lab_address("192.168.0.1")));
     CHECK(!private_address(engine::udp::parse_ipv4("172.32.0.1")));

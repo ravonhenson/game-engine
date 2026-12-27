@@ -63,7 +63,9 @@ Without `--server` the client uses the shared loopback clock. Passing `--server`
 
 For a probe sent at client time `c1`, received and answered at server times `s2` and `s3`, and received back at client time `c4`, the [start window](../apps/network/clock_sync.h) for server cutoff `S` is `[c1 + (S − s2), c4 + (S − s3)]`. This assumes nonnegative transit times and equal clock rates over the exchange. The worker uses the midpoint of the narrowest valid window. `clock_uncertainty_us` is half its width rounded up plus one microsecond for timestamp rounding. The worker aborts if all probes fail or the first input cannot be scheduled with sufficient lead.
 
-The session ID and wire ticks stay on the server timeline. The client schedules inputs on its local monotonic clock and converts verification times back to the server timeline for CSV output. An estimated receipt before its cutoff counts as zero delay and increments `clamped`. The startup estimate does not track later clock drift. **Dispatch p99 uses only the server clock.**
+The session ID and wire ticks stay on the server timeline. The client schedules inputs on its local monotonic clock and converts verification times back to the server timeline for CSV output. An estimated receipt before its cutoff counts as zero delay and increments `clamped`. **Dispatch p99 uses only the server clock.**
+
+The [host study](RECEIVE.md) passes `--check-clock 1` to the server and every worker. After the last ACK interval the server freezes delivery accounting and answers only registered timing probes for 250 ms. Each worker repeats the five-probe exchange after finishing its normal receive loop. The closing window projects the same epoch back from the final sample. The midpoint difference is `clock_shift_us`. Add the two uncertainties to bound the endpoint change. This estimates drift between samples and cannot observe intermediate clock changes. These probes never adjust deadlines or extend the match.
 
 For each input batch, `send_p99_us` measures scheduled send time through the last send call, including scheduling delays. `late_send_batches` counts batches whose last call finished at or after the estimated cutoff. Compare those with the server's missing-input count to check generator timing. Early sends can still arrive late or be lost.
 
@@ -79,7 +81,7 @@ python3 tools/verify_match.py research/results/udp-bridge/server.txt \
 
 The [server](results/udp-bridge/server.txt) completed all 120 ticks with **5.119 ms dispatch p99** and 17,400 ACKs. Each snapshot needed two fragments. Nine injected losses on player 73 led to 18 repair datagrams. The [first worker](results/udp-bridge/left.txt) verified 1,244,160 remote updates and the [second](results/udp-bridge/right.txt) verified 1,261,440. Their startup uncertainty estimates were 23 µs and 9 µs. Both reached checksum `17929489914395795981`.
 
-The three containers used separate IPv4 addresses on the same Colima Linux VM. This checks routing and group accounting. The [clock test](../tests/network_groups.py) separately shifts the server's time origin by 9,000 seconds and drops the first probe. Measuring independent physical clocks and network capacity remains a Milestone 7 task.
+The three containers used separate IPv4 addresses on the same Colima Linux VM. This checks routing and group accounting. The [clock test](../tests/network_groups.py) separately shifts the server's time origin by 9,000 seconds and drops the first probe. The [Milestone 7 study](RECEIVE.md) adds closing clock samples and per-namespace UDP counters. Independent physical machines remain a deferred check.
 
 ### Local regression at 320 clients
 
@@ -89,7 +91,7 @@ All 67,372,800 remote updates verified in each run. Server dispatch p99 over all
 
 ## Authority and the tick timeline
 
-1. The [client worker](../apps/network/client.cpp) validates the entire [BREACH1 recording](SIMULATION.md#trace-format) before joining. It extracts its commands and the expected world checksum per tick. The server receives only movement commands. Each client's replica is built entirely from received bytes.
+1. The [client worker](../apps/network/client.cpp) validates the entire [BREACH1 recording](SIMULATION.md#trace-format) before joining. It extracts its commands and the expected world checksum per tick. The normal server receives only movement commands. The optional [benchmark modes](BASELINE.md) also load a recording before accepting players. Each client's replica is built entirely from received bytes.
 2. The [server](../apps/network/siege_server.cpp) binds a unique source IP and port pair to each requested roster slot. All clients must agree on population and run length. After registration it schedules the first input cutoff 250 ms ahead on its monotonic clock. Each client group translates that deadline into local time.
 3. The cutoff for tick `t` is `first + floor((t - 1) × 1,000,000 / 60)`. Tick zero is the spawn state. Clients target a specific tick and send on an absolute schedule, independently of snapshot arrivals. The default two-tick lead adds about 33.3 ms of intentional queue time. Use `--lead-ticks 1`, `2` or `3` to change it.
 4. The server accepts the first valid command per player for the next four unsealed ticks. The application must read the datagram before its target cutoff. Wrong sessions, wrong endpoints, invalid movements, duplicates, stale and excessively early commands are rejected. A missing input becomes neutral movement and invalidates the reference trial.
@@ -199,7 +201,7 @@ The first-input clock and the cutoff clock answer different questions. Keep both
 
 ## Dispatch sweep
 
-**320 simulated clients passed all seven checks on this Mac.** The worst per-run dispatch p99 was 6.289 ms. Across 6,270 ticks including warm-up, all 640,041,600 logical remote updates verified. The next count tested, 336, passed five of seven checks. This is a local working point. Further testing is needed to establish an upper bound across independent hosts.
+**320 simulated clients passed all seven checks in the original sweep.** The worst per-run dispatch p99 was 6.289 ms. Across 6,270 ticks including warm-up, all 640,041,600 logical remote updates verified. The next count tested, 336, passed five of seven checks. The later [instrumented baseline](BASELINE.md) found intermittent failures at 320 too. Keep the two datasets separate when citing results.
 
 The [runner](../tools/dispatch_sweep.py) uses a Release server and a separate process with one UDP socket per simulated player. Both run on the same host. Every player sends a movement command and receives the full roster at 60 Hz. The workload matches the live demo with seed 2026, a two-tick input lead, 3–7 ms of simulated downstream delay and one lost fragment every 13 ticks for player 12. Strict recovery must repair each gap. Use `--live` to include the viewer and leave steering on automatic.
 
@@ -265,7 +267,7 @@ At 432 players each full snapshot still fits in three fragments. At 433 it requi
 ## Verification
 
 ```sh
-ctest --test-dir build/headless -R 'protocol_test|delivery_test|live_feed_test|udp_loopback|udp_groups' --output-on-failure
+ctest --test-dir build/headless -R 'protocol_test|delivery_test|live_feed_test|udp_loopback|udp_groups|udp_baseline|udp_hosts' --output-on-failure
 ctest --test-dir build -R battlefield_live_test --output-on-failure
 python3 tools/network_study.py --build build/headless --out build/split-test \
   --players 145 --ticks 30 --seed 2026 --drop-every 5

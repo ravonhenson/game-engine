@@ -47,7 +47,12 @@ if(TARGET siege_simulation)
                      "${CMAKE_CURRENT_SOURCE_DIR}/network.py" $<TARGET_FILE_DIR:siege_server>)
             add_test(NAME udp_groups COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/network_groups.py" $<TARGET_FILE_DIR:siege_server>)
-            set_tests_properties(udp_loopback udp_groups PROPERTIES TIMEOUT 25 LABELS loopback RUN_SERIAL TRUE)
+            add_test(NAME udp_baseline COMMAND Python3::Interpreter -B
+                     "${CMAKE_CURRENT_SOURCE_DIR}/udp_baseline.py" $<TARGET_FILE_DIR:siege_server>)
+            add_test(NAME udp_hosts COMMAND Python3::Interpreter -B
+                     "${CMAKE_CURRENT_SOURCE_DIR}/udp_hosts.py" $<TARGET_FILE_DIR:siege_server>)
+            set_tests_properties(udp_loopback udp_groups udp_baseline udp_hosts PROPERTIES
+                                 TIMEOUT 25 LABELS loopback RUN_SERIAL TRUE)
         endif()
     endif()
     add_executable(publication_test publication.cpp)

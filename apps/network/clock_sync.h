@@ -28,4 +28,19 @@ inline std::optional<StartWindow> start_window(const siege::wire::ClockReply& re
     if (sample.earliest > sample.latest) return {};
     return sample;
 }
+
+// Project a post-match probe back to the same server epoch. The difference
+// between this window and the startup window bounds the change in clock offset.
+inline std::optional<StartWindow> closing_window(const siege::wire::ClockReply& reply,
+                                                 siege::wire::Time received) {
+    const auto [epoch, id, sent] = reply.probe;
+    if (received < sent || reply.server_receive < epoch ||
+        reply.server_send < reply.server_receive || reply.server_receive - epoch > sent ||
+        reply.server_send - epoch > received)
+        return {};
+    StartWindow sample{sent - (reply.server_receive - epoch),
+                       received - (reply.server_send - epoch)};
+    if (sample.earliest > sample.latest) return {};
+    return sample;
+}
 }  // namespace experiment

@@ -13,8 +13,9 @@ struct ClientOptions {
     siege::PlayerId player = 0;  // First player in this worker, or zero for all.
     unsigned count         = 0;  // A lone --player retains its single-player meaning.
     unsigned delay = 0, jitter = 0;
-    unsigned lead = 2;
-    std::string replay, trace;
+    unsigned lead    = 2;
+    bool check_clock = false;
+    std::string replay, trace, batch_trace;
 };
 
 // The network thread calls these hooks only for the watched endpoint.

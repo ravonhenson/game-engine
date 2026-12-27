@@ -36,11 +36,13 @@ def groups(build, folder):
     server_log = folder / "server.txt"
     logs = [folder / "left.txt", folder / "right.txt"]
     with ExitStack() as cleanup:
-        server = start(cleanup, [build / "siege_server", *roster, "--port", "0", "--drop-every",
+        server = start(cleanup, [build / "siege_server", *roster, "--port", "0",
+                                 "--receive-bytes", "65536", "--drop-every",
                                  "4", "--drop-player", "3", "--trace", folder / "server.csv"])
         port = fields(server.stdout.readline())["port"]
         workers = [start(cleanup, [*cmd, "--port", port, "--player", str(first),
-                                   "--count", str(count), "--trace", log.with_suffix(".csv")])
+                                   "--count", str(count), "--trace", log.with_suffix(".csv"),
+                                   "--batch-trace", log.with_suffix(".batches")])
                    for (first, count), log in zip([(1, 2), (3, 3)], logs)]
         for proc, file in zip([server, *workers], [server_log, *logs]):
             file.write_text(proc.communicate(timeout=5)[0])
@@ -49,14 +51,22 @@ def groups(build, folder):
     result = verify(server_log, logs[::-1])
     check(result["remote_updates"] == 240, "incomplete match")
     check(result["max_clock_uncertainty_us"] >= 1, "clock was not sampled")
-    check(int(report(server_log, "server")["injected_drops"]) == 3, "loss fixture")
+    summary = report(server_log, "server")
+    check(int(summary["injected_drops"]) == 3, "loss fixture")
+    check(summary["requested_rcvbuf_bytes"] == "65536" and int(summary["rcvbuf_bytes"]) > 0,
+          "kernel receive-buffer request or observation missing")
     server_rows = list(rows(folder / "server.csv"))
     observed = set()
     for log in logs:
+        slowest = [0] * len(server_rows)
         for item in rows(log.with_suffix(".csv")):
             cutoff = server_rows[item["tick"] - 1]["cutoff_us"]
             check(cutoff == item["cutoff_us"] <= item["verified_us"], "mixed time domains")
             observed.add((item["tick"], item["player"]))
+            i = item["tick"] - 1
+            slowest[i] = max(slowest[i], item["verified_us"] - cutoff)
+        check([b["whole_us"] for b in rows(log.with_suffix(".batches"))] == slowest,
+              "worker maxima do not match per-player receipts in tick order")
     check(len(observed) == 60, "incorrect group membership")
     stale = folder / "stale.txt"
     stale.write_text(logs[0].read_text().replace("session=", "session=9"))

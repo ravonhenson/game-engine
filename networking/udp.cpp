@@ -72,6 +72,20 @@ std::uint16_t SocketSet::port(std::size_t local) const {
     return ntohs(addr.sin_port);
 }
 
+int SocketSet::receive_buffer_bytes(std::size_t local) const {
+    int bytes{};
+    socklen_t size = sizeof(bytes);
+    if (getsockopt(sockets_.at(local).fd, SOL_SOCKET, SO_RCVBUF, &bytes, &size))
+        fail("UDP SO_RCVBUF");
+    return bytes;
+}
+
+void SocketSet::request_receive_buffer(int bytes, std::size_t local) {
+    if (bytes <= 0) throw std::invalid_argument("expected a positive receive buffer size");
+    if (setsockopt(sockets_.at(local).fd, SOL_SOCKET, SO_RCVBUF, &bytes, sizeof(bytes)))
+        fail("UDP SO_RCVBUF request");
+}
+
 void SocketSet::send(std::size_t local, Endpoint to, std::span<const std::uint8_t> bytes) const {
     if (!to.address || !to.port || bytes.empty() || bytes.size() > max_payload)
         throw std::invalid_argument("invalid UDP destination or datagram length");

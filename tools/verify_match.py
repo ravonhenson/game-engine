@@ -15,16 +15,22 @@ def report(path, kind):
 
 def verify(server_log, groups):
     server = report(server_log, "server")
+    return verify_summaries(server, [(path, report(path, "client"), report(path, "exact"))
+                                     for path in groups])
+
+
+def verify_summaries(server, groups):
     n, ticks = int(server["players"]), int(server["ticks"])
     receipts = n * ticks
     if n < 1 or ticks < 1 or server["policy"] != "strict":
         raise ValueError("expected a nonempty strict session")
     if int(server["missing_inputs"]) or server["acked"] != f"{receipts}/{receipts}":
         raise ValueError("server missed inputs or acknowledgements")
+    if int(server.get("different_batches", 0)):
+        raise ValueError("server received commands differing from the recording")
 
     ranges = []
-    for path in groups:
-        client, exact = report(path, "client"), report(path, "exact")
+    for path, client, exact in groups:
         if (int(client["roster"]) != n or any(client[key] != server[key]
                 for key in ("session", "ticks", "policy", "checksum"))):
             raise ValueError(f"{path} belongs to a different session, workload or state")

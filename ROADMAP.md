@@ -112,16 +112,20 @@ The siege is the first demo for an engine shared by our games. Review each chang
 - [x] Drive an [interactive client](research/NETWORKING.md#live-battlefield) from received snapshots. Instrument remote interpolation, local prediction, authoritative corrections and reconciliation in the viewer and per-frame traces.
 - [x] Exercise [independent client groups](research/NETWORKING.md#independent-client-groups) beyond loopback and document [clock uncertainty](research/NETWORKING.md#clock-alignment) and [snapshot retention and recovery limits](research/NETWORKING.md#recovery-and-convergence).
 
-**Exit check passed on an isolated bridge.** Two client processes with separate IP addresses verified all 2,505,600 required remote updates over 120 ticks. The server recovered nine injected losses. All three containers shared one Linux VM. Independent physical hosts remain part of Milestone 7.
+**Exit check passed on an isolated bridge.** Two client processes with separate IP addresses verified all 2,505,600 required remote updates over 120 ticks. The server recovered nine injected losses. All three containers shared one Linux VM.
 
 ### 7. Dense-scene baseline
 
-- [x] Choose the [dispatch interval](research/NETWORKING.md#how-to-read-the-measurements) and automate [repeated player-count sweeps](tools/dispatch_sweep.py) for the 60 Hz full-roster breach on loopback. The [Apple M5 trials](research/NETWORKING.md#dispatch-sweep) passed seven of seven checks at 320 clients and five of seven at 336.
-- [ ] Validate the measurement contract and load generation across independent hosts.
-- [ ] Measure simulation-only, replication-only and integrated runs. Verify that load generators have capacity to spare.
-- [ ] Archive commands, seeds, revision, hardware, network setup, raw samples and bottleneck analysis under `research/`.
+- [x] Choose the [dispatch interval](research/NETWORKING.md#how-to-read-the-measurements) and automate [repeated player-count sweeps](tools/dispatch_sweep.py) for the 60 Hz full-roster breach on loopback.
+- [x] Compare [simulation, UDP replication and the integrated server](tools/baseline.py) on the same recorded inputs. Measure input timing, CPU use and receiver backlog with one and two workers.
+- [x] Archive the [local setup, raw samples and bottleneck analysis](research/BASELINE.md) and add a [tick viewer](tools/baseline_report.py) for dispatch, repairs and missed inputs.
+- [x] Measure receive windows, UDP buffer drops, generator headroom and clock offset changes on this Mac. [Repeat the same 336-player breach](research/RECEIVE.md) with two server receive-buffer settings on the isolated Linux bridge.
 
-**Exit check:** Another engineer can reproduce the baseline and identify the first saturated resource.
+**Local exit check passed.** Another engineer can reproduce the baseline and inspect the first saturated resource. On the Linux bridge, changing only the server receive-buffer request moved strict delivery from 0/3 to 3/3 passes. The worst passing dispatch p99 was 7.498 ms. The Mac loopback traces also show long send and repair passes leaving no time to receive inputs.
+
+**Deferred validation**
+
+- [ ] Repeat the study on [independent physical hosts](research/BASELINE.md#independent-hosts) and verify generator headroom, link utilization and clock drift before claiming a sustainable network limit.
 
 ### 8. Rendering and networking experiments
 

@@ -1,0 +1,248 @@
+"""Compare paced simulation, UDP replication and the full authoritative server on one recording."""
+import argparse
+from contextlib import ExitStack
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import select
+import subprocess
+import sys
+import tempfile
+import time
+
+from dispatch_sweep import BUDGET_US, measure, percentile
+from network_study import fields, rows
+from verify_match import verify_summaries
+
+SEED, HZ, LEAD = 2026, 60, 2
+DELAY_US, JITTER_US, DROP_EVERY = 3000, 4000, 13
+
+
+def distribution(values):
+    return {f"p{p}": percentile(values, p) for p in (50, 95, 99)}
+
+
+def stages(timeline, warmup, ticks, simulation):
+    """Store durations in tick order. Preserve every sample, including warm-up."""
+    if simulation:
+        if len(timeline) != warmup + ticks:
+            raise ValueError("incomplete simulation trace")
+        start = timeline[0]["cutoff_us"]
+        for i, row in enumerate(timeline):
+            if (row["tick"] != i + 1 or row["cutoff_us"] != start + i * 1_000_000 // HZ or
+                    not row["cutoff_us"] <= row["started_us"] <= row["published_us"]):
+                raise ValueError("invalid simulation timeline")
+        return dict(wake_us=[r["started_us"] - r["cutoff_us"] for r in timeline],
+                    update_us=[r["published_us"] - r["started_us"] for r in timeline])
+
+    samples = dict(dispatch_us=measure(timeline, warmup, ticks)["dispatch_us"])
+    boundaries = ["cutoff_us", "sealed_us", "published_us", "encoded_us", "dispatched_us",
+                  "finished_us"]
+    names = ["seal_us", "update_us", "encode_us", "fanout_us", "repair_us"]
+    for name, a, b in zip(names, boundaries, boundaries[1:]):
+        samples[name] = [row[b] - row[a] for row in timeline]
+        if min(samples[name]) < 0:
+            raise ValueError(f"invalid {name} interval")
+    for key in ("repair_packets", "missing_inputs", "different_batch"):
+        samples[key] = [row[key] for row in timeline]
+    if "receive_start_us" in timeline[0]:
+        samples["receive_window_us"] = []
+        samples["datagrams_read"] = []
+        for i, row in enumerate(timeline):
+            start = row["receive_start_us"]
+            window = max(0, row["cutoff_us"] - start)
+            if (start > row["sealed_us"] or (i and start < timeline[i-1]["finished_us"]) or
+                    row["datagrams_read"] < 0 or (not window and row["datagrams_read"])):
+                raise ValueError("invalid receive window")
+            samples["receive_window_us"].append(window)
+            samples["datagrams_read"].append(row["datagrams_read"])
+    return samples
+
+
+def read_batches(path, timeline, client, exact):
+    batches = list(rows(path))
+    if len(batches) != len(timeline) or any(
+            b["tick"] != s["tick"] or b["cutoff_us"] != s["cutoff_us"]
+            for b, s in zip(batches, timeline)):
+        raise ValueError("worker and server timelines disagree")
+    data = {k: [b[k] for b in batches] for k in ("send_us", "queued", "overdue_us", "whole_us")}
+    whole = percentile([v if v >= 0 else float("inf") for v in data["whole_us"]], 99)
+    lead_us = LEAD * 1_000_000 // HZ
+    if (percentile(data["send_us"], 99) != int(client["send_p99_us"]) or
+            sum(t >= lead_us for t in data["send_us"]) != int(client["late_send_batches"]) or
+            (-1 in data["whole_us"]) != bool(int(exact["missing"])) or
+            ("missing" if whole == float("inf") else str(whole)) != exact["whole_p99_us"]):
+        raise ValueError("worker samples disagree with report")
+    return data
+
+
+def score(trial, warmup):
+    """Only a complete integrated trial can support a capacity claim."""
+    server = trial["server"]
+    samples = trial["samples"]
+    timings = {key[:-3]: distribution(values[warmup:])
+               for key, values in samples.items() if key.endswith("_us")}
+    errors = []
+    if any(trial["exit_codes"]):
+        errors.append("nonzero process exit")
+    if server["checksum"] != trial["expected"]:
+        errors.append("wrong final state")
+    if trial["mode"] != "simulation":
+        if (percentile(samples["dispatch_us"], 99) != int(server["dispatch_p99_us"]) or
+                sum(samples["missing_inputs"]) != int(server["missing_inputs"]) or
+                sum(samples["different_batch"]) != int(server["different_batches"])):
+            raise ValueError("server samples disagree with report")
+        try:
+            verify_summaries(server, [(i, w["client"], w["exact"])
+                                      for i, w in enumerate(trial["groups"], 1)])
+        except ValueError as exc:
+            errors.append(str(exc))
+        trial["budget_met"] = timings["dispatch"]["p99"] < BUDGET_US
+    trial["timings_us"] = timings
+    trial["valid"] = not errors
+    trial["passed"] = not errors and trial.get("budget_met", True)
+    if errors:
+        trial["error"] = ", ".join(errors)
+
+
+def launch(stack, cmd):
+    proc = stack.enter_context(subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                                stderr=subprocess.STDOUT, text=True))
+    stack.callback(lambda: proc.kill() if proc.poll() is None else None)
+    return proc
+
+
+def run(args, trial, recording, folder):
+    n, mode, count = trial["n"], trial["mode"], trial["workers"]
+    total = args.warmup + args.ticks
+    simulation = mode == "simulation"
+    trace = folder / "server.csv"
+    cmd = [args.build / "siege_server", "--mode", mode, "--replay", recording, "--trace", trace]
+    if not simulation:
+        cmd += ["--port", "0", "--drop-every", str(DROP_EVERY), "--drop-player", str(min(12, n))]
+    with ExitStack() as stack:
+        deadline = time.monotonic() + 40 + total / HZ
+        server = launch(stack, cmd)
+        workers = []
+        if not simulation:
+            if not select.select([server.stdout], [], [], 40)[0]:
+                raise RuntimeError("server startup timed out")
+            line = server.stdout.readline()
+            ready = fields(line)
+            if "port" not in ready:
+                raise RuntimeError(line.strip() or "server did not start")
+            for i in range(count):
+                first, end = n * i // count, n * (i + 1) // count
+                cmd = [args.build / "siege_client", "--port", ready["port"], "--replay", recording,
+                       "--player", str(first + 1), "--count", str(end - first),
+                       "--lead-ticks", str(LEAD), "--delay-us", str(DELAY_US),
+                       "--jitter-us", str(JITTER_US), "--batch-trace", folder / f"worker{i}.csv"]
+                workers.append(launch(stack, cmd))
+        processes = [server, *workers]
+        logs = [p.communicate(timeout=max(0.1, deadline - time.monotonic()))[0] for p in processes]
+        trial["exit_codes"] = [p.returncode for p in processes]
+    read_trial(trial, args.warmup, args.ticks, trace, logs,
+               [folder / f"worker{i}.csv" for i in range(count)])
+
+
+def read_trial(trial, warmup, ticks, trace, logs, batch_traces):
+    n, mode = trial["n"], trial["mode"]
+    total = warmup + ticks
+    simulation = mode == "simulation"
+    if len(logs) != trial["workers"] + 1 or len(batch_traces) != trial["workers"]:
+        raise ValueError("incomplete worker set")
+    if any(trial["exit_codes"]):
+        trial["logs"] = logs
+    if not trace.is_file():
+        raise RuntimeError(logs[0].strip() or "no server trace")
+    summary = trial["server"] = fields(logs[0])
+    timeline = list(rows(trace))
+    if (not timeline or int(summary["players"]) != n or int(summary["ticks"]) != total or
+            (not simulation and (summary["mode"] != mode or
+                                 int(summary["session"]) != timeline[0]["cutoff_us"] or
+                                 int(summary["injected_drops"]) != total // DROP_EVERY))):
+        raise ValueError("wrong workload")
+    trial["samples"] = stages(timeline, warmup, ticks, simulation)
+    trial["groups"] = []
+    for i, log in enumerate(logs[1:]):
+        reports = {line.split()[0]: fields(line) for line in log.splitlines() if line.strip()}
+        client = reports["client"]
+        batches = read_batches(batch_traces[i], timeline, client, reports["exact"])
+        trial["groups"].append(dict(client=client, exact=reports["exact"], samples=batches))
+    score(trial, warmup)
+
+
+def sha256(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def revision():
+    try:
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=Path(__file__).resolve().parent,
+                                           text=True, stderr=subprocess.DEVNULL).strip()
+        return dict(head=git("rev-parse", "HEAD"), dirty=bool(git("status", "--porcelain")))
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build", type=Path, default=Path("build/release"))
+    parser.add_argument("--players", nargs="+", type=int, required=True)
+    parser.add_argument("--workers", nargs="+", type=int, default=[1, 2])
+    parser.add_argument("--ticks", type=int, default=600, help="timed ticks after warm-up")
+    parser.add_argument("--warmup", type=int, default=60)
+    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--out", type=Path, required=True, help="new JSON Lines file")
+    args = parser.parse_args()
+    if (min(args.players) < 1 or max(args.players) > 8192 or args.warmup < 0 or
+            min(args.workers) < 1 or max(args.workers) > min(args.players) or
+            min(args.repeats, args.ticks) < 1 or len(set(args.players)) != len(args.players) or
+            len(set(args.workers)) != len(args.workers)):
+        parser.error("expected unique rosters in 1..8192, valid worker counts and positive lengths")
+    if args.out.exists():
+        parser.error("choose a new output file")
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    binaries = {name: sha256(args.build / name) for name in ("breach", "siege_server", "siege_client")}
+    header = dict(players=args.players, workers=args.workers, ticks=args.ticks, warmup=args.warmup,
+                  repeats=args.repeats, seed=SEED, hz=HZ, budget_us=BUDGET_US, lead_ticks=LEAD,
+                  delay_us=DELAY_US, jitter_us=JITTER_US, drop_every=DROP_EVERY, transport="IPv4 UDP loopback",
+                  platform=platform.platform(), cpus=os.cpu_count(), revision=revision(),
+                  binaries=binaries, recordings={})
+    profiles = [("simulation", 0)] + [(m, w) for w in args.workers
+                                     for m in ("replication", "integrated")]
+    passed = True
+    with tempfile.TemporaryDirectory() as tmp, args.out.open("x") as out:
+        recordings = {}
+        for n in args.players:
+            path = recordings[n] = Path(tmp) / f"{n}.trace"
+            cmd = [args.build / "breach", "--players", str(n), "--ticks", str(args.ticks + args.warmup),
+                   "--seed", str(SEED), "--record", path]
+            checksum = fields(subprocess.check_output(cmd, text=True))["checksum"]
+            header["recordings"][n] = dict(sha256=sha256(path), checksum=checksum, drop_player=min(n, 12))
+        print(json.dumps(header), file=out, flush=True)
+        for r in range(args.repeats):
+            for n in (args.players[::-1] if r % 2 else args.players):
+                for mode, count in (profiles[::-1] if r % 2 else profiles):
+                    trial = dict(n=n, run=r + 1, mode=mode, workers=count,
+                                 expected=header["recordings"][n]["checksum"])
+                    with tempfile.TemporaryDirectory() as work:
+                        try:
+                            run(args, trial, recordings[n], Path(work))
+                        except (OSError, RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
+                            trial.update(passed=False, valid=False, error=str(exc))
+                    print(json.dumps(trial, separators=(",", ":")), file=out, flush=True)
+                    key = "update" if not count else "dispatch"
+                    p99 = trial.get("timings_us", {}).get(key, {}).get("p99")
+                    print(f"{r+1}/{args.repeats} N={n} {mode} workers={count}",
+                          "PASS" if trial["passed"] else "FAIL", f"{key}_p99_us={p99}",
+                          trial.get("error", ""), flush=True)
+                    passed &= trial["passed"]
+    return 0 if passed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

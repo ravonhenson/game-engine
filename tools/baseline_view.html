@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Siege · Dense-scene baseline</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0f151d;color:#ecf2f9;font:15px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1140px;margin:auto;padding:30px 4vw}header,nav,.bar,.legend{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+header,nav{justify-content:space-between}header{border-bottom:1px solid #32414e;padding-bottom:15px;margin-bottom:20px}
+header,small,th,dt{font:12px/1.5 ui-monospace,monospace;color:#abbfd1;letter-spacing:.06em;text-transform:uppercase}
+header b{color:#6ee1cd;letter-spacing:.15em}h1,h2,p,dl,dd{margin:0}h1{letter-spacing:-.04em;font-size:30px}h2{font-size:20px}
+button,select{font:600 14px system-ui;color:#e0edf6;background:#202c38;border:1px solid #445567;border-radius:6px;cursor:pointer;padding:7px 11px}
+button:hover,button[aria-pressed=true]{color:#0b1a24;background:#6ee1cd;border-color:#6ee1cd}button:disabled{opacity:.5;cursor:default}
+.scroll{overflow-x:auto;margin:18px 0}table{width:100%;border-collapse:collapse;white-space:nowrap}
+th,td{border-bottom:1px solid #2b3c49;text-align:right;padding:8px 12px}td:first-child,th:first-child{text-align:left;padding-left:2px}
+.good{color:#6ee1cd}.bad{color:#ff9988}p,footer,.legend{font-size:14px;color:#abbfd1}
+article{background:#18222d;border:1px solid #334453;border-radius:12px;padding:18px 20px;margin:18px 0}
+.legend{font-size:13px;gap:6px 16px;margin:14px 0}i{display:inline-block;width:10px;height:10px;margin-right:6px;border-radius:2px}
+canvas{width:100%;height:230px;display:block;cursor:crosshair}.bar{margin:10px 0}
+input{min-width:100px;flex:1;accent-color:#6ee1cd}output{min-width:80px;font-weight:600}
+dl{border-top:1px solid #3b4c5b;margin:16px 0 10px;padding-top:14px;display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(110px,1fr))}
+dd{font-size:18px;font-weight:600}footer{margin-top:16px}#error{margin-top:6px;overflow-wrap:anywhere}
+@media(max-width:650px){main{padding:18px 12px}article{padding:14px}h1{font-size:25px}th,td{padding:6px}.bar{gap:6px}}
+</style>
+<main>
+<header><b>SIEGE &nbsp; / &nbsp; 07</b><span id="setup"></span></header>
+<nav><h1>Dense-scene baseline</h1>
+<div class="bar"><label for="players">Players</label><select id="players"></select>
+<label for="repeat">Run</label><select id="repeat"></select></div></nav>
+<p id="contract"></p>
+<div class="scroll"><table><thead><tr><th>Workload</th><th>p50</th><th>p95</th><th>p99</th><th>Missed inputs</th><th>Repairs</th><th>Result</th></tr></thead>
+<tbody id="matrix"></tbody></table></div>
+<p>Times in ms measure server dispatch for UDP and update cost for simulation alone. Counts include warm-up and final repairs.</p>
+<article>
+<nav><h2 id="title"></h2><small id="resources"></small></nav><p class="bad" id="error"></p>
+<section id="inspector">
+<div class="legend" id="legend"></div>
+<canvas id="chart" aria-label="Time spent in each server stage, by tick"></canvas>
+<div class="bar"><output id="cursor" for="tick"></output><input type="range" min="1" id="tick" aria-label="Inspect tick">
+<button id="worst">Slowest tick</button><button id="closed" hidden>First skipped receive</button><button id="miss">First missed input</button></div>
+<dl id="reading"></dl><p id="client"></p>
+<section id="network" hidden>
+<dl id="counters"></dl>
+<div class="scroll"><table><thead><tr><th>Interface</th><th>In Mbit/s</th><th>Out Mbit/s</th><th>UDP buffer drops</th><th>Link errors</th></tr></thead>
+<tbody id="links"></tbody></table></div>
+<p>Interface rates include setup and drain. UDP buffer drops cover every socket on the host or in its network namespace. Shared loopback traffic is counted once.</p>
+</section>
+</section>
+</article>
+<footer>Click any tick or use the slider and arrow keys. Shading marks warm-up. In UDP trials, dashed lines mark the next tick and the dispatch budget.
+Repairs happen after dispatch and can delay the next tick. Each row is a separate replay of the same recording.</footer>
+</main>
+<script type="application/json" id="results">/*RESULTS*/</script>
+<script>
+const el=id=>document.getElementById(id);
+const {head,runs}=JSON.parse(el('results').textContent);
+const total=head.warmup+head.ticks, ms=us=>(us/1000).toFixed(3), fmt=x=>Number(x).toLocaleString('en-US');
+const cpu=s=>((+s.user_us + +s.system_us)*100/s.wall_us).toFixed(1)+'%';
+const title=r=>r.mode[0].toUpperCase()+r.mode.slice(1)+(r.workers?' · '+r.workers+(r.workers===1?' worker':' workers'):' only');
+const stages=[['seal_us','Cutoff to seal','#8097af'],['update_us','Update','#a795f2'],['encode_us','Encode','#6cb5ff'],
+              ['fanout_us','First sends','#42bdaa'],['repair_us','Repair pass','#f2bc68']];
+let selected, tick=0, left=46, width;
+el('setup').textContent=head.transport+' · '+head.hz+' Hz · Seed '+head.seed;
+el('contract').textContent=head.ticks+' measured ticks after '+head.warmup+' warm-up ticks. Dispatch p99 must stay below '+
+    head.budget_us/1000+' ms with complete inputs, acknowledgements and exact updates.';
+for(const n of head.players)el('players').add(new Option(n,n));
+for(let i=1;i<=head.repeats;i++)el('repeat').add(new Option(i,i));
+el('tick').max=total;
+function table(preferred){
+    const choices=runs.filter(r=>r.n===+el('players').value && r.run===+el('repeat').value);
+    choices.sort((a,b)=>a.workers-b.workers || b.mode.localeCompare(a.mode));
+    selected=choices.find(r=>r.mode===preferred.mode && r.workers===preferred.workers)||choices[0];
+    el('matrix').replaceChildren();
+    for(const r of choices){
+        const row=el('matrix').insertRow(), button=document.createElement('button');
+        button.textContent=title(r);button.setAttribute('aria-pressed',r===selected);
+        button.onclick=()=>table(r);row.insertCell().append(button);
+        const times=r.timings_us?.[r.workers?'dispatch':'update'];
+        for(const key of ['p50','p95','p99'])row.insertCell().textContent=times?ms(times[key]):'—';
+        for(const key of ['missing_inputs','repair_packets'])row.insertCell().textContent=r.server?.[key]!=null?fmt(r.server[key]):'—';
+        const status=row.insertCell();
+        status.className=r.passed?'good':'bad';
+        status.textContent=r.passed?'Pass':!times?'Incomplete':!r.valid?'Invalid':'Over budget';
+    }
+    const r=selected;
+    el('title').textContent=title(r);
+    el('error').textContent=r.error||'';
+    el('resources').textContent=r.timings_us?'CPU '+cpu(r.server)+' · Peak '+(r.server.peak_rss_kib/1024).toFixed(1)+' MiB':'';
+    el('inspector').hidden=!r.timings_us;
+    if(!r.timings_us)return;
+    el('legend').replaceChildren();
+    for(const [,label,color] of series().concat(r.workers?[['','Missed input','#ff8175']]:[])){
+        const item=document.createElement('span'), swatch=document.createElement('i');
+        swatch.style.background=color;item.append(swatch,label);el('legend').append(item);
+    }
+    const misses=r.samples.missing_inputs?.findIndex(v=>v>0)??-1;
+    el('miss').disabled=misses<0;
+    el('miss').onclick=()=>draw(misses);
+    const closed=r.samples.receive_window_us?.findIndex((v,i)=>i>0&&v===0)??-1;
+    el('closed').hidden=!r.samples.receive_window_us;
+    el('closed').disabled=closed<0;
+    el('closed').onclick=()=>draw(closed);
+    el('network').hidden=!r.diagnostics;
+    if(r.diagnostics){
+        const d=r.diagnostics;
+        el('counters').replaceChildren();
+        metric('Server buffer',fmt(r.server.rcvbuf_bytes)+' B','counters');
+        metric('Skipped reads',fmt(d.closed_windows),'counters');
+        metric('Min send margin',ms(d.min_send_margin_us)+' ms','counters');
+        metric('Source IPs',d.source_ips,'counters');
+        el('links').replaceChildren();
+        r.counters.forEach((stats,i)=>{
+            if(!stats)return;
+            const tr=el('links').insertRow();
+            tr.insertCell().textContent=(i?'Worker '+i:'Server')+' · '+head.hosts[i].interface;
+            for(const key of ['rx_bytes','tx_bytes'])tr.insertCell().textContent=stats.elapsed_us?(8*stats[key]/stats.elapsed_us).toFixed(1):'—';
+            tr.insertCell().textContent=fmt(stats.udp_buffer_drops);
+            tr.insertCell().textContent=stats.rx_errors!=null?fmt(stats.rx_errors+stats.tx_errors):'—';
+        });
+    }
+    el('worst').textContent=r.workers?'Slowest dispatch':'Slowest update';
+    el('worst').onclick=()=>{
+        const values=r.samples[r.workers?'dispatch_us':'update_us'];
+        draw(values.reduce((best,v,i)=>v>values[best]?i:best,head.warmup));
+    };
+    draw(tick);
+}
+function metric(label,value,target='reading'){
+    const box=document.createElement('div'), dt=document.createElement('dt'), dd=document.createElement('dd');
+    dt.textContent=label;dd.textContent=value;box.append(dt,dd);el(target).append(box);
+}
+function series(){
+    if(!selected.workers)return [stages[1]];
+    return stages.map(([key,label,color])=>[key,key==='update_us'&&selected.mode==='replication'?'Snapshot lookup':label,color]);
+}
+function draw(index){
+    if(!selected?.timings_us)return;
+    tick=Math.max(0,Math.min(index,total-1));
+    const r=selected, s=r.samples, bars=series(), canvas=el('chart'), ctx=canvas.getContext('2d');
+    const height=canvas.clientHeight, bottom=height-24, scale=devicePixelRatio;
+    width=canvas.clientWidth-left-6;
+    canvas.width=canvas.clientWidth*scale;canvas.height=height*scale;ctx.scale(scale,scale);
+    const step=width/total, x=i=>left+i*step;
+    let peak=r.workers?head.budget_us:1;
+    for(let i=0;i<total;i++)peak=Math.max(peak,bars.reduce((sum,[key])=>sum+s[key][i],0));
+    const y=us=>bottom-us*(bottom-21)/peak;
+    ctx.fillStyle='#293647';ctx.fillRect(left,8,head.warmup*step,bottom-8);
+    for(let i=0;i<total;i++){
+        let sum=0;
+        for(const [key,,color] of bars){
+            const end=sum+s[key][i];
+            ctx.fillStyle=color;ctx.fillRect(x(i),y(end),Math.max(step,1/scale),y(sum)-y(end));sum=end;
+        }
+        if(s.missing_inputs?.[i]){ctx.fillStyle='#ff8175';ctx.fillRect(x(i),bottom+1,Math.max(1,step),5)}
+    }
+    ctx.font='11px ui-monospace,monospace';ctx.fillStyle='#b8cbdd';
+    ctx.fillText('ms',2,10);ctx.fillText('1',left,height-2);ctx.fillText(String(total),x(total)-27,height-2);
+    const marks=r.workers?[1e6/head.hz,head.budget_us]:[peak*.5,peak];
+    ctx.setLineDash([4,4]);
+    let lastY=Infinity;
+    for(const v of marks){
+        if(lastY-y(v)>12)ctx.fillText((v/1000).toFixed(r.workers?1:3),2,y(v)+4);
+        lastY=y(v);ctx.strokeStyle='#b7cce28c';
+        ctx.beginPath();ctx.moveTo(left,y(v));ctx.lineTo(x(total),y(v));ctx.stroke();
+    }
+    ctx.setLineDash([]);ctx.fillStyle='#fff';ctx.fillRect(x(tick+.5),8,1,bottom);
+    el('cursor').textContent='Tick '+(tick+1)+(tick<head.warmup?' · warm-up':'');
+    el('tick').value=tick+1;el('reading').replaceChildren();
+    if(r.workers)metric('Dispatch',ms(s.dispatch_us[tick])+' ms');
+    else metric('Wake delay',ms(s.wake_us[tick])+' ms');
+    for(const [key,label] of bars)metric(label,ms(s[key][tick])+' ms');
+    if(r.workers){
+        metric('Repair packets',fmt(s.repair_packets[tick]));metric('Missed inputs',fmt(s.missing_inputs[tick]));
+        if(s.receive_window_us){
+            metric('Receive window',ms(s.receive_window_us[tick])+' ms');
+            metric('Datagrams read',fmt(s.datagrams_read[tick]));
+        }
+    }
+    el('client').textContent=r.workers?r.groups.map((group,i)=>{
+        const b=group.samples;
+        return 'Worker '+(i+1)+' · CPU '+cpu(group.client)+' · Input send '+ms(b.send_us[tick])+
+               ' ms · Oldest overdue '+ms(b.overdue_us[tick])+' ms · Last verification '+
+               (b.whole_us[tick]<0?'incomplete':ms(b.whole_us[tick])+' ms');
+    }).join('   /   '):'Update time includes the history write. Wake delay and checksum verification are excluded.';
+}
+el('players').onchange=el('repeat').onchange=()=>table(selected);
+el('tick').oninput=e=>draw(+e.target.value-1);
+el('chart').onclick=e=>draw(Math.floor((e.offsetX-left)*total/width));
+window.onresize=()=>draw(tick);
+table({mode:'integrated',workers:head.workers[0]});
+el('worst').click();
+</script>
+</html>

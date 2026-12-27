@@ -15,6 +15,7 @@ if (grid.insert(p)) {
 
 - `insert` rejects overlaps and bodies extending outside the bounds. Edges may touch.
 - Each center identifies one body. Store the center returned by `slide` and use it for the next move or removal. `erase` returns false for an absent center.
+- `clear()` removes all bodies while preserving bounds, walls and allocated cells. A client can reuse the grid to validate a new snapshot.
 - `slide` tries X first, then Z from the resulting position. A blocked axis stays unchanged. Each move takes effect immediately. Split longer motion into steps of at most one body width per axis. Larger deltas and missing centers throw `std::invalid_argument`.
 - Each cell is one body width. A move checks the static rectangles and at most nine neighboring cells per axis. Storage grows with arena area, including empty space.
 

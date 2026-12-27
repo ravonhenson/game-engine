@@ -40,6 +40,10 @@ SquareGrid::SquareGrid(RectXZ bounds, int half_size, std::vector<RectXZ> walls)
     cells_.assign(stride_ * rows, empty);
 }
 
+void SquareGrid::clear() {
+    std::fill(cells_.begin(), cells_.end(), empty);
+}
+
 bool SquareGrid::inside(PointXZ p) const {
     return p.x >= limits_.min.x && p.x <= limits_.max.x && p.z >= limits_.min.z &&
            p.z <= limits_.max.z;

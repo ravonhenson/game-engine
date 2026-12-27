@@ -13,6 +13,7 @@ std::vector<engine::Mat4> gait();
 // changed rosters and extrapolation without touching the last displayed frame.
 [[nodiscard]] bool interpolate(const siege::Snapshot& previous, const siege::Snapshot& current,
                                double alpha, std::span<engine::Instance> output);
+void still(const siege::Snapshot& state, std::span<engine::Instance> output);
 
 // Decode and verify once. The viewer samples an immutable sequence at arbitrary times.
 class Recording {

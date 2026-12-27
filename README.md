@@ -37,6 +37,28 @@ cmake --build build/standalone -j
 ctest --test-dir build/standalone --output-on-failure
 ```
 
+## UDP networking study
+
+Use the headless build on macOS or Linux and Python 3.9+. Run the same seeded breach with strict recovery and eventual convergence, with a deliberate loss on client 1 every seven ticks.
+
+```sh
+python3 tools/network_study.py --build build/headless --players 8 --ticks 120 --drop-every 7
+```
+
+Open `build/headless/network-study/index.html` to compare the two timelines. The **Send** row shows server dispatch. The numbered rows show client delivery. Select a cell to inspect one client and tick in both runs. Switch between exact delivery and convergence to see when a newer verified snapshot covers a gap.
+
+The [dispatch sweep](research/NETWORKING.md#dispatch-sweep) tests **server dispatch p99 below 25 ms** with strict recovery. Use a Release build for measurements. This command runs three trials per count and writes the results to a new file.
+
+```sh
+cmake -S . -B build/udp -DENGINE_BUILD_GRAPHICS=OFF -DCMAKE_BUILD_TYPE=Release
+cmake --build build/udp -j --target breach siege_server siege_client
+python3 tools/dispatch_sweep.py --build build/udp --players 320 400 432 --out build/udp/results.jsonl
+```
+
+To split a match across machines on a trusted private network, use [independent client groups](research/NETWORKING.md#independent-client-groups). The server defaults to `127.0.0.1`. An explicit `--bind` selects a private interface. Each headless worker takes `--server`, `--player` and `--count`. The [match verifier](tools/verify_match.py) checks every group against the server log.
+
+The [protocol and measurement decisions](research/NETWORKING.md) explain clock uncertainty, loss recovery and timing boundaries. The `loopback` CTest label requires permission to bind sockets on `127.0.0.1`.
+
 ## macOS graphics build
 
 A C++20 renderer for macOS using Vulkan 1.3 through MoltenVK. Install CMake 3.24+, Xcode command line tools and the Vulkan SDK with glslc, MoltenVK and the Khronos validation layer.
@@ -58,6 +80,18 @@ Record inputs with the headless runner and view the same encounter from either c
 ./build/battlefield --replay build/army.trace --time 2.5
 ./build/battlefield --replay build/army.trace --camera overview --time 2.5 --capture build/army.png
 ```
+
+### Live battlefield
+
+Run the [live launcher](tools/live_battlefield.py) with Python 3.9+ after the graphics build. It starts a local UDP server and follows one of 64 players for a minute.
+
+```sh
+python3 tools/live_battlefield.py --player 12
+```
+
+Use the **arrow keys** to steer the marked soldier and **Space** to resume recorded commands. **WASD** flies the camera away and **F** returns to follow. **P** toggles local prediction, **I** toggles remote interpolation, **H** hides the overlay and **Escape** exits.
+
+The gold diamond marks the controlled player. The mint ring tracks the latest confirmed position. Pink flashes show prediction corrections. See [live diagnostics](research/NETWORKING.md#live-battlefield) for the timing controls, loss settings and frame traces.
 
 ### Other scenes
 
@@ -97,3 +131,4 @@ Start in [apps/sandbox/playground.cpp](apps/sandbox/playground.cpp). The [public
 - [siege_simulation](games/siege/include/siege/world.h) owns the siege rules, spawn layout, commands and [snapshot publication](research/SIMULATION.md#snapshot-ownership). The [sawmill](apps/headless/sawmill.cpp) links the same ECS and collision libraries directly.
 - The playground uses the public `engine` target, which exposes input and rendering types. The renderer privately uses `engine_assets` for glTF, `engine_platform` for macOS services and Vulkan for drawing. The low-level triangle and graphics test opt into `engine_vulkan`.
 - [battlefield_playback](apps/battlefield/playback.cpp) converts Siege snapshots into instances using only `siege_simulation` and the header-only [engine_scene](engine/renderer/include/engine/scene.h) target. Both live interpolation and offline replay run headlessly. The [viewer](apps/battlefield/main.cpp) owns timing, controls and graphics handles.
+- [engine_udp](networking/include/engine/udp.h) provides IPv4 UDP sockets on macOS and Linux. [siege_protocol](games/siege/include/siege/protocol.h) owns the wire format and assembly rules. [battlefield_feed](apps/battlefield/live_feed.cpp) connects the [client worker](apps/network/client.cpp) to the viewer without linking Vulkan.

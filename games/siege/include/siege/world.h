@@ -18,6 +18,9 @@ struct Movement {
     int dx = 0, dz = 0;  // Each axis is -1, 0 or 1.
     bool operator==(const Movement&) const = default;
 };
+// Shared by the authoritative world and local movement prediction.
+engine::SquareGrid make_collision_grid();
+engine::PointXZ movement_delta(Movement input);
 struct Player {
     PlayerId id;
     int x, z;  // Center in millimeters.
@@ -29,6 +32,7 @@ struct Snapshot {
     bool operator==(const Snapshot&) const = default;
 };
 using PublishedSnapshot = std::shared_ptr<const Snapshot>;
+[[nodiscard]] std::uint64_t state_checksum(std::uint64_t tick, std::span<const Player> players);
 
 // Single simulation thread. Only published snapshots may outlive the world
 // or cross threads through an application-owned queue.

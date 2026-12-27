@@ -9,7 +9,15 @@ constexpr engine::RectXZ west_wall{{-half_extent, -500}, {-gate_half_width, 500}
 constexpr engine::RectXZ east_wall{{gate_half_width, -500}, {half_extent, 500}};
 }  // namespace
 
-World::World(PlayerId count) : grid_(courtyard, diameter / 2, {west_wall, east_wall}) {
+engine::SquareGrid make_collision_grid() {
+    return engine::SquareGrid(courtyard, diameter / 2, {west_wall, east_wall});
+}
+engine::PointXZ movement_delta(Movement input) {
+    const int speed = input.dx && input.dz ? 35 : 50;
+    return {input.dx * speed, input.dz * speed};
+}
+
+World::World(PlayerId count) : grid_(make_collision_grid()) {
     if (!count || count > max_players) throw std::invalid_argument("invalid player count");
     moves_.resize(count);
     players_.resize(count);
@@ -36,8 +44,8 @@ bool World::step(std::span<const Movement> inputs) {
     // and the end of collision resolution, so the borrowed rows stay valid.
     entities_.each<Player>([&](engine::Entity, Player& p) {
         const auto& input = inputs[p.id - 1];
-        const int speed   = input.dx && input.dz ? 35 : 50;
-        moves_[p.id - 1]  = {&p, input.dx * speed, input.dz * speed};
+        const auto delta  = movement_delta(input);
+        moves_[p.id - 1]  = {&p, delta.x, delta.z};
     });
     // Rotate priority by player ID, independently of archetype or chunk order.
     auto i = tick_ % inputs.size();
@@ -63,6 +71,10 @@ PublishedSnapshot World::snapshot() const {
 }
 
 std::uint64_t World::checksum() const {
+    return state_checksum(tick_, players_);
+}
+
+std::uint64_t state_checksum(std::uint64_t tick, std::span<const Player> players) {
     // FNV-1a over explicit little-endian fields, independent of struct padding.
     std::uint64_t hash = 14695981039346656037ULL;
     auto word          = [&](std::uint32_t v) {
@@ -71,9 +83,9 @@ std::uint64_t World::checksum() const {
             v >>= 8;
         }
     };
-    word(static_cast<std::uint32_t>(tick_));
-    word(static_cast<std::uint32_t>(tick_ >> 32));
-    for (auto p : players_) {
+    word(static_cast<std::uint32_t>(tick));
+    word(static_cast<std::uint32_t>(tick >> 32));
+    for (auto p : players) {
         word(p.id);
         word(p.x);
         word(p.z);

@@ -28,12 +28,18 @@ if(ENGINE_BUILD_GRAPHICS)
 endif()
 
 add_subdirectory(engine)
+if(UNIX)
+    add_subdirectory(networking)
+endif()
 
 add_executable(sawmill apps/headless/sawmill.cpp)
 target_link_libraries(sawmill PRIVATE engine_ecs engine_simulation)
 
 if(BUILD_SIEGE)
     add_subdirectory(games/siege)
+    if(TARGET engine_udp)
+        add_subdirectory(apps/network)
+    endif()
     add_executable(breach apps/headless/main.cpp)
     target_link_libraries(breach PRIVATE siege_simulation)
     add_executable(ecs_bench apps/benchmark/ecs.cpp)

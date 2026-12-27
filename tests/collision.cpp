@@ -57,6 +57,8 @@ int main() {
     } catch (const std::invalid_argument&) {
     }
     if (!grid.erase({10, 8}) || grid.erase({10, 8})) return 7;
+    grid.clear();
+    if (!grid.insert({2, 2}) || grid.insert({8, 2}) || grid.insert({1, 8})) return 14;
     try {
         (void)grid.slide({10, 8}, {1, 0});
         return 8;

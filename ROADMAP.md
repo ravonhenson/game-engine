@@ -1,6 +1,6 @@
 # Castle siege research roadmap
 
-**Research question:** On fixed hardware, what is the largest sustainable player count N at a castle breach with P99 latency strictly below 25 ms?
+**Research question** — On fixed hardware, what is the largest sustainable player count N at a castle breach with server dispatch p99 strictly below 25 ms?
 
 The breach is a fully relevant encounter. Every player needs the other N−1 players' tick updates. Count N(N−1) logical recipient updates per tick. Encoding, batching and transport may share work. Dropping distant players or silently reducing the update rate changes the workload. Start with one authoritative server process. Distributed simulation is a later comparison.
 
@@ -8,7 +8,8 @@ The two portfolio deliverables are a renderer capable of displaying a dense medi
 
 ## Measurement contract
 
-- **Open decision:** Which latency interval gates the 25 ms target? A candidate is server input receipt through publication of the authoritative update, including queueing. Also report tick execution time, remote replication delay, authoritative round trip and input-to-photon latency separately where measurable. Document clock synchronization and uncertainty for cross-host timings.
+- **Server dispatch p99 must be below 25 ms.** Start at the scheduled input cutoff and stop after the first send pass for the entire roster. This includes scheduling delay, simulation, publication, encoding and fanout. Keep the absolute 60 Hz schedule so backlog counts. Report input lead, recovery traffic and receiver verification separately. Document clock synchronization and uncertainty for cross-host timings.
+- Every scheduled input and every exact remote update must be accounted for. A missed input, inconsistent state, missing acknowledgement or incomplete run disqualifies a strict trial even if dispatch is fast. Use eventual convergence as a separate comparison.
 - Fix the tick rate, replication rate, update semantics, input workload, hardware, network conditions, warm-up, run length and repeat count before comparing results. Define required delivery, loss and missed-tick limits. Report timeouts and growing queues so dropping work cannot improve the score.
 - Sweep N, repeat near saturation and report the largest passing and first failing counts with P50/P95/P99, sample counts and run-to-run variation. Check correctness and sustained throughput at each point. A tested bound applies to the stated configuration.
 - Separate in-process bots, independent network clients and human players. Record server CPU, memory, bytes per client, aggregate bandwidth, serialization cost, packet loss, jitter and corrections. For graphics, record resolution, CPU/GPU frame times, visible animated units, draw calls and GPU memory.
@@ -105,15 +106,18 @@ The siege is the first demo for an engine shared by our games. Review each chang
 ### 6. Single-process authoritative networking
 
 - [x] Add [tick-indexed history](engine/simulation/README.md#tick-history) and verify [historical Siege positions](research/SIMULATION.md#historical-position-queries) in generated and replayed runs.
-- [ ] Build the server, client and independent load generator. Define tick IDs, sequence numbers, input validation and authoritative state publication.
-- [ ] Establish a full-relevance reference protocol. Instrument queueing, delivery, prediction, reconciliation and interpolation.
-- [ ] Verify convergence and update accounting under controlled delay, jitter and packet loss.
+- [x] Run the [authoritative server and headless client](apps/network) over loopback UDP. Drive independent per-player sockets from a recorded workload in a separate process. Validate ownership, sequence, deadlines and movement before publication.
+- [x] Define a [full-snapshot reference protocol](research/NETWORKING.md) with bounded repairs and exact and convergence scores. Track input queueing, dispatch and receiver completion against scheduled cutoffs.
+- [x] [Compare both recovery policies](tools/network_study.py) under controlled downstream delay, jitter and lost fragments. Inspect the same client and tick across runs and check reconstructed states against a reference.
+- [x] Drive an [interactive client](research/NETWORKING.md#live-battlefield) from received snapshots. Instrument remote interpolation, local prediction, authoritative corrections and reconciliation in the viewer and per-frame traces.
+- [x] Exercise [independent client groups](research/NETWORKING.md#independent-client-groups) beyond loopback and document [clock uncertainty](research/NETWORKING.md#clock-alignment) and [snapshot retention and recovery limits](research/NETWORKING.md#recovery-and-convergence).
 
-**Exit check:** Every client accounts for every other player's required updates and can compare reconstructed state against a reference trace.
+**Exit check passed on an isolated bridge.** Two client processes with separate IP addresses verified all 2,505,600 required remote updates over 120 ticks. The server recovered nine injected losses. All three containers shared one Linux VM. Independent physical hosts remain part of Milestone 7.
 
 ### 7. Dense-scene baseline
 
-- [ ] Freeze the measurement contract, including latency endpoints and the breach scenario. Automate player-count sweeps and repeated trials.
+- [x] Choose the [dispatch interval](research/NETWORKING.md#how-to-read-the-measurements) and automate [repeated player-count sweeps](tools/dispatch_sweep.py) for the 60 Hz full-roster breach on loopback. The [Apple M5 trials](research/NETWORKING.md#dispatch-sweep) passed seven of seven checks at 320 clients and five of seven at 336.
+- [ ] Validate the measurement contract and load generation across independent hosts.
 - [ ] Measure simulation-only, replication-only and integrated runs. Verify that load generators have capacity to spare.
 - [ ] Archive commands, seeds, revision, hardware, network setup, raw samples and bottleneck analysis under `research/`.
 

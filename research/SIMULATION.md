@@ -45,9 +45,9 @@ This is position history for future lag compensation. The server will still need
 
 ## Handoff to networking
 
-- Siege assigns IDs 1 through N for the run. The spawn layout caps N at 8,192. Join and leave rules remain open. A server must assemble one validated command per ID in order before stepping. The server owns the policy for late and missing commands.
-- A replication layer can share one published tick across recipients. Encode the tick, player IDs and integer positions explicitly. ECS handles and in-memory struct layouts stay local. Account for all N(N−1) required recipient updates independently of camera visibility.
-- The client owns buffering and gap handling. [Live interpolation](../apps/battlefield/playback.h) consumes two consecutive ticks with identical rosters. The engine takes scene data and has no dependency on Siege or transport.
+- Siege assigns IDs 1 through N for the run. The spawn layout caps N at 8,192. The [UDP server](NETWORKING.md) seals one command per ID in order, uses neutral movement for missing inputs and flags an invalid trial. Mid-match joins and departures remain open.
+- The replication layer shares one encoded tick across recipients. Roster order determines IDs. The wire format encodes the tick and integer positions explicitly. ECS handles and in-memory struct layouts stay local. The client accounts for all N(N−1) required recipient updates independently of camera visibility.
+- The [live client](NETWORKING.md#live-battlefield) owns buffering and gap handling. Remote interpolation consumes two consecutive ticks with identical rosters. Local prediction reuses Siege's movement and collision rules. The renderer takes scene data and has no dependency on Siege or transport.
 
 ## Trace format
 

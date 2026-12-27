@@ -14,6 +14,8 @@ public:
     unsigned ticks() const { return length_; }
     unsigned seed() const { return seed_; }
     std::uint64_t advance(World& world);
+    // Borrow the last verified input batch until the next advance.
+    std::span<const Movement> inputs() const { return decoded_; }
 
 private:
     std::istream& in_;

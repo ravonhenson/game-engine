@@ -59,6 +59,12 @@ bool interpolate(const siege::Snapshot& previous, const siege::Snapshot& current
     return true;
 }
 
+void still(const siege::Snapshot& state, std::span<Instance> output) {
+    if (state.players.size() != output.size()) throw std::invalid_argument("invalid roster size");
+    const auto& p = state.players;
+    writeInstances(p, p, p, p, double(state.tick), 0, output);
+}
+
 std::vector<Mat4> gait() {
     // Each shared clip has the same hierarchy: torso, helmet, two shoulder/elbow
     // chains and two hip/knee chains. All meshes reference this same joint order.

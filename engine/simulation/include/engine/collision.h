@@ -18,6 +18,8 @@ struct RectXZ {
 class SquareGrid {
 public:
     SquareGrid(RectXZ bounds, int half_size, std::vector<RectXZ> walls = {});
+    // Remove every moving body and retain the walls and allocated cells.
+    void clear();
     [[nodiscard]] bool insert(PointXZ center);
     [[nodiscard]] bool erase(PointXZ center);
 

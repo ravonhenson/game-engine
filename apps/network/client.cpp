@@ -144,6 +144,7 @@ private:
         std::cout << "client policy=" << name(stats.policy) << " clients=" << count_
                   << " workload=" << (overrides_ ? "interactive" : "replay") << " first=" << first_
                   << " roster=" << roster_ << " session=" << session_
+                  << " snapshot_format=" << (stats.format ? format_name(*stats.format) : "none")
                   << " checksum=" << reference_.back().checksum
                   << " clock_uncertainty_us=" << stats.uncertainty << " clamped=" << clamped_
                   << " send_p99_us=" << p99(send_elapsed_) << " late_send_batches=" << late_sends_

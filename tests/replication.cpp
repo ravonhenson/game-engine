@@ -107,4 +107,19 @@ int main() {
     CHECK(!replica.receive(a).ack);
     CHECK(replica.receive(std::get<Fragment>(*decode(next.back()))).state);
     CHECK(!replica.receive(a).ack);
+
+    // Repair the first compact fragment while retaining the second.
+    DeliveryWindow compact(session, 289, 1, Policy::strict, SnapshotFormat::grid16);
+    auto initial      = spawn_state(289);
+    initial.tick      = 1;
+    const auto& frame = compact.publish(initial);
+    CHECK(frame.packets.size() == 2 && frame.packets[0].size() == 1186);
+    Replica player(session, 289, 289, 1);
+    CHECK(!player.receive(std::get<Fragment>(*decode(frame.packets[1]))).ack);
+    const auto* retry = compact.repair(2, 1);
+    CHECK(retry == &frame);
+    auto restored = player.receive(std::get<Fragment>(*decode(retry->packets[0])));
+    CHECK(restored.ack && restored.state && *restored.state == initial);
+    CHECK(compact.acknowledge(*restored.ack, cutoff(session, 2)));
+    CHECK(frame.acknowledged[288] && compact.acknowledged() == 1);
 }

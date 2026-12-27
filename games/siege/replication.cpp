@@ -5,8 +5,9 @@
 #include <stdexcept>
 
 namespace siege::wire {
-DeliveryWindow::DeliveryWindow(Time session, unsigned players, unsigned ticks, Policy policy)
-    : session_(session), players_(players), ticks_(ticks), policy_(policy) {
+DeliveryWindow::DeliveryWindow(Time session, unsigned players, unsigned ticks, Policy policy,
+                               SnapshotFormat format)
+    : session_(session), players_(players), ticks_(ticks), policy_(policy), format_(format) {
     if (!session || !players || players > max_players || !ticks ||
         session > std::numeric_limits<Time>::max() - cutoff(0, Tick(ticks) + retries + 1))
         throw std::invalid_argument("invalid delivery window");
@@ -17,7 +18,7 @@ const Delivery& DeliveryWindow::publish(const Snapshot& snapshot) {
         snapshot.players.size() != players_)
         throw std::invalid_argument("snapshot outside delivery sequence");
     auto& frame   = frames_[snapshot.tick % frames_.size()];
-    frame.packets = encode(session_, snapshot);
+    frame.packets = encode(session_, snapshot, format_);
     frame.acknowledged.assign(players_, false);
     frame.tick = published_ = snapshot.tick;
     return frame;

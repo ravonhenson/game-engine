@@ -141,7 +141,8 @@ The EC2 study identified server socket buffers as the first bottleneck. Sustaine
 
 ### 8. Rendering and networking experiments
 
-- [ ] Compare shared serialization, quantization, delta snapshots, packet batching, memory layouts and parallel replication individually.
+- [x] Compare [lossless position quantization](research/SNAPSHOTS.md) with the original format. Hold fragment capacity fixed, then double it to isolate the effect of fewer sends.
+- [ ] Compare shared serialization, delta snapshots, packet batching, memory layouts and parallel replication individually.
 - [ ] Test graphics optimizations against identical replay traces. Track image quality, latency and cost.
 - [ ] Compare state accuracy, tail latency and bandwidth with the baseline. Report regressions and negative results.
 

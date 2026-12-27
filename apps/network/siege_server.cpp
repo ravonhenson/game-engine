@@ -11,11 +11,12 @@ using namespace experiment;
 using namespace siege;
 struct Options {
     unsigned players = 4, ticks = 120, drop_every = 0, drop_player = 1;
-    std::uint16_t port = 4040;
-    IPv4 bind          = engine::udp::loopback;
-    Policy policy      = Policy::strict;
-    bool check_clock   = false;
-    int receive_bytes  = 0;
+    std::uint16_t port    = 4040;
+    IPv4 bind             = engine::udp::loopback;
+    Policy policy         = Policy::strict;
+    SnapshotFormat format = SnapshotFormat::full32;
+    bool check_clock      = false;
+    int receive_bytes     = 0;
     std::string trace, replay, mode = "integrated";
 };
 Options parse(int argc, char** argv) {
@@ -49,7 +50,16 @@ Options parse(int argc, char** argv) {
             opt.drop_player = number(value, 1, max_players);
         else if (key == "--trace")
             opt.trace = value;
-        else if (key == "--policy" && value == "strict")
+        else if (key == "--snapshot-format") {
+            if (value == "full32")
+                opt.format = SnapshotFormat::full32;
+            else if (value == "grid16")
+                opt.format = SnapshotFormat::grid16;
+            else if (value == "grid16-fixed")
+                opt.format = SnapshotFormat::grid16_fixed;
+            else
+                throw std::invalid_argument("expected full32, grid16-fixed or grid16");
+        } else if (key == "--policy" && value == "strict")
             opt.policy = Policy::strict;
         else if (key == "--policy" && value == "eventual")
             opt.policy = Policy::eventual;
@@ -97,7 +107,7 @@ public:
                   << std::endl;
         join();
         InputBuffer inputs(session_, opt_.players);
-        DeliveryWindow deliveries(session_, opt_.players, opt_.ticks, opt_.policy);
+        DeliveryWindow deliveries(session_, opt_.players, opt_.ticks, opt_.policy, opt_.format);
         const Usage start;
         // Two final repair opportunities and one last ACK interval. Never wait
         // for receipts to advance the simulation.
@@ -164,6 +174,7 @@ private:
     Tick dispatch_tick_{};
     std::vector<Sample> samples_;
     std::uint64_t missing_{}, rejected_{}, bytes_{}, repairs_{}, dropped_{};
+    std::uint64_t initial_packets_{}, initial_bytes_{};
     std::uint64_t late_inputs_{}, different_{};
 
     void transmit(PlayerId id, std::span<const std::uint8_t> bytes, std::string_view phase,
@@ -174,6 +185,7 @@ private:
         // Stop on the first failed datagram. An interrupted fanout or repair
         // never contributes a row to the completed dispatch samples.
         std::cout << "server_failure phase=" << phase << " session=" << session_
+                  << " snapshot_format=" << format_name(opt_.format)
                   << " dispatch_tick=" << dispatch_tick_ << " failed_tick=" << tick
                   << " last_complete_tick=" << samples_.size() << " player=" << id
                   << " fragment=" << fragment << " errno=" << result.error.value()
@@ -254,7 +266,12 @@ private:
                 const auto& bytes = frame.packets[part];
                 transmit(i + 1, bytes, repair ? "repair" : "initial", frame.tick, part);
                 bytes_ += bytes.size();
-                if (repair) ++repairs_;
+                if (repair) {
+                    ++repairs_;
+                } else {
+                    ++initial_packets_;
+                    initial_bytes_ += bytes.size();
+                }
             }
         }
     }
@@ -288,6 +305,8 @@ private:
                   << " checksum=" << state_checksum(state.tick, state.players)
                   << " missing_inputs=" << missing_ << " rejected=" << rejected_
                   << " acked=" << deliveries.acknowledged() << "/" << expected
+                  << " snapshot_format=" << format_name(opt_.format)
+                  << " initial_packets=" << initial_packets_ << " initial_bytes=" << initial_bytes_
                   << " payload_bytes=" << bytes_ << " injected_drops=" << dropped_
                   << " repair_packets=" << repairs_
                   << " first_input_to_publish_p99_us=" << p99(ingress)

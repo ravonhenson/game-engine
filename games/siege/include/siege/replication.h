@@ -13,7 +13,8 @@ struct Delivery {
 // supplies the server's monotonic receipt time, including during the final drain.
 class DeliveryWindow {
 public:
-    DeliveryWindow(Time session, unsigned players, unsigned ticks, Policy policy);
+    DeliveryWindow(Time session, unsigned players, unsigned ticks, Policy policy,
+                   SnapshotFormat format = SnapshotFormat::full32);
     [[nodiscard]] const Delivery& publish(const Snapshot& snapshot);
     [[nodiscard]] bool acknowledge(Ack ack, Time received);
     [[nodiscard]] const Delivery* repair(Tick dispatch_tick, unsigned age) const;
@@ -24,6 +25,7 @@ private:
     Time session_;
     unsigned players_, ticks_;
     Policy policy_;
+    SnapshotFormat format_;
     Tick published_{};
     std::uint64_t acknowledged_{};
     std::array<Delivery, retries + 1> frames_;

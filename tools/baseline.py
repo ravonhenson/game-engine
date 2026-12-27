@@ -19,6 +19,44 @@ from verify_match import (BUDGET_US, DROP_EVERY, measure, percentile, send_failu
 SEED, HZ, LEAD = 2026, 60, 2
 DELAY_US, JITTER_US = 3000, 4000
 WORKER_SAMPLES = ("send_us", "queued", "overdue_us", "whole_us")
+SNAPSHOT_FORMATS = ("full32", "grid16-fixed", "grid16")
+
+
+def profiles(head, repeat=0):
+    """Keep formats adjacent and rotate which goes first on each repeat."""
+    if "snapshot_formats" in head:
+        if head["snapshot_formats"] != list(SNAPSHOT_FORMATS):
+            raise ValueError("unexpected snapshot comparison")
+        start = repeat % len(SNAPSHOT_FORMATS)
+        order = SNAPSHOT_FORMATS[start:] + SNAPSHOT_FORMATS[:start]
+        return [("integrated", w, fmt) for w in head["workers"] for fmt in order]
+    if "hosts" in head:
+        return [("integrated", w, None) for w in head["workers"]]
+    modes = [("simulation", 0, None)] + [(m, w, None) for w in head["workers"]
+                                       for m in ("replication", "integrated")]
+    return modes[::-1] if repeat % 2 else modes
+
+
+def verify_snapshot_traffic(trial):
+    """Reconstruct successful UDP payload totals independently from the fixed roster."""
+    server = trial["server"]
+    fmt = trial["snapshot_format"]
+    if (fmt not in SNAPSHOT_FORMATS or server["snapshot_format"] != fmt or
+            any(g["client"]["snapshot_format"] != fmt for g in trial["groups"])):
+        raise ValueError("snapshot format differs from plan")
+    n, ticks = trial["n"], int(server["ticks"])
+    capacity = 288 if fmt == "grid16" else 144
+    stride = 8 if fmt == "full32" else 4
+    fragments = (n + capacity - 1) // capacity
+    snapshot = 34 * fragments + stride * n
+    # One deliberate loss suppresses only fragment zero for one player.
+    drops = int(server["injected_drops"])
+    first = n * ticks * snapshot - drops * (34 + stride * min(n, capacity))
+    repairs = int(server["repair_packets"])
+    if (int(server["initial_packets"]) != n * ticks * fragments - drops or
+            int(server["initial_bytes"]) != first or repairs < 0 or repairs % fragments or
+            int(server["payload_bytes"]) != first + repairs // fragments * snapshot):
+        raise ValueError("snapshot payload accounting disagrees with server")
 
 
 def distribution(values):
@@ -115,6 +153,8 @@ def score(trial, warmup):
         errors.append("wrong final state")
     if trial["mode"] != "simulation":
         verify_server_samples(server, samples, trial["n"], trial["mode"])
+        if "snapshot_format" in trial:
+            verify_snapshot_traffic(trial)
         for group in trial["groups"]:
             verify_worker_samples(group["samples"], group["client"], group["exact"],
                                   len(samples["dispatch_us"]))
@@ -146,6 +186,8 @@ def run(args, trial, recording, folder):
     cmd = [args.build / "siege_server", "--mode", mode, "--replay", recording, "--trace", trace]
     if not simulation:
         cmd += ["--port", "0", "--drop-every", str(DROP_EVERY), "--drop-player", str(min(12, n))]
+        if "snapshot_format" in trial:
+            cmd += ["--snapshot-format", trial["snapshot_format"]]
     with ExitStack() as stack:
         deadline = time.monotonic() + 40 + total / HZ
         server = launch(stack, cmd)
@@ -218,6 +260,8 @@ def main():
     parser.add_argument("--build", type=Path, default=Path("build/release"))
     parser.add_argument("--players", nargs="+", type=int, required=True)
     parser.add_argument("--workers", nargs="+", type=int, default=[1, 2])
+    parser.add_argument("--compare-snapshots", action="store_true",
+                        help="run integrated trials of full32, grid16-fixed and grid16")
     parser.add_argument("--ticks", type=int, default=600, help="timed ticks after warm-up")
     parser.add_argument("--warmup", type=int, default=60)
     parser.add_argument("--repeats", type=int, default=3)
@@ -237,8 +281,8 @@ def main():
                   delay_us=DELAY_US, jitter_us=JITTER_US, drop_every=DROP_EVERY, transport="IPv4 UDP loopback",
                   platform=platform.platform(), cpus=os.cpu_count(), revision=revision(),
                   binaries=binaries, recordings={})
-    profiles = [("simulation", 0)] + [(m, w) for w in args.workers
-                                     for m in ("replication", "integrated")]
+    if args.compare_snapshots:
+        header["snapshot_formats"] = list(SNAPSHOT_FORMATS)
     passed = True
     with tempfile.TemporaryDirectory() as tmp, args.out.open("x") as out:
         recordings = {}
@@ -251,9 +295,11 @@ def main():
         print(json.dumps(header), file=out, flush=True)
         for r in range(args.repeats):
             for n in (args.players[::-1] if r % 2 else args.players):
-                for mode, count in (profiles[::-1] if r % 2 else profiles):
+                for mode, count, fmt in profiles(header, r):
                     trial = dict(n=n, run=r + 1, mode=mode, workers=count,
                                  expected=header["recordings"][n]["checksum"])
+                    if fmt:
+                        trial["snapshot_format"] = fmt
                     with tempfile.TemporaryDirectory() as work:
                         try:
                             run(args, trial, recordings[n], Path(work))
@@ -262,7 +308,7 @@ def main():
                     print(json.dumps(trial, separators=(",", ":")), file=out, flush=True)
                     key = "update" if not count else "dispatch"
                     p99 = trial.get("timings_us", {}).get(key, {}).get("p99")
-                    print(f"{r+1}/{args.repeats} N={n} {mode} workers={count}",
+                    print(f"{r+1}/{args.repeats} N={n} {fmt or mode} workers={count}",
                           "PASS" if trial["passed"] else "FAIL", f"{key}_p99_us={p99}",
                           trial.get("error", ""), flush=True)
                     passed &= trial["passed"]

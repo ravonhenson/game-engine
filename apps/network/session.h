@@ -26,6 +26,7 @@ public:
 struct SessionStats {
     Time session{}, local_start{}, uncertainty{};
     Policy policy{};
+    std::optional<SnapshotFormat> format;
     std::uint64_t verified{}, duplicates{}, final_checksum{};
     unsigned final_receipts{};
     int receive_bytes{};

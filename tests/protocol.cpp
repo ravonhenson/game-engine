@@ -65,36 +65,71 @@ int main() {
         CHECK(pending.missing() == 2 && !pending.first_received());
     }
 
-    for (auto n : {1u, group_size, group_size + 1, max_players}) {
-        World world(n);
-        Snapshot state{7, {world.players().begin(), world.players().end()}};
-        auto parts = encode(epoch, state);
-        CHECK(parts.size() == (n + group_size - 1) / group_size);
-        Assembler reader(epoch, n);
-        Assembler other(epoch + 1, n);
-        for (auto i = parts.size(); i-- > 0;) {
-            const auto& bytes = parts[i];
-            CHECK(bytes.size() <= 1200 && !decode(std::span(bytes).first(bytes.size() - 1)));
-            auto part = std::get<Fragment>(*decode(bytes));
-            CHECK(part.index == i && !other.receive(part));
-            auto complete = reader.receive(part);
-            CHECK(!reader.receive(part));  // Duplicate cannot complete a partial snapshot.
-            if (i)
-                CHECK(!complete);
-            else
-                CHECK(complete && *complete == state);
+    for (auto format :
+         {SnapshotFormat::full32, SnapshotFormat::grid16_fixed, SnapshotFormat::grid16}) {
+        const auto capacity = format == SnapshotFormat::grid16 ? 288u : 144u;
+        for (auto n : {1u, 144u, 145u, 288u, 289u, max_players}) {
+            World world(n);
+            Snapshot state{7, {world.players().begin(), world.players().end()}};
+            auto parts = encode(epoch, state, format);
+            if (format == SnapshotFormat::full32) CHECK(parts == encode(epoch, state));
+            CHECK(parts.size() == (n + capacity - 1) / capacity);
+            Assembler reader(epoch, n);
+            Assembler other(epoch + 1, n);
+            for (auto i = parts.size(); i-- > 0;) {
+                const auto& bytes = parts[i];
+                CHECK(bytes.size() <= 1200 && !decode(std::span(bytes).first(bytes.size() - 1)));
+                auto part = std::get<Fragment>(*decode(bytes));
+                CHECK(part.format == format && part.index == i && !other.receive(part));
+                auto complete = reader.receive(part);
+                CHECK(!reader.receive(part));  // Duplicate cannot complete a partial snapshot.
+                if (i)
+                    CHECK(!complete);
+                else
+                    CHECK(complete && *complete == state);
+            }
+            Assembler corrupt(epoch, n);
+            parts.back().back() ^= 1;
+            bool failed = false;
+            try {
+                for (auto& bytes : parts)
+                    (void)corrupt.receive(std::get<Fragment>(*decode(bytes)));
+            } catch (const std::runtime_error&) {
+                failed = true;
+            }
+            CHECK(failed);
         }
-        Assembler corrupt(epoch, n);
-        parts.back().back() ^= 1;
-        bool failed = false;
-        try {
-            for (auto& bytes : parts)
-                (void)corrupt.receive(std::get<Fragment>(*decode(bytes)));
-        } catch (const std::runtime_error&) {
-            failed = true;
-        }
-        CHECK(failed);
     }
+    constexpr auto compact = SnapshotFormat::grid16;
+    const Snapshot edge{1, {{1, -5, 10}, {2, -63750, 63750}}};
+    auto packed = encode(epoch, edge, compact).front();
+    CHECK(packed[3] == 8 && packed.size() == 42);
+    CHECK(Bytes(packed.begin() + 34, packed.end()) ==
+          Bytes{0xff, 0xff, 0, 2, 0xce, 0x32, 0x31, 0xce});
+    Assembler limits(epoch, 2);
+    auto outside   = packed;
+    outside.back() = 0xcf;
+    CHECK(!limits.receive(std::get<Fragment>(*decode(outside))));
+    const auto exact = limits.receive(std::get<Fragment>(*decode(packed)));
+    CHECK(exact && *exact == edge);
+    for (int mm : {-63755, -1, 1, 63755, 327680}) {
+        try {
+            (void)encode(epoch, Snapshot{1, {{1, 0, mm}}}, compact);
+            CHECK(false);
+        } catch (const std::invalid_argument&) {
+        }
+    }
+    // A valid checksum and slot do not make fragments with different layouts compatible.
+    auto mixed       = spawn_state(289);
+    mixed.tick       = 1;
+    const auto small = encode(epoch, mixed, compact);
+    const auto fixed = encode(epoch, mixed, SnapshotFormat::grid16_fixed);
+    Assembler combined(epoch, 289);
+    CHECK(!combined.receive(std::get<Fragment>(*decode(small.front()))));
+    CHECK(!combined.receive(std::get<Fragment>(*decode(fixed.back()))));
+    auto result = combined.receive(std::get<Fragment>(*decode(small.back())));
+    CHECK(result && *result == mixed);
+    CHECK(!combined.verified(std::get<Fragment>(*decode(fixed.front()))));
     // A missed snapshot can arrive after its successor and restore the interpolation pair.
     Assembler replica(epoch, 1);
     auto deliver = [&](Tick tick) {

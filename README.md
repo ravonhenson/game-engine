@@ -62,6 +62,8 @@ python3 -B tools/baseline_report.py research/results/baseline/loopback.jsonl --h
 python3 -B tools/baseline.py --build build/udp --players 320 336 --out build/udp/baseline.jsonl
 ```
 
+Use `--compare-snapshots` with the baseline runner to measure [lossless position encoding and fragmentation](research/SNAPSHOTS.md). Open the archived comparison with `python3 -B tools/baseline_report.py research/results/snapshots/positions.jsonl --html build/snapshots.html` and load `build/snapshots.html` in a browser.
+
 The [receive timing study](research/RECEIVE.md) adds per-tick input windows, OS buffer-drop counters and opening and closing clock samples. Inspect a failed trial with the same viewer.
 
 ```sh

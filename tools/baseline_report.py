@@ -4,7 +4,7 @@ from collections import defaultdict
 import json
 from pathlib import Path
 
-from baseline import BUDGET_US, DROP_EVERY, HZ, LEAD, score
+from baseline import BUDGET_US, DROP_EVERY, HZ, LEAD, profiles, score
 
 
 def read_matrix(path):
@@ -12,14 +12,12 @@ def read_matrix(path):
     if (head["budget_us"], head["hz"], head["lead_ticks"], head["drop_every"]) != (
             BUDGET_US, HZ, LEAD, DROP_EVERY):
         raise ValueError("archive settings disagree with scorer")
-    profiles = ([("integrated", w) for w in head["workers"]] if "hosts" in head else
-                [("simulation", 0)] + [(m, w) for w in head["workers"]
-                                       for m in ("replication", "integrated")])
-    remaining = {(n, r, m, w) for n in head["players"] for r in range(1, head["repeats"] + 1)
-                 for m, w in profiles}
+    remaining = {(n, r, m, w, fmt) for n in head["players"] for r in range(1, head["repeats"] + 1)
+                 for m, w, fmt in profiles(head)}
+    buffers = set()
     length = head["ticks"] + head["warmup"]
     for run in runs:
-        key = run["n"], run["run"], run["mode"], run["workers"]
+        key = run["n"], run["run"], run["mode"], run["workers"], run.get("snapshot_format")
         if key not in remaining:
             raise ValueError(f"duplicate or unknown trial {key}")
         remaining.remove(key)
@@ -34,6 +32,10 @@ def read_matrix(path):
             raise ValueError(f"inconsistent samples for {key}")
         checked = run.copy()
         score(checked, head["warmup"])
+        if "snapshot_formats" in head:
+            buffers.add((run["server"]["sndbuf_bytes"], run["server"]["rcvbuf_bytes"]))
+            if len(buffers) > 1:
+                raise ValueError("server socket buffers changed during snapshot comparison")
         if run["workers"]:
             parts = ("seal_us", "update_us", "encode_us", "fanout_us")
             if any(sum(samples[k][i] for k in parts) != delay
@@ -64,7 +66,7 @@ def main():
 
     grouped = defaultdict(list)
     for run in runs:
-        grouped[run["n"], run["mode"], run["workers"]].append(run)
+        grouped[run["n"], run.get("snapshot_format", run["mode"]), run["workers"]].append(run)
     print("Players  Mode         Workers  Pass  Per-trial p99 in ms (simulation update or UDP dispatch)")
     for (n, mode, workers), trials in sorted(grouped.items()):
         key = "dispatch" if workers else "update"

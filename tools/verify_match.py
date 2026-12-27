@@ -84,6 +84,8 @@ def verify_summaries(server, groups):
 
     ranges = []
     for path, client, exact in groups:
+        if client.get("snapshot_format", "full32") != server.get("snapshot_format", "full32"):
+            raise ValueError(f"{path} used a different snapshot format")
         if client.get("workload", "replay") != "replay":
             raise ValueError(f"{path} used interactive inputs")
         if (int(client["roster"]) != n or any(client[key] != server[key]

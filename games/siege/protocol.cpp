@@ -6,8 +6,8 @@
 
 namespace siege::wire {
 namespace {
-enum Kind : std::uint8_t { join = 1, start, input, ack, state, probe, reply };
-Bytes begin(Kind kind) {
+enum Kind : std::uint8_t { join = 1, start, input, ack, probe = 6, reply };
+Bytes begin(std::uint8_t kind) {
     return {'S', 'G', 1, kind};
 }
 void put(Bytes& out, std::uint64_t value, unsigned width) {
@@ -26,13 +26,35 @@ struct Reader {
     }
     std::uint32_t word() { return std::uint32_t(get(4)); }
 };
-unsigned groups(unsigned n) {
-    return (n + group_size - 1) / group_size;
+constexpr int bound   = half_extent - diameter / 2;
+constexpr int grid_mm = 5;
+static_assert(bound / grid_mm <= INT16_MAX);
+
+struct Layout {
+    unsigned capacity, stride;
+    unsigned groups(unsigned n) const { return (n + capacity - 1) / capacity; }
+};
+constexpr Layout layout(SnapshotFormat format) {
+    switch (format) {
+        case SnapshotFormat::full32: return {group_size, 8};
+        case SnapshotFormat::grid16: return {2 * group_size, 4};
+        case SnapshotFormat::grid16_fixed: return {group_size, 4};
+    }
+    return {};
+}
+std::uint16_t grid_coordinate(int mm) {
+    // Siege currently moves by 35 or 50 mm from spawns on this grid.
+    // Reject a changed simulation contract before silently rounding positions.
+    if (mm < -bound || mm > bound || mm % grid_mm)
+        throw std::invalid_argument("position outside the 5 mm snapshot grid");
+    return std::uint16_t(mm / grid_mm);
 }
 bool valid(const Fragment& p) {
-    return p.session && p.tick && p.players && p.players <= max_players &&
-           p.index < groups(p.players) &&
-           p.positions.size() == 8 * std::min(group_size, p.players - p.index * group_size);
+    const auto spec = layout(p.format);
+    return spec.capacity && p.session && p.tick && p.players && p.players <= max_players &&
+           p.index < spec.groups(p.players) &&
+           p.positions.size() ==
+               spec.stride * std::min(spec.capacity, p.players - p.index * spec.capacity);
 }
 }  // namespace
 
@@ -84,27 +106,33 @@ Bytes encode(ClockReply r) {
     return out;
 }
 
-std::vector<Bytes> encode(Time session, const Snapshot& snapshot) {
-    if (!session || !snapshot.tick || snapshot.players.empty() ||
+std::vector<Bytes> encode(Time session, const Snapshot& snapshot, SnapshotFormat format) {
+    const auto spec = layout(format);
+    if (!spec.capacity || !session || !snapshot.tick || snapshot.players.empty() ||
         snapshot.players.size() > max_players)
         throw std::invalid_argument("invalid snapshot");
     const auto count    = unsigned(snapshot.players.size());
     const auto checksum = state_checksum(snapshot.tick, snapshot.players);
     std::vector<Bytes> packets;
-    packets.reserve(groups(count));
-    for (unsigned first = 0; first < count; first += group_size) {
-        auto& out = packets.emplace_back(begin(state));
-        out.reserve(34 + 8 * group_size);
+    packets.reserve(spec.groups(count));
+    for (unsigned first = 0; first < count; first += spec.capacity) {
+        auto& out = packets.emplace_back(begin(std::uint8_t(format)));
+        out.reserve(34 + spec.stride * spec.capacity);
         put(out, session, 8);
         put(out, snapshot.tick, 8);
         put(out, checksum, 8);
         put(out, count, 4);
-        put(out, first / group_size, 2);
-        for (unsigned i = first; i < std::min(first + group_size, count); ++i) {
+        put(out, first / spec.capacity, 2);
+        for (unsigned i = first; i < std::min(first + spec.capacity, count); ++i) {
             const auto& p = snapshot.players[i];
             if (p.id != i + 1) throw std::invalid_argument("unordered roster");
-            put(out, std::uint32_t(p.x), 4);
-            put(out, std::uint32_t(p.z), 4);
+            if (format == SnapshotFormat::full32) {
+                put(out, std::uint32_t(p.x), 4);
+                put(out, std::uint32_t(p.z), 4);
+            } else {
+                put(out, grid_coordinate(p.x), 2);
+                put(out, grid_coordinate(p.z), 2);
+            }
         }
     }
     return packets;
@@ -153,9 +181,17 @@ std::optional<Message> decode(std::span<const std::uint8_t> bytes) {
                 return {};
             return response;
         }
-        case state: {
+        case std::uint8_t(SnapshotFormat::full32):
+        case std::uint8_t(SnapshotFormat::grid16):
+        case std::uint8_t(SnapshotFormat::grid16_fixed): {
             if (bytes.size() < 34) return {};
-            Fragment p{r.get(8), r.get(8), r.get(8), r.word(), unsigned(r.get(2)), r.bytes};
+            Fragment p{r.get(8),
+                       r.get(8),
+                       r.get(8),
+                       r.word(),
+                       unsigned(r.get(2)),
+                       r.bytes,
+                       SnapshotFormat(bytes[3])};
             if (!valid(p)) return {};
             return p;
         }
@@ -198,27 +234,33 @@ std::span<const Movement> InputBuffer::seal() {
 
 bool Assembler::verified(const Fragment& p) const {
     const auto& slot = slots_[p.tick % slots_.size()];
-    return p.tick == slot.state.tick && slot.verified && p.checksum == slot.checksum &&
-           p.session == session_ && p.players == players_ && valid(p);
+    return p.tick == slot.state.tick && slot.verified && p.format == slot.format &&
+           p.checksum == slot.checksum && p.session == session_ && p.players == players_ &&
+           valid(p);
 }
 
 PublishedSnapshot Assembler::receive(const Fragment& p) {
     if (!valid(p) || p.session != session_ || p.players != players_) return {};
-    auto& slot = slots_[p.tick % slots_.size()];
+    const auto spec = layout(p.format);
+    auto& slot      = slots_[p.tick % slots_.size()];
     if (p.tick < slot.state.tick) return {};
     if (p.tick != slot.state.tick) {
         slot.state.tick = p.tick;
         slot.state.players.resize(players_);
         slot.checksum  = p.checksum;
-        slot.remaining = groups(players_);
+        slot.format    = p.format;
+        slot.remaining = spec.groups(players_);
         slot.verified  = false;
         slot.seen.assign(slot.remaining, false);
     }
-    if (slot.checksum != p.checksum || slot.seen[p.index]) return {};
+    if (slot.format != p.format || slot.checksum != p.checksum || slot.seen[p.index]) return {};
     Reader r{p.positions};
-    for (unsigned i = p.index * group_size; !r.bytes.empty(); ++i) {
-        auto x = std::int32_t(r.word()), z = std::int32_t(r.word());
-        constexpr int bound = half_extent - diameter / 2;
+    auto coordinate = [&]() -> int {
+        if (p.format == SnapshotFormat::full32) return std::int32_t(r.word());
+        return std::int16_t(r.get(2)) * grid_mm;
+    };
+    for (unsigned i = p.index * spec.capacity; !r.bytes.empty(); ++i) {
+        const int x = coordinate(), z = coordinate();
         if (x < -bound || x > bound || z < -bound || z > bound) return {};
         slot.state.players[i] = {i + 1, x, z};
     }

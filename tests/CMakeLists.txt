@@ -64,11 +64,13 @@ if(TARGET siege_simulation)
                      "${CMAKE_CURRENT_SOURCE_DIR}/network_groups.py" $<TARGET_FILE_DIR:siege_server>)
             add_test(NAME udp_baseline COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/udp_baseline.py" $<TARGET_FILE_DIR:siege_server>)
+            add_test(NAME udp_snapshots COMMAND Python3::Interpreter -B
+                     "${CMAKE_CURRENT_SOURCE_DIR}/udp_snapshots.py" $<TARGET_FILE_DIR:siege_server>)
             add_test(NAME udp_hosts COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/udp_hosts.py" $<TARGET_FILE_DIR:siege_server>)
             add_test(NAME udp_aws_study COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/aws_study.py" $<TARGET_FILE_DIR:siege_server>)
-            set_tests_properties(udp_loopback udp_groups udp_baseline udp_hosts udp_aws_study PROPERTIES
+            set_tests_properties(udp_loopback udp_groups udp_baseline udp_snapshots udp_hosts udp_aws_study PROPERTIES
                                  TIMEOUT 25 LABELS loopback RUN_SERIAL TRUE)
         endif()
     endif()

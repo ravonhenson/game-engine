@@ -175,7 +175,10 @@ private:
     }
 
     void deliver(std::size_t i, const Fragment& part) {
-        auto receipt = replicas_[i].receive(part);
+        if (stats_.format && part.format != *stats_.format)
+            throw std::runtime_error("snapshot format changed during session");
+        stats_.format = part.format;
+        auto receipt  = replicas_[i].receive(part);
         if (receipt.state) {
             const auto verified = now();
             ++stats_.verified;

@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <optional>
+#include <string_view>
 #include <variant>
 
 #include "siege/world.h"
@@ -16,6 +17,17 @@ inline Time cutoff(Time start, Tick tick) {
 }
 inline constexpr unsigned input_window = 4, retries = 2;
 inline constexpr unsigned group_size = 144;
+// Values are the snapshot message kinds on the wire. The fixed-size control
+// holds the number of player positions per fragment at the original 144.
+enum class SnapshotFormat : std::uint8_t { full32 = 5, grid16 = 8, grid16_fixed = 9 };
+constexpr std::string_view format_name(SnapshotFormat format) {
+    switch (format) {
+        case SnapshotFormat::full32: return "full32";
+        case SnapshotFormat::grid16: return "grid16";
+        case SnapshotFormat::grid16_fixed: return "grid16-fixed";
+    }
+    return "unknown";
+}
 enum class Policy : std::uint8_t { strict, eventual };
 
 struct Join {
@@ -55,6 +67,7 @@ struct Fragment {
     std::uint64_t checksum;
     unsigned players, index;
     std::span<const std::uint8_t> positions;
+    SnapshotFormat format = SnapshotFormat::full32;
 };
 using Message = std::variant<Join, Start, Input, Ack, Fragment, ClockProbe, ClockReply>;
 
@@ -64,7 +77,8 @@ Bytes encode(Input input);
 Bytes encode(Ack ack);
 Bytes encode(ClockProbe probe);
 Bytes encode(ClockReply reply);
-std::vector<Bytes> encode(Time session, const Snapshot& snapshot);
+std::vector<Bytes> encode(Time session, const Snapshot& snapshot,
+                          SnapshotFormat format = SnapshotFormat::full32);
 // A decoded fragment borrows the bytes until consumed.
 std::optional<Message> decode(std::span<const std::uint8_t> bytes);
 
@@ -105,6 +119,7 @@ public:
 private:
     struct Partial {
         Snapshot state;
+        SnapshotFormat format{};
         std::uint64_t checksum{};
         std::vector<bool> seen;
         unsigned remaining{};

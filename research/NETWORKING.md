@@ -112,8 +112,12 @@ The [codec](../games/siege/protocol.cpp) writes integers in big-endian order. Ev
 | 5 Snapshot fragment | Session (8), tick (8), state checksum (8), population (4), fragment index (2), positions (8 each) |
 | 6 Clock probe | Session (8), player ID (4), client send time (8) |
 | 7 Clock reply | Echoed probe fields (20), server receive time (8), server send time (8) |
+| 8 Compact snapshot fragment | Same fields as type 5 with 4 bytes per position, up to 288 players |
+| 9 Compact snapshot control | Same fields as type 8 with the original 144-player fragment limit |
 
-The fixed roster makes each player ID implicit in the fragment index and position. X and Z are signed 32-bit millimeters. A full fragment carries 144 players, or 1,186 bytes including its header, within a 1,200-byte UDP payload budget. The final fragment has the exact remaining length. No raw C++ structs, ECS handles or floating-point coordinates cross the wire.
+The fixed roster makes each player ID implicit in the fragment index and position. In the default `full32` format, X and Z are signed 32-bit millimeters. A full fragment carries 144 players, or 1,186 bytes including its header, within a 1,200-byte UDP payload budget. The final fragment has the exact remaining length. No raw C++ structs, ECS handles or floating-point coordinates cross the wire.
+
+For the [snapshot experiment](SNAPSHOTS.md), pass `--snapshot-format grid16` (type 8) or `--snapshot-format grid16-fixed` (type 9) to the server. Each axis is a signed 16-bit integer in units of 5 mm. The sender rejects off-grid positions. The receiver restores millimeters before checking the original state checksum. Updated clients identify the format from the packet type and require it to stay fixed for the session. The join handshake has no capability negotiation. Older clients require the default type 5.
 
 A tick sequences each player's input stream. Session, tick and zero-based fragment index identify a snapshot fragment. Retries reuse that identity. ACKs confirm complete snapshots. There is no separate per-packet ACK window in v1. Four independent assembly slots accommodate reordering across the repair window. Duplicates never count twice. The client checks fragment bounds, coordinate ranges, the reconstructed state checksum and the independent trace checksum. An invalid replica fails the study.
 

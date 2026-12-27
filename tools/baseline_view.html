@@ -29,7 +29,7 @@ dd{font-size:18px;font-weight:600}footer{margin-top:16px}#error{margin-top:6px;o
 <div class="bar"><label for="players">Players</label><select id="players"></select>
 <label for="repeat">Run</label><select id="repeat"></select></div></nav>
 <p id="contract"></p>
-<div class="scroll"><table><thead><tr><th>Workload</th><th>p50</th><th>p95</th><th>p99</th><th>Missed inputs</th><th>Repairs</th><th>Result</th></tr></thead>
+<div class="scroll"><table><thead><tr id="columns"><th>Workload</th><th>p50</th><th>p95</th><th>p99</th><th>Missed inputs</th><th>Repairs</th><th>Result</th></tr></thead>
 <tbody id="matrix"></tbody></table></div>
 <p>Times in ms measure server dispatch for UDP and update cost for simulation alone. Counts include warm-up and final repairs.</p>
 <article>
@@ -57,20 +57,35 @@ const el=id=>document.getElementById(id);
 const {head,runs}=JSON.parse(el('results').textContent);
 const total=head.warmup+head.ticks, ms=us=>(us/1000).toFixed(3), fmt=x=>Number(x).toLocaleString('en-US');
 const cpu=s=>((+s.user_us + +s.system_us)*100/s.wall_us).toFixed(1)+'%';
-const title=r=>r.mode[0].toUpperCase()+r.mode.slice(1)+(r.workers?' · '+r.workers+(r.workers===1?' worker':' workers'):' only');
+const title=r=>(r.snapshot_format||r.mode[0].toUpperCase()+r.mode.slice(1))+
+    (r.workers?' · '+r.workers+(r.workers===1?' worker':' workers'):' only');
 const stages=[['seal_us','Cutoff to seal','#8097af'],['update_us','Update','#a795f2'],['encode_us','Encode','#6cb5ff'],
               ['fanout_us','First sends','#42bdaa'],['repair_us','Repair pass','#f2bc68']];
 let selected, tick=0, left=46, width;
 el('setup').textContent=head.transport+' · '+head.hz+' Hz · Seed '+head.seed;
 el('contract').textContent=head.ticks+' measured ticks after '+head.warmup+' warm-up ticks. Dispatch p99 must stay below '+
     head.budget_us/1000+' ms with complete inputs, acknowledgements and exact updates.';
+if(head.snapshot_formats){
+    document.title='Siege · Snapshot comparison';
+    document.querySelector('header b').textContent='SIEGE / 08';
+    document.querySelector('h1').textContent='Snapshot comparison';
+    el('contract').textContent+=' Both grid formats preserve 5 mm positions. grid16-fixed keeps 144 players per fragment. grid16 fits 288.';
+    const columns=el('columns'), before=columns.children[4];
+    for(const label of ['Initial packets','Initial MiB','Total MiB']){
+        const cell=document.createElement('th');
+        cell.textContent=label;columns.insertBefore(cell,before);
+    }
+}
 for(const n of head.players)el('players').add(new Option(n,n));
 for(let i=1;i<=head.repeats;i++)el('repeat').add(new Option(i,i));
 el('tick').max=total;
 function table(preferred){
     const choices=runs.filter(r=>r.n===+el('players').value && r.run===+el('repeat').value);
-    choices.sort((a,b)=>a.workers-b.workers || b.mode.localeCompare(a.mode));
-    selected=choices.find(r=>r.mode===preferred.mode && r.workers===preferred.workers)||choices[0];
+    const formats=head.snapshot_formats||[];
+    choices.sort((a,b)=>a.workers-b.workers || b.mode.localeCompare(a.mode) ||
+        formats.indexOf(a.snapshot_format)-formats.indexOf(b.snapshot_format));
+    selected=choices.find(r=>r.mode===preferred.mode && r.workers===preferred.workers &&
+        r.snapshot_format===preferred.snapshot_format)||choices[0];
     el('matrix').replaceChildren();
     for(const r of choices){
         const row=el('matrix').insertRow(), button=document.createElement('button');
@@ -78,6 +93,11 @@ function table(preferred){
         button.onclick=()=>table(r);row.insertCell().append(button);
         const times=r.timings_us?.[r.workers?'dispatch':'update'];
         for(const key of ['p50','p95','p99'])row.insertCell().textContent=times?ms(times[key]):'—';
+        if(head.snapshot_formats){
+            row.insertCell().textContent=times?fmt(r.server.initial_packets):'—';
+            for(const key of ['initial_bytes','payload_bytes'])
+                row.insertCell().textContent=times?(r.server[key]/1048576).toFixed(2):'—';
+        }
         for(const key of ['missing_inputs','repair_packets'])row.insertCell().textContent=r.server?.[key]!=null?fmt(r.server[key]):'—';
         const status=row.insertCell();
         status.className=r.passed?'good':'bad';

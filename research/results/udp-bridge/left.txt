@@ -1,0 +1,3 @@
+client policy=strict clients=72 first=1 roster=145 session=15590087 checksum=17929489914395795981 clock_uncertainty_us=23 clamped=0 send_p99_us=3433 late_send_batches=0 ticks=120 mismatches=0 duplicates=0 remote_updates=1244160/1244160
+exact missing=0 late=0 recipient_p99_us=10874 whole_p99_us=11552
+convergence missing=0 late=0 recipient_p99_us=10874 whole_p99_us=11552

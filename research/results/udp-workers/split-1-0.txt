@@ -1,0 +1,1 @@
+server policy=strict ticks=660 players=320 session=294988274175 checksum=6571006567972272238 missing_inputs=0 rejected=0 acked=211200/211200 payload_bytes=562304172 injected_drops=50 repair_packets=168 first_input_to_publish_p99_us=30245 dispatch_p99_us=6325

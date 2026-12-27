@@ -1,0 +1,2 @@
+listening port=4040 players=145
+server policy=strict ticks=120 players=145 session=15590087 checksum=17929489914395795981 missing_inputs=0 rejected=0 acked=17400/17400 payload_bytes=21367578 injected_drops=9 repair_packets=18 first_input_to_publish_p99_us=34725 dispatch_p99_us=5119

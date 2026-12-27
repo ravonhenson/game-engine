@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Siege · UDP dispatch and delivery</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#10151c;color:#e8eff6;font:15px/1.5 system-ui,sans-serif}
+main{max-width:1280px;margin:auto;padding:32px 4vw}header,nav,.controls,.legend,.metrics,.title{display:flex;align-items:center;flex-wrap:wrap;gap:12px}
+header,nav,.title{justify-content:space-between}small,.tag,.label{font:12px ui-monospace,monospace;letter-spacing:.07em;text-transform:uppercase;color:#a3b7cc}
+header{border-bottom:1px solid #31404c;padding-bottom:14px;margin-bottom:28px}header strong{letter-spacing:.14em}
+h1{font-size:clamp(25px,4vw,38px);letter-spacing:-.04em;line-height:1.15;margin:0 0 8px}h2{margin:0;font-size:21px}
+p{margin:4px 0;color:#afbfce}.controls{margin:22px 0 16px}input{accent-color:#63decc;flex:1;min-width:130px}
+button,select{background:#202c38;color:#dce7f1;border:1px solid #405365;border-radius:7px;padding:9px 13px;font-weight:600;cursor:pointer}
+button[aria-pressed=true]{color:#12232a;background:#66e1cd;border-color:#66e1cd}
+article{background:#171f29;border:1px solid #30404e;border-radius:12px;margin:18px 0;padding:18px 22px}
+.tag,.pass{color:#71dfd1}strong{font-variant-numeric:tabular-nums}.metrics{margin:18px 0 14px;gap:12px 22px}
+.metrics div{flex:1;min-width:120px}.metrics strong{display:block;font-size:21px;font-weight:600}
+.legend{font-size:13px;color:#bdcbd7;gap:10px 20px}i{display:inline-block;width:11px;height:11px;margin-right:6px;border-radius:2px}
+canvas{width:100%;display:block;cursor:crosshair}.details{margin-top:12px;border-top:1px solid #34404c;padding-top:12px;color:#bbccdc;font:13px/1.8 ui-monospace,monospace}
+.details b{color:#e8eff6}footer{font-size:13px;color:#9fabbc}.invalid{color:#ff9488}
+@media(max-width:650px){article{padding:14px}.metrics strong{font-size:18px}.controls{gap:8px}}
+</style>
+<main>
+<header><strong>SIEGE &nbsp; / &nbsp; 06.2</strong><small>UDP · Loopback · 60 Hz</small></header>
+<nav><div><h1>Dispatch and delivery</h1><p id="setup"></p></div>
+<div><button id="exact">Exact tick</button> <button id="fresh">Convergence</button></div></nav>
+<p id="definition"></p>
+<div class="controls"><label for="player">Client</label><select id="player"></select>
+<button id="back" aria-label="Previous tick">←</button><b id="cursor"></b>
+<input type="range" min="1" id="tick" aria-label="Selected tick"><button id="forward" aria-label="Next tick">→</button>
+<button id="loss">Next injected drop</button></div>
+<div class="legend" id="legend"></div>
+<section id="runs"></section>
+<footer>The Send row measures server dispatch from the scheduled cutoff through the first send pass. Its p99 must be below 25 ms.
+Numbered rows show time from cutoff to client verification. Missing samples rank above all measured delays.
+These paired localhost trials show behavior under controlled faults. Capacity requires a separate load study.</footer>
+</main>
+<script id="results" type="application/json">/*RESULTS*/</script>
+<script>
+const el = id => document.getElementById(id);
+const data = JSON.parse(el('results').textContent);
+const {players,ticks,runs} = data;
+const colors = ['#38bcaa','#ecc16c','#fc765e','#70517f'];
+const ms = us => us === 'missing' || us == null ? 'Missing' : (Number(us)/1000).toFixed(2)+' ms';
+const metric = (label,value) => '<div><span class="label">'+label+'</span><strong>'+value+'</strong></div>';
+let mode=0, t=Math.min(data.drop || 1,ticks)-1, client=0;
+el('setup').textContent=players+' clients · '+ticks+' ticks · Seed '+data.seed+' · Input lead '+data.lead+' ticks · Delay '+data.delay+' µs + 0–'+data.jitter+' µs jitter';
+el('legend').innerHTML=['Under 10 ms','10 to <25 ms','25 ms or more','Missing'].map((s,i)=>'<span><i style="background:'+colors[i]+'"></i>'+s+'</span>').join('')+
+ '<span>'+(data.drop ? 'Client 1 loses fragment 0 every '+data.drop+' ticks' : 'No injected loss')+'</span>';
+el('tick').max=ticks;
+el('loss').hidden=!data.drop || data.drop>ticks;
+for(let p=1;p<=players;p++) el('player').add(new Option(p,p));
+for(const r of runs){
+    const strict=r.policy==='strict';
+    const card=document.createElement('article');
+    card.innerHTML='<div class="title"><h2>'+(strict?'Strict recovery':'Eventual convergence')+'</h2><span class="tag'+
+      (r.valid?'':' invalid')+'">'+(r.valid?r.client.remote_updates+' exact remote updates':'Invalid trial')+' · '+r.stats.repair_packets+' repair packets</span></div>'+
+      '<div class="metrics"></div><canvas aria-label="Dispatch and client delivery by tick"></canvas><div class="details"></div>';
+    el('runs').append(card);
+    r.card=card;
+    // For each tick find the earliest verified snapshot at that tick or later.
+    r.source=[];
+    const earliest=Array(players).fill(-1);
+    for(let k=ticks-1;k>=0;k--){
+        for(let p=0;p<players;p++){
+            const a=r.arrivals[k][p], next=earliest[p];
+            if(a!==null && (next<0 || a<=r.arrivals[next][p])) earliest[p]=k;
+        }
+        r.source[k]=earliest.slice();
+    }
+    card.querySelector('canvas').onclick=e=>{
+        const {left,top,w,h,start,row,columns,rows}=r.layout;
+        const x=Math.floor((e.offsetX-left)*columns/w), y=Math.floor((e.offsetY-top)*rows/h);
+        if(x<0 || x>=columns || y<0 || y>=rows)return;
+        t=start+x;if(y)client=row+y-1;draw();
+    };
+}
+function draw(){
+    el('cursor').textContent='Tick '+(t+1);
+    el('tick').value=t+1; el('player').value=client+1;
+    el('exact').setAttribute('aria-pressed',mode===0);
+    el('fresh').setAttribute('aria-pressed',mode===1);
+    el('definition').textContent=mode?'Score the first verified snapshot at this tick or later. The clock still starts at the original cutoff.':
+      'Score only the requested tick. A newer snapshot cannot fill a missing observation.';
+    for(const r of runs){
+        const score=r.scores[mode], s=r.server[t];
+        const dispatch=Number(r.stats.dispatch_p99_us);
+        const tag=!r.valid?'Invalid':dispatch<25000?'Pass':'Fail';
+        r.card.querySelector('.metrics').innerHTML=
+          metric('Dispatch p99 · '+tag,'<span class="'+(tag==='Pass'?'pass':'invalid')+'">'+(dispatch/1000).toFixed(3)+' ms</span>')+
+          metric('Input → publish p99',ms(r.stats.first_input_to_publish_p99_us))+
+          metric('Recipient p99',ms(score.recipient_p99_us))+metric('Whole tick p99',ms(score.whole_p99_us))+
+          metric('Late receipts',score.late)+metric('Missing',score.missing);
+        const canvas=r.card.querySelector('canvas'), ctx=canvas.getContext('2d');
+        const width=canvas.clientWidth, left=40, top=24, w=width-left-2;
+        const columns=Math.min(ticks,Math.max(1,Math.floor(w/7))), visible=Math.min(players,16), rows=visible+1;
+        const start=Math.min(ticks-columns,Math.max(0,t-Math.floor(columns/2)));
+        const row=Math.min(players-visible,Math.max(0,client-Math.floor(visible/2)));
+        const h=rows*17, scale=devicePixelRatio;
+        r.layout={left,top,w,h,start,row,columns,rows};
+        canvas.style.height=(top+h+3)+'px';canvas.width=width*scale;canvas.height=(top+h+3)*scale;
+        ctx.scale(scale,scale);ctx.font='11px monospace';
+        const dx=w/columns;
+        for(let i=0;i<columns;i++){
+            const k=i+start, x=left+i*dx;
+            if(i%Math.ceil(55/dx)===0 && x+ctx.measureText(k+1).width<width){ctx.fillStyle='#9fb1c3';ctx.fillText(k+1,x,14)}
+            for(let j=0;j<rows;j++){
+                const p=j+row-1,y=top+j*17, src=j&&mode?r.source[k][p]:k;
+                const at=!j?r.server[k].dispatched_us:src<0?null:r.arrivals[src][p];
+                const dt=at-r.server[k].cutoff_us;
+                if(!i){ctx.fillStyle=!j||p===client?'white':'#9fb1c3';ctx.fillText(j?p+1:'Send',0,y+12)}
+                ctx.fillStyle=colors[at===null?3:dt>=25000?2:dt>=10000?1:0];
+                ctx.fillRect(x,y,dx-1.5,15);
+                if(k===t && (!j||p===client)){ctx.lineWidth=2;ctx.strokeStyle='#fff';ctx.strokeRect(x,y,dx-1.5,15)}
+            }
+        }
+        const src=mode?r.source[t][client]:t, at=src<0?null:r.arrivals[src][client];
+        const result=at===null?'No verified state':'Verified tick '+(src+1)+' in '+ms(at-s.cutoff_us);
+        const input=s.first_input_us?'Input −'+ms(s.cutoff_us-s.first_input_us):'No input';
+        r.card.querySelector('.details').innerHTML='<b>Client '+(client+1)+' / Tick '+(t+1)+'</b> &nbsp; '+input+' · Seal +'+
+          ms(s.sealed_us-s.cutoff_us)+' · Publish +'+ms(s.published_us-s.cutoff_us)+' · Dispatch +'+
+          ms(s.dispatched_us-s.cutoff_us)+' &nbsp; <b>'+result+'</b>';
+    }
+}
+el('exact').onclick=()=>{mode=0;draw()}; el('fresh').onclick=()=>{mode=1;draw()};
+el('tick').oninput=e=>{t=Number(e.target.value)-1;draw()};
+el('player').onchange=e=>{client=Number(e.target.value)-1;draw()};
+el('back').onclick=()=>{t=Math.max(0,t-1);draw()};el('forward').onclick=()=>{t=Math.min(ticks-1,t+1);draw()};
+el('loss').onclick=()=>{client=0;t=(Math.floor((t+1)/data.drop)+1)*data.drop-1;if(t>=ticks)t=data.drop-1;draw()};
+window.addEventListener('resize',draw);draw();
+</script>
+</html>

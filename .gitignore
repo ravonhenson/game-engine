@@ -1,2 +1,43 @@
+# Build trees
 build/
+cmake-build-*/
+/out/
+
+# Accidental in-source CMake configure
+CMakeCache.txt
+CMakeFiles/
+CMakeUserPresets.json
+
+# clangd (compile_commands.json is a symlink into build/)
+compile_commands.json
+.cache/
+
+# Compiled shaders
+*.spv
+
+# Debugging, replays and profiling
+# *.trace covers both breach recordings and Instruments bundles
+*.trace
+*.gputrace
+*.dSYM/
+*.profraw
+*.profdata
+*.log
+
+# Python tools
 __pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Editors and local settings
+.vscode/
+.idea/
+*.xcodeproj/
+xcuserdata/
+*.swp
+*~
+.claude/settings.local.json
+
+# macOS
+.DS_Store

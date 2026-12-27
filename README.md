@@ -21,6 +21,12 @@ Run the breach with 256 seeded agents for 20 simulated seconds, then verify ever
 
 Add `--paced` to either command for real-time playback at 60 Hz. The default runs as fast as possible. See [simulation rules and cross-platform replay results](research/SIMULATION.md).
 
+Use `--rewind` on a simulation or replay to compare a player's final position with one up to 31 ticks earlier. This example inspects player 42 at ticks 54 and 60, 100 ms apart. [Snapshot history](research/SIMULATION.md#historical-position-queries) is opt-in.
+
+```sh
+./build/headless/breach --players 64 --ticks 60 --seed 2026 --rewind 6 --player 42
+```
+
 Run `./build/headless/sawmill --paced` to watch eight logs queue, get cut and leave as 24 boards. It runs at 8 Hz in the terminal. Omit `--paced` to print only the result.
 
 To check that the engine and sawmill work without Siege, build them in a separate directory.
@@ -86,7 +92,7 @@ Start in [apps/sandbox/playground.cpp](apps/sandbox/playground.cpp). The [public
 ## Dependency boundaries
 
 - [engine_ecs](engine/ecs/README.md) provides a single-threaded world with chunked archetypes, typed queries and deferred structural changes. Games supply the components and rules.
-- [engine_simulation](engine/simulation/README.md) resolves collisions between equal-sized squares and static rectangles on an integer plane. Games choose the units, map and order of movement.
+- [engine_simulation](engine/simulation/README.md) provides fixed-capacity tick history and resolves collisions between equal-sized squares and static rectangles on an integer plane. Games choose the snapshot contents, units, map and order of movement.
 - [engine_input](engine/input/README.md) exposes physical keys, button drags and signed axes. Applications map these to actions. The camera controller takes movement and look values without depending on a window.
 - [siege_simulation](games/siege/include/siege/world.h) owns the siege rules, spawn layout, commands and [snapshot publication](research/SIMULATION.md#snapshot-ownership). The [sawmill](apps/headless/sawmill.cpp) links the same ECS and collision libraries directly.
 - The playground uses the public `engine` target, which exposes input and rendering types. The renderer privately uses `engine_assets` for glTF, `engine_platform` for macOS services and Vulkan for drawing. The low-level triangle and graphics test opt into `engine_vulkan`.

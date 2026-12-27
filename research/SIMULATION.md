@@ -28,6 +28,21 @@ Call `auto snapshot = world.snapshot()` on the simulation thread to retain a tic
 
 Pass the handle through a synchronized queue to another thread. A reader can keep it after the world advances or is destroyed. Bound the queue because each retained 8,192-player tick holds 96 KiB of player data. The [publication test](../tests/publication.cpp) checks lifetime, reuse and deterministic repeated input reads.
 
+## Historical position queries
+
+With `--rewind K`, the [runner](../apps/headless/main.cpp) captures tick zero and every successful tick in one [SnapshotHistory](../games/siege/include/siege/snapshot_history.h) per run. It compares the selected player's X and Z coordinates in millimeters at the final tick and K ticks earlier. `--player` defaults to 1.
+
+```sh
+./build/headless/breach --players 64 --ticks 60 --seed 2026 --record build/positions.trace --rewind 6 --player 42
+./build/headless/breach --replay build/positions.trace --rewind 6 --player 42
+```
+
+Both commands report `past_tick=54 past_mm=(5985,750) current_tick=60 current_mm=(5775,750)`. The lookup leaves the live world and the recorded inputs unchanged.
+
+The [ring](../engine/simulation/README.md#tick-history) holds 32 shared snapshots including the latest tick. At 60 Hz the oldest position is at most 31 ticks (516.7 ms) behind. A full ring at 8,192 players retains 3 MiB of player data. External readers can keep older snapshots alive. Without `--rewind` the runner skips publication.
+
+This is position history for future lag compensation. The server will still need to validate the requested time and apply the game's hit rules. Restoring a simulation would also require any other state that affects the next tick, such as the agents' random generator and cached commands.
+
 ## Handoff to networking
 
 - Siege assigns IDs 1 through N for the run. The spawn layout caps N at 8,192. Join and leave rules remain open. A server must assemble one validated command per ID in order before stepping. The server owns the policy for late and missing commands.

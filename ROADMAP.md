@@ -104,6 +104,7 @@ The siege is the first demo for an engine shared by our games. Review each chang
 
 ### 6. Single-process authoritative networking
 
+- [x] Add [tick-indexed history](engine/simulation/README.md#tick-history) and verify [historical Siege positions](research/SIMULATION.md#historical-position-queries) in generated and replayed runs.
 - [ ] Build the server, client and independent load generator. Define tick IDs, sequence numbers, input validation and authoritative state publication.
 - [ ] Establish a full-relevance reference protocol. Instrument queueing, delivery, prediction, reconciliation and interpolation.
 - [ ] Verify convergence and update accounting under controlled delay, jitter and packet loss.

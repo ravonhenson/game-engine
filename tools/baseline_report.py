@@ -4,7 +4,7 @@ from collections import defaultdict
 import json
 from pathlib import Path
 
-from baseline import BUDGET_US, DROP_EVERY, HZ, LEAD, profiles, score
+from baseline import BUDGET_US, DROP_EVERY, HZ, LEAD, profiles, score, verify_bridge_buffers
 
 
 def read_matrix(path):
@@ -12,12 +12,17 @@ def read_matrix(path):
     if (head["budget_us"], head["hz"], head["lead_ticks"], head["drop_every"]) != (
             BUDGET_US, HZ, LEAD, DROP_EVERY):
         raise ValueError("archive settings disagree with scorer")
-    remaining = {(n, r, m, w, fmt) for n in head["players"] for r in range(1, head["repeats"] + 1)
-                 for m, w, fmt in profiles(head)}
+    remaining = {(n, r, m, w, fmt, batch, drain, request)
+                 for n in head["players"] for r in range(1, head["repeats"] + 1)
+                 for m, w, fmt in profiles(head) for batch in head.get("send_batches", [None])
+                 for drain in head.get("drain_limits", [None])
+                 for request in head.get("receive_requests", [None])}
     buffers = set()
+    observed = {}
     length = head["ticks"] + head["warmup"]
     for run in runs:
-        key = run["n"], run["run"], run["mode"], run["workers"], run.get("snapshot_format")
+        key = (run["n"], run["run"], run["mode"], run["workers"], run.get("snapshot_format"),
+               run.get("send_batch"), run.get("drain_limit"), run.get("receive_request"))
         if key not in remaining:
             raise ValueError(f"duplicate or unknown trial {key}")
         remaining.remove(key)
@@ -32,10 +37,13 @@ def read_matrix(path):
             raise ValueError(f"inconsistent samples for {key}")
         checked = run.copy()
         score(checked, head["warmup"])
+        if "send_batches" in head:
+            request = run["receive_request"] if "receive_requests" in head else head["request"]
+            verify_bridge_buffers(run, request, observed)
         if "snapshot_formats" in head:
             buffers.add((run["server"]["sndbuf_bytes"], run["server"]["rcvbuf_bytes"]))
             if len(buffers) > 1:
-                raise ValueError("server socket buffers changed during snapshot comparison")
+                raise ValueError("server socket buffers changed during comparison")
         if run["workers"]:
             parts = ("seal_us", "update_us", "encode_us", "fanout_us")
             if any(sum(samples[k][i] for k in parts) != delay
@@ -64,16 +72,31 @@ def main():
     except (KeyError, ValueError, OSError) as exc:
         parser.error(str(exc))
 
+    if "receive_requests" in head:
+        print(f"Fixed settings · {head['snapshot_format']} · send size {head['send_batches'][0]} · "
+              f"read limit {head['drain_limits'][0]}")
+        for request in head["receive_requests"]:
+            effective = next((r["server"]["rcvbuf_bytes"] for r in runs
+                              if r["receive_request"] == request and "timings_us" in r), None)
+            print(f"Requested {request} B · effective {effective} B" if effective else
+                  f"Requested {request} B · no completed measurement")
     grouped = defaultdict(list)
     for run in runs:
-        grouped[run["n"], run.get("snapshot_format", run["mode"]), run["workers"]].append(run)
-    print("Players  Mode         Workers  Pass  Per-trial p99 in ms (simulation update or UDP dispatch)")
+        mode = run.get("snapshot_format", run["mode"])
+        if "send_batch" in run:
+            mode = "sendto" if run["send_batch"] == 1 else f"batch {run['send_batch']}"
+        if "drain_limit" in run:
+            mode += f" read {run['drain_limit']}"
+        if "receive_request" in run:
+            mode = f"request {run['receive_request']}"
+        grouped[run["n"], mode, run["workers"]].append(run)
+    print("Players  Mode                Workers  Pass  Per-trial p99 in ms (simulation update or UDP dispatch)")
     for (n, mode, workers), trials in sorted(grouped.items()):
         key = "dispatch" if workers else "update"
         times = [f"{r['timings_us'][key]['p99'] / 1000:.3f}" if "timings_us" in r
                  else "incomplete" for r in trials]
         count = sum(r["passed"] for r in trials)
-        print(f"{n:7}  {mode:11}  {workers:7}  {count}/{len(trials)}  ", ", ".join(times))
+        print(f"{n:7}  {mode:18}  {workers:7}  {count}/{len(trials)}  ", ", ".join(times))
 
 
 if __name__ == "__main__":

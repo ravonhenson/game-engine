@@ -37,7 +37,7 @@ Each timing is the median of three per-run p99s in milliseconds. The receiver co
 
 The compact 288-player format reduced payload by 48.6–50.0% across the four rosters. Dispatch p99 fell by 32.4%, 26.6% and 17.7% at 145, 288 and 289 players respectively. The fixed-fragment control was **5.0% slower** at 289 despite sending 47.9% fewer bytes. Its three dispatch p99s were 9.788, 7.438 and 8.106 ms. The first run sent 2,580 repair packets. These timings do not isolate a cause for that spike.
 
-Dispatch gains did not always carry through to receipt. At 288, `grid16` increased the last-recipient p99 by 0.541 ms. Changing fragmentation also changes which fragments experience jitter and how much data is retransmitted. Keep `full32` as the comparison default and `grid16` as an opt-in Siege format. A follow-up can hold the format and roster fixed while varying the number of system calls used for fanout.
+Dispatch gains did not always carry through to receipt. At 288, `grid16` increased the last-recipient p99 by 0.541 ms. Changing fragmentation also changes which fragments experience jitter and how much data is retransmitted. Keep `full32` as the comparison default and `grid16` as an opt-in Siege format. The [UDP batching study](BATCHING.md) holds the format and roster fixed while varying the number of system calls used for fanout.
 
 ## Reproduce
 

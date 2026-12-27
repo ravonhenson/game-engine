@@ -40,8 +40,12 @@ def counters(folder):
     snmp = "Udp: InDatagrams NoPorts OutDatagrams RcvbufErrors SndbufErrors\nUdp: 70 2 90 8 1\n"
     stats = linux_stats(snmp, folder)
     check(stats["udp_buffer_drops"] == 8 and stats["tx_bytes"] == 17, "Linux counters")
-    log = with_counters(snmp + "server data\n" + snmp.replace("90 8", "90 11"))
-    check(log.startswith("server data\nnamespace ") and "udp_buffer_drops=3" in log,
+    old = with_counters(snmp + "server data\n" + snmp.replace("90 8", "90 11"))
+    check("udp_buffer_drops=3" in old and "elapsed_us" not in old, "legacy bridge counters")
+    log = with_counters("Link: 10.10 110 200 0 0\n" + snmp + "server data\n" +
+                        "Link: 11.20 210 450 0 1\n" + snmp.replace("90 8", "90 11"))
+    check(log.startswith("server data\nnamespace ") and "udp_buffer_drops=3" in log and
+          "elapsed_us=1100000" in log and "tx_bytes=250" in log and "tx_errors=1" in log,
           "isolated bridge counters")
     rejects(lambda: difference(dict(elapsed_us=10, rx_bytes=50), dict(elapsed_us=20, rx_bytes=40)))
     trial = dict(server={"source_ips": "1"},
@@ -63,6 +67,17 @@ def local(build, folder):
                            "--build", build, "--players", "7", "--workers", "2", "--ticks", "13",
                            "--warmup", "1", "--repeats", "1", "--port", str(port),
                            "--out", archive], timeout=15)
+    fixed = folder / "fixed.jsonl"
+    # One fixed server configuration, as used by the AWS runner. macOS has no send batches.
+    flags = ["--receive-bytes", "65536", "--drain-limit", "64", "--snapshot-format", "grid16"]
+    subprocess.run([sys.executable, "-B", tools / "host_study.py", "local", "--build", build,
+                    "--players", "7", "--workers", "2", "--ticks", "13", "--warmup", "1",
+                    "--repeats", "1", "--port", str(port), "--out", fixed, *flags], timeout=15)
+    # Loopback workers share one address, which the separate-host check must reject.
+    run, = read_matrix(fixed)[1]
+    check(run["server"]["snapshot_format"] == "grid16" and run["server"]["drain_limit"] == "64" and
+          run["server"]["requested_rcvbuf_bytes"] == "65536" and
+          run["error"] == "unexpected bridge setup", "server options not applied")
     head, runs = read_matrix(archive)
     run, = runs
     check(run["valid"] and (proc.returncode == 0) == run["passed"], "wrong score")

@@ -64,6 +64,26 @@ python3 -B tools/baseline.py --build build/udp --players 320 336 --out build/udp
 
 Use `--compare-snapshots` with the baseline runner to measure [lossless position encoding and fragmentation](research/SNAPSHOTS.md). Open the archived comparison with `python3 -B tools/baseline_report.py research/results/snapshots/positions.jsonl --html build/snapshots.html` and load `build/snapshots.html` in a browser.
 
+The [Linux batching study](research/BATCHING.md) compares `sendto` with 32 datagrams per `sendmmsg` call. Open the report and select a pass count to inspect missed commands, server buffer drops and interface rates.
+
+```sh
+python3 -B tools/baseline_report.py research/results/batching/linux.jsonl --html build/udp/batching.html
+```
+
+The [interleaved read experiment](research/INTERLEAVING.md) checks whether the server can keep up with incoming commands while sending snapshots. Select a failed trial, then **First missed input** and **Input send tick** to see the earlier dispatch when the workers were scheduled to send those commands.
+
+```sh
+python3 -B tools/baseline_report.py research/results/interleaving/short.jsonl --html build/udp/reads.html
+```
+
+The [receive buffer comparison](research/BUFFERS.md) holds the send and read schedules fixed and measures the kernel-reported server buffer size. Select a roster and run in the offline report to compare throughput, late commands and UDP drops.
+
+```sh
+python3 -B tools/baseline_report.py research/results/receive-buffers/linux.jsonl --html build/udp/buffers.html
+```
+
+The [EC2 capacity study](research/CAPACITY.md) repeats the larger buffers on separate machines. 1,152 players passed three five-minute trials.
+
 The [receive timing study](research/RECEIVE.md) adds per-tick input windows, OS buffer-drop counters and opening and closing clock samples. Inspect a failed trial with the same viewer.
 
 ```sh

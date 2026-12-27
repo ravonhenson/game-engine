@@ -64,7 +64,7 @@ Once both 8-player checks pass, capture the full [independent-host study](../../
 python3 -B tools/run_distributed_benchmark.py --key "$HOME/.ssh/siege-lab" --out build/aws-full
 ```
 
-Change the matrix with `--players`, `--workers`, `--ticks`, `--warmup` and `--repeats`. Add `--isolate` for long trials. Each trial then becomes its own series with separate ENA counters, and an early exit cannot push later trials out of step. `--server-receive-default BYTES` and `--server-send-default BYTES` temporarily change the default socket buffer sizes on the server only. Keep those experiments apart from the baseline.
+Change the matrix with `--players`, `--workers`, `--ticks`, `--warmup` and `--repeats`. Add `--isolate` for long trials. Each trial then becomes its own series with separate ENA counters, and an early exit cannot push later trials out of step. `--server-receive-default BYTES` and `--server-send-default BYTES` temporarily change the default socket buffer sizes on the server only. Keep those experiments apart from the baseline. `--receive-bytes` enables `--send-batch`, `--drain-limit` and `--snapshot-format` for the [capacity study](../../research/CAPACITY.md). `--workers 4` runs two client processes on each worker machine.
 
 ```sh
 python3 -B tools/run_distributed_benchmark.py --key "$HOME/.ssh/siege-lab" --out build/aws-long \

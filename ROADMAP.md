@@ -142,7 +142,12 @@ The EC2 study identified server socket buffers as the first bottleneck. Sustaine
 ### 8. Rendering and networking experiments
 
 - [x] Compare [lossless position quantization](research/SNAPSHOTS.md) with the original format. Hold fragment capacity fixed, then double it to isolate the effect of fewer sends.
-- [ ] Compare shared serialization, delta snapshots, packet batching, memory layouts and parallel replication individually.
+- [x] Compare [UDP send batching](research/BATCHING.md) at fixed packet sizes and socket buffers. Keep single sends as the default. Both methods lost inputs under receive-buffer pressure.
+- [x] Measure [bounded reads between sends](research/INTERLEAVING.md) with the same socket buffers, including their cost inside dispatch and the effect on missed inputs.
+- [x] Compare [effective receive buffer sizes](research/BUFFERS.md) with the send method and read limit fixed. Track UDP drops, strict delivery and outbound traffic through 960 players.
+- [x] Repeat the larger buffers on [independent hosts](research/CAPACITY.md). 1,152 players passed three five-minute trials with a 16 MiB server send buffer.
+- [ ] Request the send buffer in the server, survive a full one and limit resends to slow clients.
+- [ ] Compare shared serialization, delta snapshots, memory layouts and parallel replication individually.
 - [ ] Test graphics optimizations against identical replay traces. Track image quality, latency and cost.
 - [ ] Compare state accuracy, tail latency and bandwidth with the baseline. Report regressions and negative results.
 

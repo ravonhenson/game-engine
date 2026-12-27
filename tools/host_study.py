@@ -10,8 +10,8 @@ import tempfile
 import threading
 import time
 
-from baseline import (BUDGET_US, DELAY_US, DROP_EVERY, HZ, JITTER_US, LEAD, SEED,
-                      read_trial, revision, sha256)
+from baseline import (BUDGET_US, DELAY_US, DROP_EVERY, HZ, JITTER_US, LEAD, SEED, SNAPSHOT_FORMATS,
+                      profiles, read_trial, revision, sha256, verify_bridge_buffers)
 from host_counters import difference, hardware, snapshot
 from network_study import fields
 
@@ -21,6 +21,14 @@ def schedule(plan):
         players = plan["players"]
         for n in (players[::-1] if r % 2 else players):
             yield n, r + 1, f"{n}-{r+1}"
+
+
+def fixed_settings(args):
+    """One server configuration for the whole series, in the buffer study's archive format."""
+    if not args.receive_bytes:
+        return {}
+    return dict(send_batches=[args.send_batch], drain_limits=[args.drain_limit],
+                snapshot_format=args.snapshot_format, receive_requests=[args.receive_bytes])
 
 
 def capture(args, role, folder, barrier=None):
@@ -34,7 +42,9 @@ def capture(args, role, folder, barrier=None):
                 repeats=args.repeats, workers=[count], seed=SEED, hz=HZ, lead_ticks=LEAD,
                 delay_us=DELAY_US, jitter_us=JITTER_US, drop_every=DROP_EVERY,
                 budget_us=BUDGET_US, recordings={},
-                transport="IPv4 UDP loopback" if loopback else "Private IPv4 UDP")
+                transport="IPv4 UDP loopback" if loopback else "Private IPv4 UDP",
+                **fixed_settings(args))
+    profiles(plan)
     total = args.warmup + args.ticks
     for n in args.players:
         path = folder / f"{n}.trace"
@@ -57,6 +67,11 @@ def capture(args, role, folder, barrier=None):
         else:
             cmd += ["--bind", args.server, "--mode", "integrated", "--trace", csv,
                     "--drop-every", str(DROP_EVERY), "--drop-player", str(min(12, n))]
+            if args.receive_bytes:
+                cmd += ["--receive-bytes", str(args.receive_bytes),
+                        "--send-batch", str(args.send_batch),
+                        "--drain-limit", str(args.drain_limit),
+                        "--snapshot-format", args.snapshot_format]
         # Count shared loopback traffic just once. A remote interface is
         # sampled separately on each participating machine.
         if barrier:
@@ -111,11 +126,16 @@ def merge(folders, out):
     folders = [folder for _, folder in order]
     out.parent.mkdir(parents=True, exist_ok=True)
     ok = True
+    observed = {}
     with out.open("x") as archive:
         print(json.dumps(dict(plan, hosts=hosts)), file=archive)
         for n, r, name in schedule(plan):
             trial = dict(n=n, run=r, mode="integrated", workers=workers,
                          expected=plan["recordings"][str(n)]["checksum"])
+            if "receive_requests" in plan:
+                trial.update(send_batch=plan["send_batches"][0], drain_limit=plan["drain_limits"][0],
+                             snapshot_format=plan["snapshot_format"],
+                             receive_request=plan["receive_requests"][0])
             try:
                 logs = [json.loads((folder / f"{name}.json").read_text()) for folder in folders]
                 trial["exit_codes"] = [item["exit"] for item in logs]
@@ -124,6 +144,8 @@ def merge(folders, out):
                 read_trial(trial, plan["warmup"], plan["ticks"], trace,
                            [item["log"] for item in logs], groups)
                 trial["diagnostics"] = diagnostics(trial)
+                if "receive_requests" in plan:
+                    verify_bridge_buffers(trial, trial["receive_request"], observed)
             except (KeyError, ValueError, OSError, RuntimeError) as exc:
                 trial.pop("timings_us", None)
                 trial.update(valid=False, passed=False, error=str(exc))
@@ -144,14 +166,19 @@ def main():
         p = modes.add_parser(mode)
         p.add_argument("--build", type=Path, default=Path("build/release"))
         p.add_argument("--players", nargs="+", type=int, required=True)
-        p.add_argument("--workers", type=int, choices=(1, 2), required=True)
+        p.add_argument("--workers", type=int, choices=(1, 2, 4), required=True)
         p.add_argument("--ticks", type=int, default=600)
         p.add_argument("--warmup", type=int, default=60)
         p.add_argument("--repeats", type=int, default=3)
         p.add_argument("--port", type=int, default=4040)
+        p.add_argument("--receive-bytes", type=int, default=0,
+                       help="server receive buffer request, enables the three options below")
+        p.add_argument("--send-batch", type=int, default=1)
+        p.add_argument("--drain-limit", type=int, default=0)
+        p.add_argument("--snapshot-format", choices=SNAPSHOT_FORMATS, default="full32")
         if mode == "capture":
-            p.add_argument("--role", type=int, choices=(0, 1, 2), required=True,
-                           help="0 for the server, 1 or 2 for a worker")
+            p.add_argument("--role", type=int, choices=range(5), required=True,
+                           help="0 for the server, 1 to 4 for a worker")
             p.add_argument("--server", required=True, help="server private IPv4")
             p.add_argument("--interface", required=True)
             p.add_argument("--link-mbps", type=int, help="negotiated interface speed")
@@ -166,6 +193,9 @@ def main():
     try:
         if args.mode == "merge":
             return merge(args.folders, args.out)
+        if not args.receive_bytes and (args.send_batch != 1 or args.drain_limit or
+                                       args.snapshot_format != "full32"):
+            parser.error("server options require --receive-bytes")
         ip = ipaddress.IPv4Address(args.server)
         if args.mode == "capture" and not any(ip in ipaddress.ip_network(block)
                 for block in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):

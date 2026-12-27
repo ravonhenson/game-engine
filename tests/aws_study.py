@@ -101,12 +101,14 @@ def exercise(build, root):
         def remaining(self):
             return left
 
-        def capture(self, server, role, workers, workload, label, tuning):
+        def capture(self, server, role, workers, workload, label, tuning, options):
             check(server == "10.77.0.10" and workload == study.SMOKE and
-                  not tuning and label.endswith(f"-series-{workers}"), "wrong workload")
+                  not tuning and not options and label.endswith(f"-series-{workers}"), "wrong workload")
             args = SimpleNamespace(build=build, server="127.0.0.1", port=port, workers=workers,
                                    interface="lo0" if sys.platform == "darwin" else "lo",
-                                   link_mbps=None, players=[8], ticks=13, warmup=1, repeats=1)
+                                   link_mbps=None, players=[8], ticks=13, warmup=1, repeats=1,
+                                   receive_bytes=0, send_batch=1, drain_limit=0,
+                                   snapshot_format="full32")
             folder = self.home / label / "data"
             passed = capture(args, role, folder, barriers[workers])
             if lost_role == (workers, role):
@@ -122,7 +124,8 @@ def exercise(build, root):
     left, lost_role = 3600, None
     lab["placement"] = dict(group, verified_at="now")
     args = SimpleNamespace(out=root / "study", key=None, smoke=True, revision="HEAD",
-                           isolate=False, server_receive_default=None, server_send_default=None)
+                           isolate=False, server_receive_default=None, server_send_default=None,
+                           worker_receive_default=None, receive_bytes=0)
     with patch.object(study, "inventory", return_value=lab), \
          patch.object(study, "wait_for_host", return_value=""), \
          patch.object(study, "bundle", return_value=("test", b"")), \
@@ -164,7 +167,9 @@ cpu0 10 0 {} 100 0 0 5 0 0 0
           server["sysctl"] == {"rmem_default": 212992}, "wrong host counters")
     ec2_summary.sanitized(json.dumps(passed), "trial")
     ec2_summary.sanitized("ac6e266196855959b96d", "hash")
-    for secret in ("10.77.0.10", "i-0123456789abcdef0", "123456789012"):
+    ec2_summary.sanitized('"tx_bytes":102200577082,"payload_bytes":"102200577082"', "counters")
+    for secret in ("10.77.0.10", "i-0123456789abcdef0", "123456789012",
+                   '"account":"123456789012"'):
         TestCase().assertRaisesRegex(ValueError, "identifying", ec2_summary.sanitized, secret, "x")
 
 

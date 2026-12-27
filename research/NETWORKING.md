@@ -213,6 +213,37 @@ The client also counts receiver delays of 25,000 µs or more as late for compari
 
 The first-input clock and the cutoff clock answer different questions. Keep both when comparing lead settings. The load process shares CPU time among its sockets and records O(N × ticks) observations. Check generator capacity, scheduler delays, socket limits, queue growth and sustained throughput before drawing scaling conclusions.
 
+## UDP send batching
+
+The server uses `--send-batch 1` by default. On Linux, values from 2 through 64 select nonblocking `sendmmsg` for snapshot traffic. Other platforms reject those values at startup. Start and clock replies always use `sendto`. The [paired experiment](BATCHING.md) holds the wire format and socket buffers fixed.
+
+The server walks players and fragments in order, applying loss injection and repair ACK masks before filling a batch. Each entry borrows one encoded fragment and carries its own destination. Each batch ends at the selected size or the end of its frame. Dispatch ends after the last initial batch. Each repair frame has a separate batch sequence.
+
+If the kernel accepts a prefix, the server accounts for that prefix and submits only the unsent suffix. A failed submission identifies the first unsent player and fragment. The counters `initial_calls` and `repair_calls` count successful submissions, including short ones. The corresponding `*_partial` counters count accepted prefixes shorter than the submitted list. A final, smaller batch accepted in full counts as a complete call. All totals include warm-up and the repair totals include the final drain.
+
+## Interleaved reads
+
+The server option `--drain-limit N` controls how much inbound work to do between outgoing groups. Zero disables it by default. Values from 1 through 256 bound the number of nonblocking receive attempts per gap. A group is one complete `sendmmsg` batch or 32 successful `sendto` datagrams. Each initial or repair frame starts a new group. A gap occurs only when another datagram remains in that frame. The server finishes any short submission first.
+
+The [socket](../networking/udp.cpp) attempts one `recvfrom` with `MSG_DONTWAIT` per read. An empty socket, an interrupt or an unusable datagram ends this gap. The [server](../apps/network/siege_server.cpp) uses the ordinary endpoint, session and deadline checks at the actual read time. The command batch for the current tick is already sealed. Future commands can fill pending slots and ACKs can suppress repairs for recipients the server has yet to select. A retry for a recipient already selected can still go out.
+
+The [study](INTERLEAVING.md) keeps the original cutoff, dispatch and completion timestamps. The chart separates read time from the rest of each pass. The raw CSV includes read time in the corresponding pass duration.
+
+| Per-tick column | Meaning |
+| --- | --- |
+| `datagrams_read` | Datagrams returned during the regular receive window leading up to this cutoff |
+| `drain_gaps`, `drain_full` | Read opportunities between sends and how many used their entire allowance |
+| `drain_packets`, `drain_inputs` | Datagrams returned in those gaps and the subset accepted as fresh commands for future ticks |
+| `initial_drain_us`, `repair_drain_us` | Time spent reading and handling packets during each pass, including checks that found the socket empty |
+
+Read counters in the server summary cover the traced simulation ticks, including warm-up. The final repair-only intervals still process ACKs and have no simulation rows. A closed regular receive window can coexist with successful reads during fanout.
+
+## Receive buffer sizing
+
+`siege_server --receive-bytes N` requests `SO_RCVBUF` for the server socket only. Omitting the flag leaves the kernel default in place. Read `rcvbuf_bytes` in the server summary to check the effective size. The kernel may adjust or cap `requested_rcvbuf_bytes`.
+
+Use `--receive-bytes SMALL --compare-receive-bytes LARGE` with the [bridge runner](../tools/udp_bridge.py) to compare two explicit requests. The [paired study](BUFFERS.md) fixes `--snapshot-format`, `--send-batch` and `--drain-limit` across both sizes. The runner and archive reader check that the larger request produces a larger effective buffer and that each effective size, the server send buffer and the worker receive buffers stay consistent. The runner leaves kernel settings alone. The original `--compare-receive-bytes LARGE` command still compares against the default and produces separate archives.
+
 ## Failed sends and scoring
 
 The server retries interrupted system calls. It stops immediately on any other send failure, including temporary socket pressure. The `server_failure` line identifies the phase, dispatch tick, affected snapshot, player ID, zero-based fragment, error number, temporary status and effective socket buffers. Dispatch tick zero denotes a control exchange outside the tick loop. A repair can target a snapshot older than the dispatch tick.

@@ -1,3 +1,6 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "engine/udp.h"
 
 #include <arpa/inet.h>
@@ -29,6 +32,10 @@ sockaddr_in address(Endpoint endpoint) {
     addr.sin_addr.s_addr = htonl(endpoint.address);
     addr.sin_port        = htons(endpoint.port);
     return addr;
+}
+void validate(Endpoint to, std::span<const std::uint8_t> bytes) {
+    if (!to.address || !to.port || bytes.empty() || bytes.size() > max_payload)
+        throw std::invalid_argument("invalid UDP destination or datagram length");
 }
 }  // namespace
 
@@ -95,8 +102,7 @@ void SocketSet::request_receive_buffer(int bytes, std::size_t local) {
 
 SendResult SocketSet::try_send(std::size_t local, Endpoint to,
                                std::span<const std::uint8_t> bytes) const {
-    if (!to.address || !to.port || bytes.empty() || bytes.size() > max_payload)
-        throw std::invalid_argument("invalid UDP destination or datagram length");
+    validate(to, bytes);
     const auto addr = address(to);
     ssize_t n;
     do {
@@ -108,9 +114,67 @@ SendResult SocketSet::try_send(std::size_t local, Endpoint to,
     return {};
 }
 
+bool SocketSet::supports_send_batch() {
+#ifdef __linux__
+    return true;
+#else
+    return false;
+#endif
+}
+
+BatchResult SocketSet::try_send_batch(std::size_t local, std::span<const Outbound> packets) const {
+    if (packets.empty() || packets.size() > max_send_batch)
+        throw std::invalid_argument("invalid UDP batch size");
+#ifdef __linux__
+    const auto fd = sockets_.at(local).fd;
+    std::array<sockaddr_in, max_send_batch> addresses;
+    std::array<iovec, max_send_batch> payloads;
+    std::array<mmsghdr, max_send_batch> messages;
+    for (std::size_t i = 0; i < packets.size(); ++i) {
+        const auto& [to, bytes] = packets[i];
+        validate(to, bytes);
+        addresses[i] = address(to);
+        // The POSIX iovec type is shared with receive. sendmmsg only reads payloads.
+        payloads[i]        = {const_cast<std::uint8_t*>(bytes.data()), bytes.size()};
+        messages[i]        = {};
+        auto& header       = messages[i].msg_hdr;
+        header.msg_name    = &addresses[i];
+        header.msg_namelen = sizeof(addresses[i]);
+        header.msg_iov     = &payloads[i];
+        header.msg_iovlen  = 1;
+    }
+    int n;
+    do {
+        n = sendmmsg(fd, messages.data(), static_cast<unsigned>(packets.size()), MSG_DONTWAIT);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) return {0, {{errno, std::generic_category()}}};
+    if (!n) return {0, {std::make_error_code(std::errc::io_error)}};
+    return {static_cast<std::size_t>(n), {}};
+#else
+    (void)local;
+    return {0, {std::make_error_code(std::errc::operation_not_supported)}};
+#endif
+}
+
 void SocketSet::send(std::size_t local, Endpoint to, std::span<const std::uint8_t> bytes) const {
     if (auto result = try_send(local, to, bytes); !result)
         throw std::system_error(result.error, "UDP sendto");
+}
+
+std::optional<Datagram> SocketSet::try_receive(std::size_t local) {
+    sockaddr_in addr{};
+    socklen_t size = sizeof(addr);
+    const auto n   = recvfrom(sockets_.at(local).fd, buffer_.data(), buffer_.size(), MSG_DONTWAIT,
+                              reinterpret_cast<sockaddr*>(&addr), &size);
+    if (n < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) return {};
+        fail("UDP recvfrom");
+    }
+    if (!addr.sin_port || !n || std::size_t(n) > max_payload) return {};
+    return Datagram{local,
+                    {ntohl(addr.sin_addr.s_addr), ntohs(addr.sin_port)},
+                    std::span(buffer_).first(n),
+                    now()};
 }
 
 std::optional<Datagram> SocketSet::receive_until(Time deadline) {
@@ -131,19 +195,7 @@ std::optional<Datagram> SocketSet::receive_until(Time deadline) {
             if (s.revents & (POLLERR | POLLNVAL | POLLHUP))
                 throw std::runtime_error("UDP poll error");
             if (!(s.revents & POLLIN)) continue;
-            sockaddr_in addr{};
-            socklen_t size = sizeof(addr);
-            auto n         = recvfrom(s.fd, buffer_.data(), buffer_.size(), MSG_DONTWAIT,
-                                      reinterpret_cast<sockaddr*>(&addr), &size);
-            if (n < 0) {
-                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-                fail("UDP recvfrom");
-            }
-            if (!addr.sin_port || n == 0 || std::size_t(n) > max_payload) continue;
-            return Datagram{index,
-                            {ntohl(addr.sin_addr.s_addr), ntohs(addr.sin_port)},
-                            std::span(buffer_).first(n),
-                            now()};
+            if (auto packet = try_receive(index)) return packet;
         }
     }
 }

@@ -42,6 +42,16 @@ struct SendResult {
     }
 };
 
+inline constexpr unsigned max_send_batch = 64;
+struct Outbound {
+    Endpoint to;
+    std::span<const std::uint8_t> bytes;
+};
+struct BatchResult {
+    std::size_t sent;
+    SendResult status;
+};
+
 // One socket per local endpoint. Default to ephemeral ports on 127.0.0.1.
 class SocketSet {
 public:
@@ -58,8 +68,15 @@ public:
     // Retry interrupts only. The caller owns the policy for socket backpressure.
     [[nodiscard]] SendResult try_send(std::size_t local, Endpoint to,
                                       std::span<const std::uint8_t> bytes) const;
+    [[nodiscard]] static bool supports_send_batch();
+    // One nonblocking submission of 1..max_send_batch borrowed datagrams.
+    // Success accepts a nonempty prefix. Only its suffix may be submitted again.
+    [[nodiscard]] BatchResult try_send_batch(std::size_t local,
+                                             std::span<const Outbound> packets) const;
     void send(std::size_t local, Endpoint to, std::span<const std::uint8_t> bytes) const;
-    // The payload is borrowed until the next receive.
+    // Both receive paths borrow the same payload buffer until the next read.
+    // One nonblocking attempt. Empty, interrupted or invalid reads return no packet.
+    [[nodiscard]] std::optional<Datagram> try_receive(std::size_t local = 0);
     [[nodiscard]] std::optional<Datagram> receive_until(Time deadline);
 
 private:

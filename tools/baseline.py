@@ -20,10 +20,35 @@ SEED, HZ, LEAD = 2026, 60, 2
 DELAY_US, JITTER_US = 3000, 4000
 WORKER_SAMPLES = ("send_us", "queued", "overdue_us", "whole_us")
 SNAPSHOT_FORMATS = ("full32", "grid16-fixed", "grid16")
+DRAIN_SAMPLES = ("drain_gaps", "drain_packets", "drain_inputs", "drain_full",
+                 "initial_drain_us", "repair_drain_us")
 
 
 def profiles(head, repeat=0):
     """Keep formats adjacent and rotate which goes first on each repeat."""
+    if "receive_requests" in head:
+        requests, limits = head["receive_requests"], head.get("drain_limits")
+        if (not isinstance(requests, list) or len(requests) not in (1, 2) or
+                any(type(size) is not int for size in requests) or
+                not 0 < requests[0] <= requests[-1] < 2**31 or
+                len(set(requests)) != len(requests) or "request" in head or
+                not isinstance(limits, list) or len(limits) != 1 or
+                type(limits[0]) is not int or not 0 <= limits[0] <= 256 or
+                not isinstance(head.get("send_batches"), list) or len(head["send_batches"]) != 1):
+            raise ValueError("expected one or two receive requests with fixed send and read sizes")
+    elif "drain_limits" in head:
+        limits = head["drain_limits"]
+        if (not isinstance(limits, list) or len(limits) != 2 or any(type(d) is not int for d in limits)
+                or limits[0] != 0 or not 1 <= limits[1] <= 256 or "send_batches" not in head):
+            raise ValueError("unexpected drain comparison")
+    if "send_batches" in head:
+        batches = head["send_batches"]
+        if (not isinstance(batches, list) or any(type(b) is not int or not 1 <= b <= 64 for b in batches) or
+                not ((len(batches) == 1 and "drain_limits" in head) or
+                     (len(batches) == 2 and batches[0] == 1 and batches[1] > 1)) or
+                head["snapshot_format"] not in SNAPSHOT_FORMATS or "snapshot_formats" in head):
+            raise ValueError("unexpected send batch comparison")
+        return [("integrated", w, head["snapshot_format"]) for w in head["workers"]]
     if "snapshot_formats" in head:
         if head["snapshot_formats"] != list(SNAPSHOT_FORMATS):
             raise ValueError("unexpected snapshot comparison")
@@ -35,6 +60,26 @@ def profiles(head, repeat=0):
     modes = [("simulation", 0, None)] + [(m, w, None) for w in head["workers"]
                                        for m in ("replication", "integrated")]
     return modes[::-1] if repeat % 2 else modes
+
+
+def verify_bridge_buffers(run, request, observed):
+    """Use kernel-reported sizes, since two requests can hit the same cap."""
+    server = run["server"]
+    # Four workers run as two processes on each of two hosts.
+    if (type(request) is not int or int(server["source_ips"]) != min(run["workers"], 2) or
+            int(server["requested_rcvbuf_bytes"]) != request):
+        raise ValueError("unexpected bridge setup")
+    receive = int(server["rcvbuf_bytes"])
+    workers = tuple(int(g["client"]["rcvbuf_bytes"]) for g in run["groups"])
+    controls = (int(server["sndbuf_bytes"]), *workers)
+    if min(receive, *controls) <= 0:
+        raise ValueError("invalid socket buffer size")
+    for other, (size, fixed) in observed.items():
+        if controls != fixed or (request == other and size != receive):
+            raise ValueError("socket buffers changed during comparison")
+        if (request > other and receive <= size) or (request < other and receive >= size):
+            raise ValueError("larger request did not increase the effective server receive buffer")
+    observed[request] = receive, controls
 
 
 def verify_snapshot_traffic(trial):
@@ -57,6 +102,61 @@ def verify_snapshot_traffic(trial):
             int(server["initial_bytes"]) != first or repairs < 0 or repairs % fragments or
             int(server["payload_bytes"]) != first + repairs // fragments * snapshot):
         raise ValueError("snapshot payload accounting disagrees with server")
+    if "send_batch" in trial:
+        batch = trial["send_batch"]
+        api = "sendto" if batch == 1 else "sendmmsg"
+        if (type(batch) is not int or not 1 <= batch <= 64 or
+                int(server["send_batch"]) != batch or server["send_api"] != api):
+            raise ValueError("unexpected UDP send method")
+
+        def submissions(packets):
+            return (packets + batch - 1) // batch
+
+        # Each first pass starts fresh. A short prefix requires another call
+        # for the remainder before starting the next batch. Repair passes can
+        # have different ACK masks and include two ticks of final drain.
+        full = n * fragments
+        expected = ((ticks - drops) * submissions(full) + drops * submissions(full - 1))
+        per_tick = trial["samples"]["repair_packets"]
+        drain = repairs - sum(per_tick)
+        if drain < 0 or drain % fragments or any(p % fragments for p in per_tick):
+            raise ValueError("inconsistent repair packet counts")
+        # Separate dispatch ticks cannot share a batch. Combining both repair
+        # ages within each tick gives a lower bound on completed batches.
+        minimum_repairs = sum(map(submissions, per_tick)) + submissions(drain)
+        for phase, packets in (("initial", full * ticks - drops), ("repair", repairs)):
+            calls = int(server[phase + "_calls"])
+            partial = int(server[phase + "_partial"])
+            batches = calls - partial
+            if (not 0 <= partial <= calls <= packets or
+                    (phase == "repair" and batches < minimum_repairs) or
+                    (phase == "initial" and batches != expected)):
+                raise ValueError(f"inconsistent {phase} UDP submissions")
+        if "drain_limit" in trial or "drain_limit" in server:
+            verify_drains(trial, full, batch)
+
+
+def verify_drains(trial, full, batch):
+    server, data = trial["server"], trial["samples"]
+    limit = trial.get("drain_limit", 0)
+    interval = batch if batch > 1 else 32
+    if (type(limit) is not int or not 0 <= limit <= 256 or
+            int(server["drain_limit"]) != limit or int(server["drain_interval"]) != interval or
+            any(key not in data for key in DRAIN_SAMPLES) or
+            any(sum(data[k]) != int(server[k]) for k in ("drain_packets", "drain_inputs"))):
+        raise ValueError("inconsistent send-time read settings or totals")
+    for i, repairs in enumerate(data["repair_packets"]):
+        # Each frame has a gap only if another packet follows a complete group.
+        # Repair packets may be split across two older frames.
+        packets = full - int((i + 1) % DROP_EVERY == 0)
+        initial = (packets - 1) // interval if limit and packets else 0
+        extra = max(0, (repairs - 1) // interval) if limit else 0
+        gaps, read, inputs, capped, first_us, repair_us = (data[k][i] for k in DRAIN_SAMPLES)
+        if (not initial <= gaps <= initial + extra or not inputs <= read <= gaps * limit or
+                capped > gaps or read < capped * limit or read > gaps * (limit - 1) + capped or
+                first_us > data["fanout_us"][i] or repair_us > data["repair_us"][i] or
+                (not initial and first_us) or (gaps == initial and repair_us)):
+            raise ValueError("impossible send-time read sample")
 
 
 def distribution(values):
@@ -86,6 +186,9 @@ def stages(timeline, warmup, ticks, simulation):
             raise ValueError(f"invalid {name} interval")
     for key in ("repair_packets", "missing_inputs", "different_batch"):
         samples[key] = [row[key] for row in timeline]
+    if "drain_gaps" in timeline[0]:
+        for key in DRAIN_SAMPLES:
+            samples[key] = [row[key] for row in timeline]
     if "receive_start_us" in timeline[0]:
         samples["receive_window_us"] = []
         samples["datagrams_read"] = []

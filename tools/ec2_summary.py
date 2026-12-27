@@ -14,9 +14,9 @@ from baseline_report import read_matrix
 FRAME_US = 1_000_000 / 60
 ALLOWANCES = ("bw_in", "bw_out", "pps", "conntrack", "linklocal")
 # IPv4 addresses, EC2 and VPC resource IDs, ARNs, account numbers and SSH keys.
-# Twelve digits inside a longer hexadecimal hash are not an account number.
+# Twelve digits inside a longer hexadecimal hash or in a byte counter are not an account number.
 PRIVATE = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])|\b(?:i|vpc|subnet|sg|eni|ami|igw|pg)-"
-                     r"[0-9a-f]{8,17}\b|arn:aws|(?<![0-9a-f])\d{12}(?![0-9a-f])|ssh-ed25519")
+                     r"[0-9a-f]{8,17}\b|arn:aws|(?<![0-9a-f])(?<!_bytes\":)(?<!_bytes\":\")\d{12}(?![0-9a-f])|ssh-ed25519")
 
 
 def thirds(values):
@@ -121,6 +121,8 @@ def read_study(folder):
                  workload=manifest["workload"], isolate=manifest["isolate"],
                  # The first three studies predate send tuning and recorded one optional field.
                  server_tuning=manifest.get("server_tuning", {}),
+                 server_options=manifest.get("server_options", []),
+                 worker_tuning=manifest.get("worker_tuning", {}),
                  region=manifest["lab"]["region"], instance_type=manifest["lab"]["instance_type"],
                  placement={k: manifest["lab"]["placement"][k] for k in ("strategy", "level")}, series=[])
     for path in sorted(folder.glob("series-*")):

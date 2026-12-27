@@ -1,3 +1,4 @@
+#include <array>
 #include <iostream>
 #include <set>
 
@@ -11,6 +12,8 @@ using namespace experiment;
 using namespace siege;
 struct Options {
     unsigned players = 4, ticks = 120, drop_every = 0, drop_player = 1;
+    unsigned send_batch   = 1;
+    unsigned drain_limit  = 0;
     std::uint16_t port    = 4040;
     IPv4 bind             = engine::udp::loopback;
     Policy policy         = Policy::strict;
@@ -44,6 +47,10 @@ Options parse(int argc, char** argv) {
             opt.check_clock = number(value, 0, 1);
         else if (key == "--receive-bytes")
             opt.receive_bytes = number(value, 1, std::numeric_limits<int>::max());
+        else if (key == "--send-batch")
+            opt.send_batch = number(value, 1, engine::udp::max_send_batch);
+        else if (key == "--drain-limit")
+            opt.drain_limit = number(value, 0, 256);
         else if (key == "--drop-every")
             opt.drop_every = number(value, 0);
         else if (key == "--drop-player")
@@ -73,12 +80,25 @@ Options parse(int argc, char** argv) {
     check_trace_paths({opt.replay, opt.trace});
     if (opt.mode == "simulation" && network)
         throw std::invalid_argument("simulation does not accept network options");
+    if (opt.send_batch > 1 && !SocketSet::supports_send_batch())
+        throw std::invalid_argument("--send-batch above 1 requires Linux sendmmsg");
     return opt;
 }
 
 struct Peer {
     Endpoint endpoint{};
     Time nonce{};
+};
+struct SendStats {
+    std::uint64_t calls{}, partial{}, packets{}, bytes{};
+};
+struct Destination {
+    PlayerId player;
+    unsigned fragment;
+};
+struct DrainStats {
+    unsigned gaps{}, packets{}, inputs{}, full{};
+    Time elapsed{};
 };
 struct Sample {
     Time cutoff, sealed, published, encoded, dispatched, first_input;
@@ -88,6 +108,8 @@ struct Sample {
     Time finished{};
     std::uint64_t repairs{};
     bool different{};
+    DrainStats drain{};
+    Time initial_drain{};
 };
 
 // Each (address, port) pair owns at most one player for the entire match.
@@ -121,6 +143,7 @@ public:
                 if (!handle(*packet, inputs, deliveries)) ++rejected_;
             }
             Sample sample{};
+            auto between = [&] { drain(inputs, deliveries, sample.drain); };
             std::span<const Movement> batch;
             if (t <= opt_.ticks) {
                 batch             = inputs.seal();
@@ -129,18 +152,26 @@ public:
                 const auto published = now();
                 const auto& frame    = deliveries.publish(*state);
                 const auto encoded   = now();
-                send(frame, false);
-                sample = {deadline,         sealed,        published,
-                          encoded,          now(),         inputs.first_received().value_or(0),
-                          inputs.missing(), receive_start, received};
+                sample               = {deadline,
+                                        sealed,
+                                        published,
+                                        encoded,
+                                        0,
+                                        inputs.first_received().value_or(0),
+                                        inputs.missing(),
+                                        receive_start,
+                                        received};
+                send(frame, false, between);
+                sample.dispatched    = now();
+                sample.initial_drain = sample.drain.elapsed;
                 missing_ += inputs.missing();
             }
-            const auto before = repairs_;
+            const auto before = repairs_.packets;
             for (unsigned age = 1; age <= retries; ++age)
-                if (const auto* frame = deliveries.repair(t, age)) send(*frame, true);
+                if (const auto* frame = deliveries.repair(t, age)) send(*frame, true, between);
             if (t <= opt_.ticks) {
                 sample.finished = now();
-                sample.repairs  = repairs_ - before;
+                sample.repairs  = repairs_.packets - before;
                 // A precomputed snapshot cannot reveal a wrong command. Compare
                 // all sealed inputs outside dispatch in both replay-driven runs.
                 if (!recording.frames.empty() &&
@@ -173,28 +204,46 @@ private:
     Time session_{};
     Tick dispatch_tick_{};
     std::vector<Sample> samples_;
-    std::uint64_t missing_{}, rejected_{}, bytes_{}, repairs_{}, dropped_{};
-    std::uint64_t initial_packets_{}, initial_bytes_{};
+    std::uint64_t missing_{}, rejected_{}, dropped_{};
+    SendStats initial_, repairs_;
+    std::array<engine::udp::Outbound, engine::udp::max_send_batch> pending_;
+    std::array<Destination, engine::udp::max_send_batch> destinations_;
     std::uint64_t late_inputs_{}, different_{};
 
+    // Keep the same spacing as the 32-datagram Linux experiment on sendto.
+    unsigned drain_interval() const { return opt_.send_batch == 1 ? 32 : opt_.send_batch; }
+
+    void report_sends() const {
+        std::cout << " snapshot_format=" << format_name(opt_.format)
+                  << " send_batch=" << opt_.send_batch
+                  << " send_api=" << (opt_.send_batch == 1 ? "sendto" : "sendmmsg")
+                  << " drain_limit=" << opt_.drain_limit << " drain_interval=" << drain_interval()
+                  << " initial_calls=" << initial_.calls << " initial_partial=" << initial_.partial
+                  << " repair_calls=" << repairs_.calls << " repair_partial=" << repairs_.partial
+                  << " initial_packets=" << initial_.packets << " initial_bytes=" << initial_.bytes
+                  << " payload_bytes=" << initial_.bytes + repairs_.bytes
+                  << " injected_drops=" << dropped_ << " repair_packets=" << repairs_.packets;
+    }
     void transmit(PlayerId id, std::span<const std::uint8_t> bytes, std::string_view phase,
                   Tick tick = 0, unsigned fragment = 0) {
         const auto result = socket_.try_send(0, peers_[id - 1].endpoint, bytes);
-        if (result) return;
+        if (!result) fail_send(result, "UDP sendto", phase, tick, {id, fragment});
+    }
 
+    [[noreturn]] void fail_send(engine::udp::SendResult result, const char* operation,
+                                std::string_view phase, Tick tick, Destination target) const {
         // Stop on the first failed datagram. An interrupted fanout or repair
         // never contributes a row to the completed dispatch samples.
         std::cout << "server_failure phase=" << phase << " session=" << session_
-                  << " snapshot_format=" << format_name(opt_.format)
                   << " dispatch_tick=" << dispatch_tick_ << " failed_tick=" << tick
-                  << " last_complete_tick=" << samples_.size() << " player=" << id
-                  << " fragment=" << fragment << " errno=" << result.error.value()
-                  << " temporary=" << result.temporary() << " payload_bytes=" << bytes_
-                  << " repair_packets=" << repairs_
-                  << " sndbuf_bytes=" << socket_.send_buffer_bytes()
+                  << " last_complete_tick=" << samples_.size() << " player=" << target.player
+                  << " fragment=" << target.fragment << " errno=" << result.error.value()
+                  << " temporary=" << result.temporary();
+        report_sends();
+        std::cout << " sndbuf_bytes=" << socket_.send_buffer_bytes()
                   << " rcvbuf_bytes=" << socket_.receive_buffer_bytes() << std::endl;
         write_trace();
-        throw std::system_error(result.error, "UDP sendto");
+        throw std::system_error(result.error, operation);
     }
     void welcome(PlayerId id) {
         const auto& peer = peers_[id - 1];
@@ -228,7 +277,7 @@ private:
         return true;
     }
     bool handle(const engine::udp::Datagram& packet, InputBuffer& inputs,
-                DeliveryWindow& deliveries) {
+                DeliveryWindow& deliveries, DrainStats* stats = nullptr) {
         const auto msg = decode(packet.bytes);
         if (!msg) return false;
         auto owns = [&](PlayerId id) {
@@ -246,14 +295,55 @@ private:
         if (const auto* i = std::get_if<Input>(&*msg)) {
             if (!owns(i->move.id) || i->session != session_ || !i->tick || i->tick > opt_.ticks)
                 return false;
-            if (inputs.accept(*i, packet.received)) return true;
+            if (inputs.accept(*i, packet.received)) {
+                if (stats) ++stats->inputs;
+                return true;
+            }
             if (packet.received >= cutoff(session_, i->tick)) ++late_inputs_;
             return false;
         }
         const auto* a = std::get_if<Ack>(&*msg);
         return a && owns(a->id) && deliveries.acknowledge(*a, packet.received);
     }
-    void send(const Delivery& frame, bool repair) {
+    void drain(InputBuffer& inputs, DeliveryWindow& deliveries, DrainStats& stats) {
+        // The sealed batch has its own storage. Reads can fill future slots
+        // and mark ACKs, but never change the snapshot already on the wire.
+        const auto start = now();
+        ++stats.gaps;
+        unsigned read = 0;
+        while (read < opt_.drain_limit) {
+            const auto packet = socket_.try_receive();
+            if (!packet) break;
+            ++read;
+            if (!handle(*packet, inputs, deliveries, &stats)) ++rejected_;
+        }
+        stats.packets += read;
+        if (read == opt_.drain_limit) ++stats.full;
+        stats.elapsed += now() - start;
+    }
+    void send(const Delivery& frame, bool repair, auto&& between) {
+        auto& stats         = repair ? repairs_ : initial_;
+        const auto phase    = repair ? "repair" : "initial";
+        unsigned count      = 0;
+        unsigned since_read = 0;
+        // Flush each frame separately. A short send accepts exactly the prefix
+        // reported by Linux, even when loss injection or ACKs left holes.
+        auto flush = [&] {
+            auto remaining = std::span(pending_).first(count);
+            while (!remaining.empty()) {
+                const auto [sent, status] = socket_.try_send_batch(0, remaining);
+                if (!status)
+                    fail_send(status, "UDP sendmmsg", phase, frame.tick,
+                              destinations_[count - remaining.size()]);
+                ++stats.calls;
+                if (sent < remaining.size()) ++stats.partial;
+                stats.packets += sent;
+                for (const auto& packet : remaining.first(sent))
+                    stats.bytes += packet.bytes.size();
+                remaining = remaining.subspan(sent);
+            }
+            count = 0;
+        };
         for (unsigned i = 0; i < peers_.size(); ++i) {
             if (repair && frame.acknowledged[i]) continue;
             for (unsigned part = 0; part < frame.packets.size(); ++part) {
@@ -263,35 +353,53 @@ private:
                     ++dropped_;
                     continue;
                 }
+                // Only read when another datagram is due. Never split a
+                // partial submission or extend dispatch after its last send.
+                if (opt_.drain_limit) {
+                    if (since_read == drain_interval()) {
+                        between();
+                        since_read = 0;
+                    }
+                    ++since_read;
+                }
                 const auto& bytes = frame.packets[part];
-                transmit(i + 1, bytes, repair ? "repair" : "initial", frame.tick, part);
-                bytes_ += bytes.size();
-                if (repair) {
-                    ++repairs_;
+                if (opt_.send_batch == 1) {
+                    transmit(i + 1, bytes, phase, frame.tick, part);
+                    ++stats.calls;
+                    ++stats.packets;
+                    stats.bytes += bytes.size();
                 } else {
-                    ++initial_packets_;
-                    initial_bytes_ += bytes.size();
+                    pending_[count]      = {peers_[i].endpoint, bytes};
+                    destinations_[count] = {i + 1, part};
+                    if (++count == opt_.send_batch) flush();
                 }
             }
         }
+        if (count) flush();
     }
     void write_trace() const {
         if (opt_.trace.empty()) return;
         auto out = output(opt_.trace);
         out << "tick,cutoff_us,sealed_us,published_us,dispatched_us,first_input_us,missing_"
                "inputs,encoded_us,finished_us,repair_packets,different_batch,receive_start_us,"
-               "datagrams_read\n";
+               "datagrams_read,drain_gaps,drain_packets,drain_inputs,drain_full,initial_drain_us,"
+               "repair_drain_us\n";
         Tick tick = 0;
         for (const auto& s : samples_)
             out << ++tick << ',' << s.cutoff << ',' << s.sealed << ',' << s.published << ','
                 << s.dispatched << ',' << s.first_input << ',' << s.missing << ',' << s.encoded
                 << ',' << s.finished << ',' << s.repairs << ',' << s.different << ','
-                << s.receive_start << ',' << s.received << '\n';
+                << s.receive_start << ',' << s.received << ',' << s.drain.gaps << ','
+                << s.drain.packets << ',' << s.drain.inputs << ',' << s.drain.full << ','
+                << s.initial_drain << ',' << s.drain.elapsed - s.initial_drain << '\n';
         out.close();
     }
     int report(const Snapshot& state, const Usage& usage, const DeliveryWindow& deliveries) const {
         std::vector<Time> dispatch, ingress;
+        std::uint64_t drain_packets{}, drain_inputs{};
         for (const auto& s : samples_) {
+            drain_packets += s.drain.packets;
+            drain_inputs += s.drain.inputs;
             dispatch.push_back(s.dispatched - s.cutoff);
             ingress.push_back(s.first_input ? s.published - s.first_input : missing);
         }
@@ -304,12 +412,10 @@ private:
                   << " players=" << opt_.players << " session=" << session_
                   << " checksum=" << state_checksum(state.tick, state.players)
                   << " missing_inputs=" << missing_ << " rejected=" << rejected_
-                  << " acked=" << deliveries.acknowledged() << "/" << expected
-                  << " snapshot_format=" << format_name(opt_.format)
-                  << " initial_packets=" << initial_packets_ << " initial_bytes=" << initial_bytes_
-                  << " payload_bytes=" << bytes_ << " injected_drops=" << dropped_
-                  << " repair_packets=" << repairs_
-                  << " first_input_to_publish_p99_us=" << p99(ingress)
+                  << " acked=" << deliveries.acknowledged() << "/" << expected;
+        report_sends();
+        std::cout << " first_input_to_publish_p99_us=" << p99(ingress)
+                  << " drain_packets=" << drain_packets << " drain_inputs=" << drain_inputs
                   << " dispatch_p99_us=" << p99(dispatch) << " mode=" << opt_.mode
                   << " replay_checked=" << !opt_.replay.empty()
                   << " different_batches=" << different_ << " late_inputs=" << late_inputs_

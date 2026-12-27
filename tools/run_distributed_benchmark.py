@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 
+from baseline import SNAPSHOT_FORMATS
 from host_study import merge
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -140,17 +141,17 @@ touch .built
         return int(subprocess.check_output(["ssh", *self.options, self.target, cmd],
                                            text=True, timeout=40))
 
-    def capture(self, server, role, workers, workload, label, tuning=None):
+    def capture(self, server, role, workers, workload, label, tuning=None, options=()):
         limit = time_limit(workload)
         # Write straight into the series folder so a killed run leaves its evidence.
         # timeout signals the whole process group, including the running trial.
         args = shlex.join(["timeout", "-k", "10", str(limit),
                            "python3", "-B", "tools/host_study.py", "capture", "--build", "build",
                            "--server", server, "--role", str(role), "--workers", str(workers),
-                           "--out", f"{label}/data", *trial_flags(workload)])
-        # Only the server is tuned, and only for this series.
-        tune = "" if role or not tuning else """
-previous=$(sysctl net.core.rmem_default net.core.wmem_default | tr -d ' ')
+                           "--out", f"{label}/data", *trial_flags(workload), *options])
+        # Socket buffer settings apply to this host and only for this series.
+        tune = "" if not tuning else f"""
+previous=$(sysctl {' '.join(tuning)} | tr -d ' ')
 trap 'sudo -n sysctl -qw $previous' EXIT
 """ + "\n".join(f"sudo -n sysctl -qw {key}={value}" for key, value in tuning.items())
         cmd = f"""set -e
@@ -182,8 +183,12 @@ exit "$code"
                        check=True, timeout=300)
 
 
-def series(hosts, server, workers, workload, out, name, run_id, tuning=None):
+def series(hosts, server, workers, workload, out, name, run_id, tuning=None, options=(),
+           worker_tuning=None):
     roles = range(workers + 1)
+    # Four workers share the two worker machines, two processes on each. Interface and
+    # host counters then cover both processes, so do not add them up.
+    place = [hosts[0 if not i else 1 + (i - 1) % 2] for i in roles]
     # A guest shutdown in the middle of a series would look like a game failure.
     needed = time_limit(workload) + 120
     left = min(host.remaining() for host in hosts)
@@ -192,15 +197,18 @@ def series(hosts, server, workers, workload, out, name, run_id, tuning=None):
     folder = out / name
     folder.mkdir()
     label = f"{run_id}-{name}"
+    labels = [label if i <= 2 else f"{label}-p{i}" for i in roles]
     print(f"Starting {name}", flush=True)
     with ThreadPoolExecutor(max_workers=len(roles)) as pool:
         # Keep management transfers outside every machine's measurement interval.
-        runs = [pool.submit(hosts[i].capture, server, i, workers, workload, label, tuning)
+        runs = [pool.submit(place[i].capture, server, i, workers, workload, labels[i],
+                            worker_tuning if i else tuning,
+                            options)
                 for i in roles]
         codes = [run.result() for run in runs]
         (folder / "exits.json").write_text(json.dumps(codes))
         dirs = [folder / f"role-{i}" for i in roles]
-        list(pool.map(lambda i: hosts[i].collect(label, dirs[i]), roles))
+        list(pool.map(lambda i: place[i].collect(labels[i], dirs[i]), roles))
     # A failed trial still has useful traces. Score it and render the report.
     archive = folder / "results.jsonl"
     passed = merge([d / "data" for d in dirs], archive)
@@ -237,9 +245,18 @@ def run(args):
     work, run_id = f"study-{digest[:16]}", secrets.token_hex(4)
     tuning = {f"net.core.{key}_default": value for key, value in (
         ("rmem", args.server_receive_default), ("wmem", args.server_send_default)) if value}
+    worker_tuning = ({"net.core.rmem_default": args.worker_receive_default}
+                     if args.worker_receive_default else {})
+    options = []
+    if args.receive_bytes:
+        # Linux caps the request at rmem_max. Raise it on the server for each series.
+        tuning["net.core.rmem_max"] = args.receive_bytes
+        options = ["--receive-bytes", str(args.receive_bytes), "--send-batch", str(args.send_batch),
+                   "--drain-limit", str(args.drain_limit), "--snapshot-format", args.snapshot_format]
     manifest = dict(lab=lab, head=head, sha256=digest, work=work, run_id=run_id,
                     workload=workload, isolate=args.isolate,
-                    server_tuning=tuning)
+                    server_tuning=tuning, server_options=options,
+                    worker_tuning=worker_tuning)
     (args.out / "lab.json").write_text(json.dumps(manifest, indent=2))
     known = args.out / "known_hosts"
     print(f"Waiting for EC2 bootstrap before sending headless sources at {head}", flush=True)
@@ -249,7 +266,8 @@ def run(args):
         hosts = [Host(h["public_ip"], args.key, known, work) for h in lab["hosts"]]
         list(pool.map(lambda h: h.build(archive), hosts))
     server = lab["hosts"][0]["private_ip"]
-    results = [series(hosts, server, workers, trials, args.out, name, run_id, tuning)
+    results = [series(hosts, server, workers, trials, args.out, name, run_id, tuning,
+                      options, worker_tuning)
                for name, workers, trials in schedule(workload, args.isolate)]
     return all(results)
 
@@ -262,7 +280,8 @@ def main():
     parser.add_argument("--smoke", action="store_true",
                         help="short 8-player connectivity check, ignores the workload options")
     parser.add_argument("--players", nargs="+", type=int, default=STUDY["players"])
-    parser.add_argument("--workers", nargs="+", type=int, choices=(1, 2), default=STUDY["workers"])
+    parser.add_argument("--workers", nargs="+", type=int, choices=(1, 2, 4), default=STUDY["workers"],
+                        help="client processes, four means two per worker machine")
     parser.add_argument("--ticks", type=int, default=STUDY["ticks"], help="measured ticks")
     parser.add_argument("--warmup", type=int, default=STUDY["warmup"])
     parser.add_argument("--repeats", type=int, default=STUDY["repeats"])
@@ -272,15 +291,29 @@ def main():
                         help="separate experiment: net.core.rmem_default on the server only")
     parser.add_argument("--server-send-default", type=int, metavar="BYTES",
                         help="separate experiment: net.core.wmem_default on the server only")
+    parser.add_argument("--worker-receive-default", type=int, metavar="BYTES",
+                        help="separate experiment: net.core.rmem_default on the workers only")
+    parser.add_argument("--receive-bytes", type=int, default=0,
+                        help="server receive buffer request, enables the three options below")
+    parser.add_argument("--send-batch", type=int, default=1)
+    parser.add_argument("--drain-limit", type=int, default=0)
+    parser.add_argument("--snapshot-format", choices=SNAPSHOT_FORMATS, default="full32")
     args = parser.parse_args()
+    if ((args.receive_bytes and args.receive_bytes < 4096) or not 1 <= args.send_batch <= 64 or
+            not 0 <= args.drain_limit <= 256 or (not args.receive_bytes and (
+                args.send_batch != 1 or args.drain_limit or args.snapshot_format != "full32"))):
+        parser.error("server options require --receive-bytes, sends of 1 to 64 and 0 to 256 reads")
     if not args.key.is_file() or args.out.exists():
         parser.error("provide an existing key and a new output directory")
     if (min(args.players) < 2 or max(args.players) > 8192 or args.warmup < 0 or
             min(args.ticks, args.repeats) < 1 or len(set(args.players)) != len(args.players) or
             len(set(args.workers)) != len(args.workers) or
             any(size is not None and size < 4096
-                for size in (args.server_receive_default, args.server_send_default))):
+                for size in (args.server_receive_default, args.server_send_default,
+                             args.worker_receive_default))):
         parser.error("invalid roster, worker list, duration or buffer size")
+    if args.worker_receive_default and 4 in args.workers:
+        parser.error("processes sharing a machine cannot tune and restore its buffers separately")
     try:
         return 0 if run(args) else 1
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:

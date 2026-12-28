@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <cstdlib>
 #include <filesystem>
 #include <numbers>
 
@@ -15,8 +16,13 @@ Overlay::Overlay(Engine& app) {
     auto& io         = ImGui::GetIO();
     io.IniFilename   = nullptr;
     io.LogFilename   = nullptr;
-    const char* font = "/System/Library/Fonts/Supplemental/Arial.ttf";
-    if (std::filesystem::exists(font)) io.Fonts->AddFontFromFileTTF(font, 16);
+#ifdef _WIN32
+    const auto* root = std::getenv("SystemRoot");
+    const auto font = std::filesystem::path(root ? root : "C:/Windows") / "Fonts/arial.ttf";
+#else
+    const std::filesystem::path font = "/System/Library/Fonts/Supplemental/Arial.ttf";
+#endif
+    if (std::filesystem::exists(font)) io.Fonts->AddFontFromFileTTF(font.string().c_str(), 16);
     renderer_ = std::make_unique<OverlayRenderer>(app, context_.get());
 }
 Overlay::~Overlay() = default;

@@ -55,7 +55,7 @@ int main(int argc, char** argv) {
             std::cout << "Variant: " << name << '\n';
             auto draw = [&](float) { return app.render(camera, objects, {}, settings); };
             if (benchmark::run(app, true, objects.size(), draw)) return 1;
-            if (!app.render(camera, objects, {}, settings, path.c_str())) return 1;
+            if (!app.render(camera, objects, {}, settings, path.generic_string().c_str())) return 1;
         }
         return 0;
     }

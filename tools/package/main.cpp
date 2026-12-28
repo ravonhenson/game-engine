@@ -79,7 +79,7 @@ int main(int argc, char** argv) try {
         copy_assets(project.root, dest);
         copy_scenes(project, dest);
         export_shaders(project.root, dest);
-        fs::copy_file(PLAYER, dest / "player");
+        fs::copy_file(PLAYER, dest / fs::path(PLAYER).filename());
     } catch (...) {
         std::error_code ec;
         fs::remove_all(dest, ec);

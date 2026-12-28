@@ -26,6 +26,7 @@ engine_compile_shaders(shaders "${shader_output}"
 
 add_library(engine STATIC
     engine.cpp
+    package.cpp
     vulkan/asset_cache.cpp
     vulkan/context.cpp
     vulkan/environment.cpp

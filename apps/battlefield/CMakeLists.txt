@@ -12,7 +12,7 @@ if(TARGET siege_session)
     target_link_libraries(battlefield_feed PUBLIC battlefield_playback siege_session)
 endif()
 
-if(TARGET engine)
+if(TARGET engine AND TARGET battlefield_feed)
     set(live_dir "${CMAKE_CURRENT_BINARY_DIR}/shaders")
     engine_compile_shaders(battlefield_shaders "${live_dir}"
         shaders/live.frag shaders/dusk.frag shaders/dusk_resolve.frag)

@@ -114,7 +114,11 @@ std::string read_file(const fs::path& path) {
 void create_file(const fs::path& path, const std::string& data) {
     check(data.size() <= max_file, "File exceeds 8 MiB");
     // Exclusive creation also protects against case-insensitive aliases and dangling symlinks.
+#ifdef _WIN32
+    auto* file = _wfopen(path.c_str(), L"wbx");
+#else
     auto* file = std::fopen(path.c_str(), "wbx");
+#endif
     if (!file) {
         if (errno == EEXIST)
             throw Error(path.filename().string() + " already exists. Choose another name.");

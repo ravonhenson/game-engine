@@ -47,7 +47,7 @@ int main(int argc, char** argv) try {
     register_game(schema);
     PlaySession game(schema, decode(read_file(p.scene), schema));
     Engine app;
-    if (!app.open(1280, 780, p.name.c_str(), {}, (p.root / "assets").c_str())) return 1;
+    if (!app.open(1280, 780, p.name.c_str(), {}, (p.root / "assets").generic_string().c_str())) return 1;
     if (preview) {
         const auto output = argv[argc - 1];
         if (fs::path(output).extension() != ".png" || fs::exists(output))

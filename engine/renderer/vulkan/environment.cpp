@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <bit>
 #include <numbers>
+#ifdef _MSC_VER
+#include <DirectXPackedVector.h>
+#endif
 
 #include "engine/math.h"
 
@@ -62,7 +65,11 @@ std::vector<uint16_t> bake_environment() {
                     }
                 }
                 for (float channel : {sum.x / weight, sum.y / weight, sum.z / weight, 1.f})
+#ifdef _MSC_VER
+                    pixels.push_back(DirectX::PackedVector::XMConvertFloatToHalf(channel));
+#else
                     pixels.push_back(std::bit_cast<uint16_t>(static_cast<_Float16>(channel)));
+#endif
             }
     }
     return pixels;

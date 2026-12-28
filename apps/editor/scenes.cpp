@@ -152,7 +152,7 @@ void Workspace::scenes_panel() {
             auto display       = file;
             if (*file.begin() == "scenes") display = file.lexically_relative("scenes");
             display.replace_extension();
-            ImGui::PushID(file.c_str());
+            ImGui::PushID(file.generic_string().c_str());
             const auto row    = ImGui::GetCursorScreenPos();
             const float width = ImGui::GetContentRegionAvail().x - 28;
             if (ImGui::Selectable("##switch", current, 0, {width, 27}) && !current)
@@ -161,13 +161,13 @@ void Workspace::scenes_panel() {
                 ImGui::SetScrollHereY(.5f);
                 reveal_scene_ = false;
             }
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", file.c_str());
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", file.generic_string().c_str());
             auto* list       = ImGui::GetWindowDrawList();
             const auto color = ImGui::GetColorU32(current ? accent : paper);
             list->AddRect({row.x + 8, row.y + 8}, {row.x + 21, row.y + 19}, color, 2, 0, 1.3f);
             list->AddLine({row.x + 8, row.y + 11}, {row.x + 21, row.y + 11}, color);
             list->PushClipRect({row.x, row.y}, {row.x + width - 3, row.y + 27}, true);
-            list->AddText({row.x + 29, row.y + 6}, color, display.c_str());
+            list->AddText({row.x + 29, row.y + 6}, color, display.generic_string().c_str());
             list->PopClipRect();
             ImGui::SameLine();
             if (ImGui::InvisibleButton("##startup", {28, 27}) && !startup) {

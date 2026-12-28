@@ -101,6 +101,7 @@ public:
 
 private:
     struct FreeChunk {
+        std::size_t alignment;
         void operator()(std::byte* data) const noexcept;
     };
     struct Table {

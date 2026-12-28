@@ -94,7 +94,15 @@ int main() try {
     fs::create_directories(p.root / "scenes/maps");
     save_file(p.root / "scenes/maps/Keep.scene", main);
     save_file(tmp.root / "outside.scene", main);
-    fs::create_symlink(tmp.root / "outside.scene", p.root / "scenes/link.scene");
+    std::error_code link_error;
+    fs::create_symlink(tmp.root / "outside.scene", p.root / "scenes/link.scene", link_error);
+#ifdef _WIN32
+    // ERROR_PRIVILEGE_NOT_HELD on systems without Developer Mode or link privileges.
+    if (link_error.value() == 1314)
+        std::cerr << "Skipping symbolic link cases: " << link_error.message() << '\n';
+    else
+#endif
+    if (link_error) throw std::system_error(link_error);
     for (auto path : {"scenes/link.scene", "../outside.scene", "project.toml",
                       "scenes/Broken.scene", "/outside.scene"}) {
         reject([&] { doc.set_start_scene(path); });
@@ -108,8 +116,12 @@ int main() try {
     require(encode(doc.scene(), schema) == main && open(p.root).scene == blank, "starter creation");
     doc.open_scene("scenes/maps/Keep.scene");
     require(doc.path() == p.root / "scenes/maps/Keep.scene", "nested path");
-    fs::create_symlink("main.scene", p.root / "scenes/Intro.scene");
-    save_file(manifest, prefix + "\"scenes/Intro.scene\"\r\n");
+    if (!link_error) {
+        fs::create_symlink("main.scene", p.root / "scenes/Intro.scene");
+        save_file(manifest, prefix + "\"scenes/Intro.scene\"\r\n");
+    } else {
+        save_file(manifest, prefix + "\"scenes/main.scene\"\r\n");
+    }
     auto alias = open(p.root);
     require(alias.scene == p.scene, "linked startup scene");
     alias.set_start_scene("scenes/Third.scene", schema);
@@ -117,6 +129,7 @@ int main() try {
     fs::rename(alias.scene, p.root / "scenes/Renamed.scene");
     alias.set_start_scene("scenes/Renamed.scene", schema);
     require(open(p.root).scene == p.root / "scenes/Renamed.scene", "recover a moved startup scene");
+    if (link_error) return 0;
     const auto missing = tmp.root / "not-created.scene";
     fs::create_symlink(missing, p.root / "scenes/Taken.scene");
     reject([&] { doc.create_scene("Taken", SceneTemplate::blank); });

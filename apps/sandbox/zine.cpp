@@ -84,7 +84,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 12; ++i) {
             const auto path =
                 std::filesystem::path(argv[2]) / ("frame-" + std::to_string(i) + ".png");
-            if (!draw(i / 12.f, path.c_str())) return 1;
+            if (!draw(i / 12.f, path.generic_string().c_str())) return 1;
         }
         return 0;
     }

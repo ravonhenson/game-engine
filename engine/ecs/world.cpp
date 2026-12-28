@@ -1,12 +1,11 @@
 #include "engine/world.h"
 
-#include <cstdlib>
 #include <cstring>
 #include <new>
 
 namespace engine {
 void World::FreeChunk::operator()(std::byte* data) const noexcept {
-    std::free(data);
+    ::operator delete(data, std::align_val_t{alignment});
 }
 
 bool World::Table::match(std::span<const ComponentId> ids, std::span<std::size_t> offsets) const {
@@ -27,8 +26,8 @@ std::size_t World::Table::append() {
     if (count == layout.capacity * chunks.size()) {
         const auto alignment = std::max<std::size_t>(64, layout.alignment);
         std::unique_ptr<std::byte, FreeChunk> chunk(
-            static_cast<std::byte*>(std::aligned_alloc(alignment, ChunkLayout::bytes)));
-        if (!chunk) throw std::bad_alloc();
+            static_cast<std::byte*>(::operator new(ChunkLayout::bytes, std::align_val_t{alignment})),
+            FreeChunk{alignment});
         chunks.push_back(std::move(chunk));
     }
     return count++;

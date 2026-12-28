@@ -1,9 +1,12 @@
 #include "surface.h"
 
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 #include <cerrno>
 #include <iostream>
+#include <random>
 #include <sstream>
 #include <system_error>
 #include <utility>
@@ -49,10 +52,18 @@ void collect(const fs::path& path, std::map<fs::path, std::string>& files) {
 struct Surface::Output {
     fs::path dir;
     Output() {
+#ifdef _WIN32
+        std::random_device random;
+        do {
+            dir = fs::temp_directory_path() / ("editor-shader-" + std::to_string(random()) + "-" +
+                                               std::to_string(random()));
+        } while (!fs::create_directory(dir));
+#else
         auto pattern = (fs::temp_directory_path() / "editor-shader-XXXXXX").string();
         if (!mkdtemp(pattern.data()))
             throw std::system_error(errno, std::generic_category(), "Creating shader directory");
         dir = pattern;
+#endif
     }
     ~Output() {
         std::error_code ec;
@@ -93,7 +104,7 @@ bool Surface::poll() {
         return true;
     } catch (const std::exception& e) {
         std::string message = e.what();
-        const auto prefix   = source_.parent_path().string() + "/";
+        const auto prefix   = source_.parent_path().generic_string() + "/";
         if (message.starts_with(prefix)) message.erase(0, prefix.size());
         while (!message.empty() && message.back() == '\n')
             message.pop_back();

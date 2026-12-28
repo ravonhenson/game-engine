@@ -46,7 +46,7 @@ int main(int argc, char** argv) {
             auto draw = [&](float) { return app.render(camera, scene, {}, settings); };
             if (benchmark::run(app, true, scene.size(), draw)) return 1;
             const auto path = std::filesystem::path(argv[2]) / (std::string(name) + ".png");
-            if (!app.render(camera, scene, {}, settings, path.c_str())) return 1;
+            if (!app.render(camera, scene, {}, settings, path.generic_string().c_str())) return 1;
         }
         return 0;
     }

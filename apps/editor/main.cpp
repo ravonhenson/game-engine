@@ -28,7 +28,7 @@ std::unique_ptr<Document> edit(const Schema& schema, Document& document, const c
     const auto& p = document.project();
     Engine app;
     auto title = p.name + "   /   Scene Editor";
-    if (!app.open(1280, 780, title.c_str(), {}, (p.root / "assets").c_str()))
+    if (!app.open(1280, 780, title.c_str(), {}, (p.root / "assets").generic_string().c_str()))
         throw std::runtime_error("Unable to open editor");
     app.minimum_size(900, 560);
     editor::Workspace workspace(app, schema, document);

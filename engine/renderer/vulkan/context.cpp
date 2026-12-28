@@ -4,7 +4,6 @@
 #include <array>
 #include <format>
 #include <iostream>
-#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -59,7 +58,11 @@ VkResult Context::createInstance() {
     std::vector<const char*> extensions(platformExtensions.begin(), platformExtensions.end());
 
     extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+    VkInstanceCreateFlags flags = 0;
+#ifdef __APPLE__
     extensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+    flags = VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+#endif
 
     const std::array layers = {"VK_LAYER_KHRONOS_validation"};
 
@@ -79,7 +82,7 @@ VkResult Context::createInstance() {
     const VkInstanceCreateInfo createInfo{
         .sType                   = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
         .pNext                   = &debugInfo,
-        .flags                   = VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR,
+        .flags                   = flags,
         .pApplicationInfo        = &appInfo,
         .enabledLayerCount       = static_cast<uint32_t>(layers.size()),
         .ppEnabledLayerNames     = layers.data(),
@@ -108,34 +111,42 @@ VkResult Context::pickPhysicalDevice(bool scene, engine::profile::RendererStats&
         };
         vkGetPhysicalDeviceProperties2(candidate, &properties);
 
-        if (driver.driverID == VK_DRIVER_ID_MOLTENVK) {
-            physicalDevice            = candidate;
+        if (properties.properties.apiVersion < VK_API_VERSION_1_3) continue;
+        VkPhysicalDeviceVulkan13Features features13{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+        };
+        VkPhysicalDeviceFeatures2 features{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            .pNext = &features13,
+        };
+        vkGetPhysicalDeviceFeatures2(candidate, &features);
+        if (!features13.synchronization2 || !features13.dynamicRendering) continue;
+
+        std::vector<VkExtensionProperties> available;
+        VK_TRY(enumerate(available, vkEnumerateDeviceExtensionProperties, candidate, nullptr));
+        if (!std::ranges::any_of(available, [](const auto& e) {
+                return std::string_view(e.extensionName) == VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+            })) continue;
+
+        uint32_t count = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(candidate, &count, nullptr);
+        std::vector<VkQueueFamilyProperties> families(count);
+        vkGetPhysicalDeviceQueueFamilyProperties(candidate, &count, families.data());
+        for (uint32_t i = 0; i < families.size(); ++i) {
+            VkBool32 canPresent = VK_FALSE;
+            VK_TRY(vkGetPhysicalDeviceSurfaceSupportKHR(candidate, i, surface, &canPresent));
+            if (!canPresent || !(families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) ||
+                (scene && !(families[i].queueFlags & VK_QUEUE_COMPUTE_BIT))) continue;
+            physicalDevice = candidate;
+            queueFamily = i;
+            stats.timestamp_bits = families[i].timestampValidBits;
             stats.timestamp_period_ns = properties.properties.limits.timestampPeriod;
             std::cout << std::format("GPU: {} ({} {})\n", properties.properties.deviceName,
                                      driver.driverName, driver.driverInfo);
-            break;
+            return VK_SUCCESS;
         }
     }
-    if (physicalDevice == VK_NULL_HANDLE) return VK_ERROR_INITIALIZATION_FAILED;
-
-    uint32_t count = 0;
-    vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &count, nullptr);
-    std::vector<VkQueueFamilyProperties> families(count);
-    vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &count, families.data());
-    std::optional<uint32_t> found;
-    for (uint32_t i = 0; i < families.size(); ++i) {
-        VkBool32 canPresent = VK_FALSE;
-        VK_TRY(vkGetPhysicalDeviceSurfaceSupportKHR(physicalDevice, i, surface, &canPresent));
-        if ((families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && canPresent &&
-            (!scene || (families[i].queueFlags & VK_QUEUE_COMPUTE_BIT))) {
-            found = i;
-            break;
-        }
-    }
-    if (!found) return VK_ERROR_INITIALIZATION_FAILED;
-    queueFamily          = *found;
-    stats.timestamp_bits = families[queueFamily].timestampValidBits;
-    return VK_SUCCESS;
+    return VK_ERROR_INITIALIZATION_FAILED;
 }
 VkResult Context::createLogicalDevice() {
     std::vector<const char*> extensions = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};

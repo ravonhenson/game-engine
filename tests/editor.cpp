@@ -50,7 +50,7 @@ int main() try {
         project_view::camera_pose(project_view::home, Hierarchy(stage).at(rig_id).inverse);
     verify_camera("align parented camera");
     Engine app;
-    require(app.open(1280, 780, "Scene editor test", {}, (project.root / "assets").c_str()),
+    require(app.open(1280, 780, "Scene editor test", {}, (project.root / "assets").generic_string().c_str()),
             "open editor");
     editor::Workspace editor(app, schema, doc);
     Input input;
@@ -250,7 +250,7 @@ void main() { pixel = vec4(tint, 1.); }
     // Freeze time and hide the overlay so only the shader can change the PNG.
     auto capture = [&] {
         auto path = project.root / "frame.png";
-        require(editor.frame(input, 17ms, false, path.c_str()) == editor::Next::frame,
+        require(editor.frame(input, 17ms, false, path.generic_string().c_str()) == editor::Next::frame,
                 "capture game camera");
         input.begin_frame();
         return read_file(path);

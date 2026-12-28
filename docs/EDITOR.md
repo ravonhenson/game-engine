@@ -18,7 +18,7 @@ Use `./build/editor "$game"` to reopen it. Creation requires a new or empty fold
 1. Choose **Add entity → Sphere**, then drag its green Y handle. Change **Color**, **Metallic** and **Roughness** in the inspector. Select **Sun** and drag **Intensity** to see how it affects both objects.
 2. Select the cube and press **Play**. Drag **Spin → Speed**, press **Pause**, change the material, then press **Step** to advance one tick. **Scene view** lets you fly around the running game. **Game** returns to its camera.
 3. Press **Stop** to return to the authored scene. Runtime changes are temporary. Make the edits you want to keep in edit mode and press **⌘S**.
-4. Open `scenes/main.scene` in Zed. Change the cube's `Speed = 45` to `Speed = -90` and save. Watch it reverse during Play. Try an out-of-range speed and fix it. The status bar reports the error and the last valid scene stays visible.
+4. Open `scenes/main.scene` in your text editor. Change the cube's `Speed = 45` to `Speed = -90` and save. Watch it reverse during Play. Try an out-of-range speed and fix it. The status bar reports the error and the last valid scene stays visible.
 
 | Control | Action |
 | --- | --- |

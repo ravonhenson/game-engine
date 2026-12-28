@@ -213,8 +213,6 @@ The [scene editor](docs/EDITOR.md) uses a project folder, a versioned start scen
 
 **Further authoring tools**
 
-The [parallel work plan](docs/PARALLEL_WORK.md) records how the editor, export, physics and animation changes were split and tested together.
-
 - [x] Add [parent and child transforms](docs/EDITOR.md#assemble-objects), configurable snapping and triangle picking for imported meshes. Verify the [hierarchy](tests/hierarchy.cpp), [ray hits](tests/picking.cpp) and [desktop controls](tests/editor.cpp).
 - [x] [Create, copy and switch scenes](docs/EDITOR.md#work-with-scenes) within one project and choose its startup scene. Verify [file handling](tests/scenes.cpp) and [editor interactions](tests/editor.cpp).
 - [x] [Hot reload the project surface shader](docs/EDITOR.md#edit-a-surface-shader-during-play) and its includes. Report compile errors and keep the last working pipeline.

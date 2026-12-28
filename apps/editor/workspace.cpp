@@ -12,9 +12,13 @@ namespace fs = std::filesystem;
 using namespace ui;
 
 Workspace::Workspace(Engine& app, const Schema& schema, Document& doc)
-    : schema_(schema), doc_(doc), view_(app), overlay_(app) {
+    : schema_(schema),
+      doc_(doc),
+      view_(app),
+      overlay_(app),
+      viewport_(doc.project().root / "assets") {
     theme();
-    viewport_.eye = project_view::home;
+    viewport_.eye = project_view::scene_camera(scene(), Hierarchy(scene()));
     if (!scene().objects.empty()) viewport_.selected = scene().objects.back().id;
     notice_ = "Watching scene and assets";
 }
@@ -47,6 +51,7 @@ void Workspace::add(const std::string& kind, int shape) {
         object.pose().position    = {0, .5f, 0};
         for (const auto& prior : scene().objects) {
             if (prior.id == object.id) break;
+            if (prior.parent) continue;
             if (std::abs(prior.pose().position.x - object.pose().position.x) < .9f &&
                 std::abs(prior.pose().position.z) < .9f && prior.components.contains("Mesh"))
                 object.pose().position.x += 1.6f;
@@ -55,23 +60,36 @@ void Workspace::add(const std::string& kind, int shape) {
         object.components[kind] = schema_.type(kind).defaults;
         object.pose().position  = {0, 3, 1};
         if (kind == "Sun") object.pose().rotation = {-48, 38, 0};
-        if (kind == "Camera") {
-            object.pose().position = viewport_.eye.position;
-            object.pose().rotation = {viewport_.eye.pitch / project_view::radians,
-                                      std::fmod(viewport_.eye.yaw / project_view::radians, 360.f),
-                                      0};
-        }
+        if (kind == "Camera")
+            object.pose() = project_view::camera_pose(viewport_.eye, affine::identity);
     }
     select(object.id);
 }
-bool Workspace::can_duplicate() const {
-    const auto* object = scene().find(selection());
-    return !play_ && object && std::ranges::none_of(object->components, [&](const auto& item) {
-        return schema_.type(item.first).unique;
+void Workspace::reparent(Id child, Id parent) {
+    if (play_) return;
+    action([&] {
+        doc_.commit();
+        try {
+            doc_.edit().reparent(child, parent, keep_world_);
+            doc_.commit();
+        } catch (...) {
+            doc_.cancel();
+            throw;
+        }
+        collapsed_.erase(parent);
+        select(child);
+        notice_ = parent ? "Parent changed" : "Moved to scene root";
     });
 }
+bool Workspace::can_duplicate(const Hierarchy& tree) const {
+    if (play_ || !selection() || !tree.contains(selection())) return false;
+    for (Id id : tree.subtree(selection()))
+        for (const auto& [name, data] : scene().objects[tree.at(id).index].components)
+            if (schema_.type(name).unique) return false;
+    return true;
+}
 void Workspace::duplicate() {
-    if (can_duplicate()) {
+    if (can_duplicate(Hierarchy(scene()))) {
         doc_.commit();
         select(doc_.edit().duplicate(selection()).id);
     }
@@ -104,7 +122,7 @@ void Workspace::stop() {
 void Workspace::save() {
     action([&] {
         doc_.save();
-        notice_ = "Saved " + doc_.project().scene.filename().string();
+        notice_ = "Saved " + doc_.path().filename().string();
     });
 }
 void Workspace::reload() {
@@ -116,6 +134,7 @@ void Workspace::reload() {
 }
 
 void Workspace::scan() {
+    scenes_ = doc_.project().scenes();
     if (doc_.poll()) {
         notice_ = "Scene reloaded from disk";
         if (play_) {
@@ -140,6 +159,7 @@ void Workspace::scan() {
     }
     if (scanned_ && files != assets_) {
         view_.refresh();
+        viewport_.refresh();
         notice_ = "Refreshed project assets";
     }
     scanned_ = true;
@@ -162,7 +182,10 @@ void Workspace::shortcut(const Input& input) {
         else
             select(0);
     }
+    if (!game_view_ && input.pressed(Key::N)) viewport_.snap = !viewport_.snap;
     if (play_) return;
+    if (input.shortcut(Key::N)) new_scene(SceneTemplate::blank);
+    if (input.shifted_shortcut(Key::S)) new_scene(SceneTemplate::copy);
     if (input.shortcut(Key::Z)) doc_.undo();
     if (input.shifted_shortcut(Key::Z)) doc_.redo();
     if (input.shortcut(Key::D)) duplicate();
@@ -183,7 +206,11 @@ Next Workspace::frame(const Input& input, runtime::Elapsed elapsed, bool close_r
     const bool popup  = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
     if (!overlay_.wants_keyboard() && !popup) shortcut(input);
     if (!play_ && !popup && input.shortcut(Key::S)) save();
-    if (close_requested) next_ = Next::close;
+    if (close_requested) {
+        pending_scene_.reset();
+        new_scene_popup_ = false;
+        next_            = Next::close;
+    }
     if ((check_files_ -= dt) <= 0) {
         check_files_ = .25f;
         try {
@@ -195,8 +222,10 @@ Next Workspace::frame(const Input& input, runtime::Elapsed elapsed, bool close_r
     if (!hidden_) {
         header();
         hierarchy();
+        scenes_panel();
         inspect();
     }
+    scene_dialog();
     const bool blocked =
         overlay_.wants_mouse() || popup || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
     if (!game_view_ && !popup && !overlay_.wants_keyboard() && !viewport_.dragging()) {
@@ -214,6 +243,10 @@ Next Workspace::frame(const Input& input, runtime::Elapsed elapsed, bool close_r
     if (!play_ && doc_.editing() && !ImGui::IsAnyItemActive() && !ImGui::IsMouseDown(0))
         action([&] { doc_.commit(); });
     const bool waiting = confirm();
+    if (!waiting && pending_scene_) {
+        change_scene(*pending_scene_, Unsaved::discard);
+        pending_scene_.reset();
+    }
     if (play_) {
         const auto command = single_ ? runtime::Command::single_step
                                      : (clock_.paused() != paused_ ? runtime::Command::toggle_pause
@@ -232,14 +265,15 @@ Next Workspace::frame(const Input& input, runtime::Elapsed elapsed, bool close_r
             game_input_.begin_frame();
         }
     }
+    const Hierarchy tree(scene());
     if (!hidden_) {
-        if (!game_view_) viewport_.draw(scene());
+        if (!game_view_) viewport_.draw(scene(), tree);
         footer();
     }
     ImGui::PopFont();
     overlay_.end();
-    const auto eye = game_view_ ? project_view::scene_camera(scene()) : viewport_.eye;
-    if (!view_.draw(scene(), eye, capture, !game_view_ && !hidden_ && viewport_.guides))
+    const auto eye = game_view_ ? project_view::scene_camera(scene(), tree) : viewport_.eye;
+    if (!view_.draw(scene(), tree, eye, capture, !game_view_ && !hidden_ && viewport_.guides))
         throw std::runtime_error("Cannot render scene");
     if (waiting) return Next::frame;
     return std::exchange(next_, Next::frame);

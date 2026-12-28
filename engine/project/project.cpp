@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <set>
+
+#include "engine/hierarchy.h"
 
 namespace engine::project {
 namespace {
@@ -126,23 +129,11 @@ Object& Scene::add(std::string name) {
     }
     return objects.emplace_back(Object{id, std::move(name), {{"Transform", Pose{}}}});
 }
-Object& Scene::duplicate(Id id) {
-    auto* source = find(id);
-    if (!source) throw std::invalid_argument("No entity to duplicate");
-    Object copy              = *source;
-    auto& object             = add(copy.name.size() <= 122 ? copy.name + " copy" : copy.name);
-    object.components        = std::move(copy.components);
-    object.pose().position.x = std::min(10000.f, object.pose().position.x + 1);
-    return object;
-}
-bool Scene::remove(Id id) {
-    return std::erase_if(objects, [&](const Object& o) { return o.id == id; }) != 0;
-}
 
 PlaySession::PlaySession(const Schema& schema, const Scene& scene)
     : schema_(schema), scene_(scene) {
     for (const auto& object : scene_.objects) {
-        const auto entity = world_.create(Identity{object.id});
+        const auto entity = world_.create(Identity{object.id, object.parent});
         if (object.id >= next_id_ && next_id_) next_id_ = object.id + 1;
         if (!entities_.emplace(object.id, entity).second)
             throw std::invalid_argument("Duplicate entity ID");
@@ -165,7 +156,7 @@ bool PlaySession::patch(const Scene& previous, const Scene& updated) {
     std::map<Id, const Object*> next;
     for (const auto& object : updated.objects) {
         const auto it = prior.find(object.id);
-        if (it == prior.end()) return false;
+        if (it == prior.end() || it->second->parent != object.parent) return false;
         const auto& components = it->second->components;
         if (components.size() != object.components.size()) return false;
         for (const auto& [key, data] : object.components)
@@ -196,6 +187,20 @@ bool PlaySession::patch(const Scene& previous, const Scene& updated) {
 
 void PlaySession::step(const Input& input) {
     schema_.advance(world_, Tick{++tick_, input});
+    // Resolve removals against the previous scene while every object still has its transform.
+    std::set<Id> removed;
+    for (const auto& object : scene_.objects)
+        if (!world_.get<Pose>(entities_.at(object.id))) removed.insert(object.id);
+    if (!removed.empty()) {
+        const Hierarchy tree(scene_);
+        for (auto id : tree.subtree(0)) {
+            if (!id || !removed.contains(tree.at(id).parent)) continue;
+            removed.insert(id);
+            const auto entity = entities_.at(id);
+            if (world_.alive(entity)) world_.destroy(entity);
+        }
+    }
+
     // A gameplay system can create a visible entity with ordinary ECS components.
     // Reserve Identity for the bridge so runtime IDs never replace authored IDs.
     world_.each<const Pose>([&](Entity entity, const Pose&) {
@@ -213,7 +218,7 @@ void PlaySession::step(const Input& input) {
     });
     std::erase_if(scene_.objects, [&](Object& object) {
         const auto entity = entities_.at(object.id);
-        if (!world_.get<Pose>(entity)) {
+        if (removed.contains(object.id)) {
             entities_.erase(object.id);
             return true;
         }

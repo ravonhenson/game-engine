@@ -27,9 +27,7 @@ struct Player {
         keys.begin_frame();
     }
     runtime::Result present(const runtime::Frame&) {
-        return view.draw(game.scene(), project_view::scene_camera(game.scene()))
-                   ? runtime::Result::next
-                   : runtime::Result::failed;
+        return view.play(game.scene()) ? runtime::Result::next : runtime::Result::failed;
     }
 };
 }  // namespace
@@ -49,10 +47,7 @@ int main(int argc, char** argv) try {
             throw std::invalid_argument("Choose a new .png file");
         for (int i = 0; i < 60; ++i)
             game.step();
-        return project_view::View(app).draw(game.scene(), project_view::scene_camera(game.scene()),
-                                            argv[3])
-                   ? 0
-                   : 1;
+        return project_view::View(app).play(game.scene(), argv[3]) ? 0 : 1;
     }
     auto result = runtime::run({60, 4}, [&] { return Player{app, game}; });
     return result == runtime::Result::failed ? 1 : 0;

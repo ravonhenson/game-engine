@@ -1,6 +1,8 @@
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <cstdio>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -9,7 +11,7 @@
 #include <sstream>
 #include <system_error>
 
-#include "engine/project.h"
+#include "engine/hierarchy.h"
 
 namespace engine::project {
 namespace fs = std::filesystem;
@@ -44,15 +46,18 @@ template <class Fn>
 void lines(const std::string& text, Fn parse) {
     check(text.size() <= max_file && text.find('\0') == std::string::npos, "Invalid file or size");
     std::istringstream input(text);
-    unsigned number = 0;
+    unsigned number    = 0;
+    std::size_t offset = 0;
     for (std::string line; std::getline(input, line);) {
         ++number;
+        const auto start = offset;
+        offset += line.size() + 1;
         std::istringstream row(line);
         row.imbue(std::locale::classic());
         std::string key;
         if (!(row >> key) || key.starts_with('#')) continue;
         try {
-            parse(key, row);
+            parse(key, row, start);
             end_line(row);
         } catch (const Error& e) {
             throw Error("Line " + std::to_string(number) + " (" + key + ") " + e.what());
@@ -106,6 +111,23 @@ std::string read_file(const fs::path& path) {
     return text;
 }
 
+void create_file(const fs::path& path, const std::string& data) {
+    check(data.size() <= max_file, "File exceeds 8 MiB");
+    // Exclusive creation also protects against case-insensitive aliases and dangling symlinks.
+    auto* file = std::fopen(path.c_str(), "wbx");
+    if (!file) {
+        if (errno == EEXIST)
+            throw Error(path.filename().string() + " already exists. Choose another name.");
+        throw Error("Cannot create " + path.string());
+    }
+    const auto written = std::fwrite(data.data(), 1, data.size(), file);
+    if (std::fclose(file) != 0 || written != data.size()) {
+        std::error_code ec;
+        fs::remove(path, ec);
+        throw Error("Could not write " + path.string());
+    }
+}
+
 void save_file(const fs::path& path, const std::string& data) {
     check(data.size() <= max_file, "File exceeds 8 MiB");
     auto temp = path;
@@ -127,15 +149,19 @@ void save_file(const fs::path& path, const std::string& data) {
 std::string encode(const Scene& scene, const Schema& schema) {
     std::ostringstream out;
     out.imbue(std::locale::classic());
+    const bool nested =
+        std::ranges::any_of(scene.objects, [](const Object& o) { return o.parent != 0; });
     out << std::setprecision(std::numeric_limits<float>::max_digits10) << std::boolalpha
-        << "scene 1\n";
+        << (nested ? "scene 2\n" : "scene 1\n");
     std::set<Id> ids;
     std::set<std::string> unique;
     for (const auto& object : scene.objects) {
         check(object.id && ids.insert(object.id).second, "Missing or duplicate entity ID");
         check_name(object.name);
         check(object.components.contains("Transform"), "Entity missing Transform");
-        out << "\nentity " << object.id << ' ' << std::quoted(object.name) << '\n';
+        out << "\nentity " << object.id << ' ' << std::quoted(object.name);
+        if (object.parent) out << " parent " << object.parent;
+        out << '\n';
         for (const auto& [name, data] : object.components) {
             const Type& type = schema.type(name);
             check(!type.unique || unique.insert(name).second, "Only one " + name + " is allowed");
@@ -150,6 +176,7 @@ std::string encode(const Scene& scene, const Schema& schema) {
             }
         }
     }
+    if (nested) (void)Hierarchy(scene);
     out << "\nend\n";
     return out.str();
 }
@@ -161,13 +188,13 @@ Scene decode(const std::string& text, const Schema& schema) {
     std::set<std::string> assigned;
     const Type* type    = nullptr;
     std::any* component = nullptr;
-    bool header = false, done = false;
-    lines(text, [&](const std::string& key, std::istream& row) {
+    int version         = 0;
+    bool done           = false;
+    lines(text, [&](const std::string& key, std::istream& row, std::size_t) {
         check(!done, "Unexpected content after end");
-        if (!header) {
-            int version;
-            check(key == "scene" && bool(row >> version) && version == 1, "Expected scene 1");
-            header = true;
+        if (!version) {
+            check(key == "scene" && bool(row >> version) && (version == 1 || version == 2),
+                  "Expected scene 1 or 2");
         } else if (key == "entity" || key == "end") {
             if (!scene.objects.empty())
                 check(scene.objects.back().components.contains("Transform"),
@@ -181,6 +208,14 @@ Scene decode(const std::string& text, const Schema& schema) {
                       ids.insert(Id(id)).second,
                   "Invalid or duplicate entity ID");
             scene.objects.push_back({Id(id), quoted_text(row), {}});
+            if (version == 2 && !(row >> std::ws).eof()) {
+                std::string tag;
+                std::int64_t parent;
+                check(bool(row >> tag >> parent) && tag == "parent" && parent > 0 &&
+                          parent <= std::numeric_limits<Id>::max(),
+                      "Expected parent and a positive entity ID");
+                scene.objects.back().parent = Id(parent);
+            }
             type = nullptr;
         } else if (key.starts_with('[') && key.ends_with(']')) {
             check(!scene.objects.empty(), "Component outside entity");
@@ -205,17 +240,17 @@ Scene decode(const std::string& text, const Schema& schema) {
         }
     });
     check(done, "Incomplete scene. Expected end on its own line.");
+    if (version == 2) (void)Hierarchy(scene);
     return scene;
 }
 
-Project open(const fs::path& path) {
-    const auto folder = fs::canonical(path);
+namespace {
+Project manifest(const fs::path& root, const std::string& text,
+                 std::size_t* startup_line = nullptr) {
     Project p;
-    p.root = folder.filename() == "project.toml" && fs::is_regular_file(folder)
-                 ? folder.parent_path()
-                 : folder;
+    p.root = root;
     std::set<std::string> seen;
-    lines(read_file(p.root / "project.toml"), [&](const std::string& key, std::istream& row) {
+    lines(text, [&](const std::string& key, std::istream& row, std::size_t offset) {
         check(seen.insert(key).second, "Duplicate project key");
         assignment(row);
         if (key == "version") {
@@ -223,20 +258,84 @@ Project open(const fs::path& path) {
             check(bool(row >> version) && version == 1, "Unsupported project version");
         } else if (key == "name")
             p.name = quoted_text(row);
-        else if (key == "start_scene")
+        else if (key == "start_scene") {
+            if (startup_line) *startup_line = offset;
             p.scene = quoted_text(row);
-        else
+        } else
             throw Error("Unknown project key");
     });
     check(seen.size() == 3 && p.scene.is_relative() && p.scene.extension() == ".scene",
           "Expected version, name and a relative start_scene ending in .scene");
-    const auto resolved = fs::canonical(p.root / p.scene);
-    const auto relative = resolved.lexically_relative(p.root);
-    check(!relative.empty() && *relative.begin() != ".." && fs::is_regular_file(resolved),
+    return p;
+}
+}  // namespace
+
+fs::path Project::resolve_scene(const fs::path& relative) const {
+    check(relative.is_relative() && relative.extension() == ".scene" &&
+              std::ranges::find(relative, "..") == relative.end(),
+          "Expected a relative .scene path");
+    const auto resolved = fs::canonical(root / relative);
+    const auto local    = resolved.lexically_relative(root);
+    check(!local.empty() && *local.begin() != ".." && fs::is_regular_file(resolved) &&
+              resolved.extension() == ".scene",
           "Scene must be a file inside the project");
-    p.scene = resolved;
+    return resolved;
+}
+
+Project open(const fs::path& path) {
+    const auto folder = fs::canonical(path);
+    const auto root   = folder.filename() == "project.toml" && fs::is_regular_file(folder)
+                            ? folder.parent_path()
+                            : folder;
+    Project p         = manifest(root, read_file(root / "project.toml"));
+    p.scene           = p.resolve_scene(p.scene);
     check(fs::is_directory(p.root / "assets"), "Missing assets folder");
     return p;
+}
+
+std::vector<fs::path> Project::scenes() const {
+    std::vector<fs::path> files;
+    const auto dir = root / "scenes";
+    if (!fs::is_symlink(dir) && fs::is_directory(dir)) {
+        for (const auto& entry :
+             fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied)) {
+            if (entry.path().extension() != ".scene" || entry.is_symlink() ||
+                !entry.is_regular_file())
+                continue;
+            files.push_back(entry.path().lexically_relative(root));
+        }
+    }
+    const auto start = scene.lexically_relative(root);
+    if (std::ranges::find(files, start) == files.end() && fs::is_regular_file(scene))
+        files.push_back(start);
+    std::ranges::sort(files);
+    return files;
+}
+
+void Project::set_start_scene(const fs::path& relative, const Schema& schema) {
+    auto target      = resolve_scene(relative);
+    const auto local = target.lexically_relative(root).generic_string();
+    check_name(local);
+    (void)decode(read_file(target), schema);
+    const auto file     = root / "project.toml";
+    auto text           = read_file(file);
+    std::size_t key     = 0;
+    const auto previous = manifest(root, text, &key);
+    // Match the path resolved at open, even if the startup file has since moved.
+    check(fs::weakly_canonical(root / previous.scene) == scene,
+          "Startup scene changed on disk. Reopen the project before changing it.");
+    if (target == scene) return;
+    // Patch the validated key in place, retaining comments, other settings and line endings.
+    const auto begin = text.find('"', key);
+    const auto end   = text.find_first_of("\r\n", begin);
+    const auto last  = text.rfind('"', end);
+    std::ostringstream value;
+    value << std::quoted(local);
+    text.replace(begin, last - begin + 1, value.str());
+    check(manifest(root, text).scene == target.lexically_relative(root),
+          "Cannot update the startup scene");
+    save_file(file, text);
+    scene = std::move(target);
 }
 
 Scene starter() {

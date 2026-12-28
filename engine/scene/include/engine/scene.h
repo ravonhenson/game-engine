@@ -67,8 +67,11 @@ struct Draw {
     float yaw = 0;
     std::optional<Quaternion> rotation{};  // Full 3D orientation, overrides yaw when supplied.
     bool cast_shadows = true;
+    // A composed hierarchy may include shear that a single orientation and scale cannot express.
+    std::optional<Mat4> world_matrix{};
 
     Mat4 matrix() const {
+        if (world_matrix) return *world_matrix;
         return rotation ? model_matrix({position, *rotation, scale})
                         : model_matrix(position, scale, yaw);
     }

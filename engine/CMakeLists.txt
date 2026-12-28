@@ -20,7 +20,8 @@ target_include_directories(engine_scene INTERFACE scene/include)
 target_link_libraries(engine_scene INTERFACE engine_math)
 
 if(ENGINE_BUILD_PROJECTS)
-    add_library(engine_project STATIC project/project.cpp project/files.cpp project/document.cpp)
+    add_library(engine_project STATIC project/project.cpp project/files.cpp project/document.cpp
+        project/hierarchy.cpp)
     target_include_directories(engine_project PUBLIC project/include)
     target_link_libraries(engine_project PUBLIC engine_math engine_input engine_ecs)
 endif()

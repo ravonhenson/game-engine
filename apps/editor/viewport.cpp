@@ -18,9 +18,6 @@ constexpr ImU32 dark  = IM_COL32(11, 17, 26, 220);
 float distance(ImVec2 a, ImVec2 b) {
     return std::hypot(a.x - b.x, a.y - b.y);
 }
-Mat4 matrix(const Pose& p) {
-    return model_matrix(Transform{p.position, project_view::rotation(p.rotation), p.scale});
-}
 float& channel(Vec3& value, int axis) {
     return axis == 0 ? value.x : axis == 1 ? value.y : value.z;
 }
@@ -31,51 +28,29 @@ float length(const DebugView& view, Vec3 p) {
            (view.size.y * view_focal_length);
 }
 
-// Transform the ray into the same local unit box used by the renderer.
-std::optional<float> hit(const Pose& pose, Vec3 origin, Vec3 direction, bool sphere) {
-    const auto m     = matrix(pose);
-    const Vec3 delta = origin + pose.position * (-1);
-    float lo = view_near, hi = view_far;
-    float a = 0, b = 0, c = -.25f;
-    for (int i : {0, 4, 8}) {
-        const Vec3 axis{m[i], m[i + 1], m[i + 2]};
-        const float k = 1 / dot(axis, axis);
-        const float p = dot(delta, axis) * k, d = dot(direction, axis) * k;
-        if (sphere) {
-            a += d * d;
-            b += p * d;
-            c += p * p;
-            continue;
-        }
-        if (std::abs(d) < 1.e-7f) {
-            if (std::abs(p) > .5f) return {};
-        } else {
-            const float l = (-.5f - p) / d, h = (.5f - p) / d;
-            lo = std::max(lo, std::min(l, h));
-            hi = std::min(hi, std::max(l, h));
-        }
+// Translation follows world axes. For scale and rotation, show the axis of the
+// local parameter that actually changes, including the orientation of its parent.
+std::optional<ImVec2> endpoint(const DebugView& view, const Hierarchy& tree, const Object& object,
+                               Tool tool, int axis) {
+    const auto& world = tree.at(object.id).world;
+    const Vec3 p      = affine::origin(world);
+    Vec3 d            = axes[axis];
+    if (tool == Tool::scale || (tool == Tool::rotate && axis == 0)) d = affine::column(world, axis);
+    if (tool == Tool::rotate && axis > 0) {
+        const float z = object.pose().rotation.z * radians;
+        if (axis == 1) d = {-std::sin(z), std::cos(z), 0};
+        d = affine::vector(tree.at(object.parent).world, d);
     }
-    if (sphere) {
-        const float disc = b * b - a * c;
-        if (disc < 0 || !(a > 0)) return {};
-        lo = std::max(lo, (-b - std::sqrt(disc)) / a);
-        hi = std::min(hi, (-b + std::sqrt(disc)) / a);
-    }
-    if (lo > hi) return {};
-    return lo;
+    return view.project(p + d * (length(view, p) / std::sqrt(dot(d, d))));
 }
-
-std::optional<ImVec2> endpoint(const DebugView& view, Vec3 p, int axis) {
-    return view.project(p + axes[axis] * length(view, p));
-}
-void icon(ImDrawList* list, ImVec2 center, bool camera) {
+void icon(ImDrawList* list, ImVec2 center, const Object& object) {
     list->AddCircleFilled(center, 12, dark);
-    if (camera) {
+    if (object.components.contains("Camera")) {
         list->AddRectFilled({center.x - 7, center.y - 4}, {center.x + 2, center.y + 4},
                             IM_COL32_WHITE, 1);
         list->AddTriangleFilled({center.x + 2, center.y}, {center.x + 7, center.y - 4},
                                 {center.x + 7, center.y + 4}, IM_COL32_WHITE);
-    } else {
+    } else if (object.components.contains("Sun") || object.components.contains("PointLight")) {
         list->AddCircleFilled(center, 4, amber);
         for (int i = 0; i < 8; ++i) {
             const float a = i * std::numbers::pi_v<float> / 4;
@@ -84,6 +59,9 @@ void icon(ImDrawList* list, ImVec2 center, bool camera) {
             };
             list->AddLine(at(6), at(8), amber, 1.4f);
         }
+    } else {
+        list->AddQuad({center.x, center.y - 7}, {center.x + 7, center.y}, {center.x, center.y + 7},
+                      {center.x - 7, center.y}, IM_COL32(110, 209, 245, 255), 1.7f);
     }
 }
 }  // namespace
@@ -103,13 +81,17 @@ void Viewport::navigate(const Input& keys, float seconds, const Scene& scene) {
                 seconds);
     const auto axis = camera_basis(eye.yaw, eye.pitch).forward;
     eye.position    = eye.position + axis * std::clamp(keys.scroll() * .45f, -3.f, 3.f);
-    if (keys.pressed(K::F))
-        for (const auto& obj : scene.objects)
-            if (obj.id == selected) {
-                const Vec3 k = obj.pose().scale;
-                eye.position = obj.pose().position +
-                               axis * (-std::max({3.f, 2.f * k.x, 2.f * k.y, 2.f * k.z}));
+    if (keys.pressed(K::F)) {
+        if (const auto* obj = scene.find(selected)) {
+            const auto box = picking_.bounds(*obj, Hierarchy(scene));
+            float distance = 3;
+            for (int i = 0; i < 3; ++i) {
+                const auto edge = affine::column(box, i);
+                distance        = std::max(distance, 2 * std::sqrt(dot(edge, edge)));
             }
+            eye.position = affine::origin(box) + axis * (-distance);
+        }
+    }
 }
 
 std::optional<Pose> Viewport::interact(const Scene& scene, bool blocked) {
@@ -118,13 +100,12 @@ std::optional<Pose> Viewport::interact(const Scene& scene, bool blocked) {
     if (!ImGui::IsMouseDown(0)) cancel();
     if (blocked || !ImGui::IsMousePosValid()) return {};
     if (ImGui::IsMouseClicked(0)) {
-        for (const auto& object : scene.objects) {
-            if (object.id != selected) continue;
-            const auto& pose = object.pose();
-            auto pivot       = view.project(pose.position);
-            if (!pivot) break;
-            for (int i = 0; i < 3; ++i) {
-                auto q = endpoint(view, pose.position, i);
+        const Hierarchy tree(scene);
+        if (const auto* object = scene.find(selected)) {
+            const Vec3 center = affine::origin(tree.at(selected).world);
+            auto pivot        = view.project(center);
+            for (int i = 0; pivot && i < 3; ++i) {
+                auto q = endpoint(view, tree, *object, tool, i);
                 if (!q || distance(*pivot, *q) < 6) continue;
                 ImVec2 d{q->x - pivot->x, q->y - pivot->y};
                 const float s = ((mouse.x - pivot->x) * d.x + (mouse.y - pivot->y) * d.y) /
@@ -133,63 +114,63 @@ std::optional<Pose> Viewport::interact(const Scene& scene, bool blocked) {
                     (s < .2f || s > 1 ||
                      distance(mouse, {pivot->x + s * d.x, pivot->y + s * d.y}) > 6))
                     continue;
-                axis_      = i;
-                start_     = pose;
-                mouse_     = mouse;
-                direction_ = d;
+                axis_           = i;
+                start_          = object->pose();
+                world_start_    = center;
+                parent_inverse_ = tree.at(object->parent).inverse;
+                mouse_          = mouse;
+                direction_      = d;
                 return {};
             }
         }
-        selected   = 0;
-        float best = view_far;
-        for (const auto& object : scene.objects) {
-            auto m = object.get<MeshRenderer>("Mesh");
-            if (m && m->visible) {
-                auto t = hit(object.pose(), eye.position, view.direction(mouse),
-                             m->shape == 1 && !*m->model.path);
-                if (t && *t < best) {
-                    best     = *t;
-                    selected = object.id;
-                }
-            } else if (guides) {
-                auto q = view.project(object.pose().position);
+        if (guides)
+            for (const auto& object : scene.objects) {
+                if (object.components.contains("Mesh")) continue;
+                auto q = view.project(affine::origin(tree.at(object.id).world));
                 if (q && distance(mouse, *q) < 13) {
                     selected = object.id;
-                    break;
+                    return {};
                 }
             }
-        }
+        selected = picking_.pick(scene, tree, eye.position, view.direction(mouse));
     }
     if (axis_ < 0) return {};
     const auto [x, y] = direction_;
     const float delta = ((mouse.x - mouse_.x) * x + (mouse.y - mouse_.y) * y) / (x * x + y * y);
-    Pose p            = start_;
+    auto snapped      = [&](float value, float step) {
+        return snap ? std::round(value / step) * step : value;
+    };
+    Pose p = start_;
     if (tool == Tool::move) {
-        float& v = channel(p.position, axis_);
-        v        = std::clamp(v + delta * length(view, p.position), -10000.f, 10000.f);
+        auto world = world_start_;
+        auto& v    = channel(world, axis_);
+        v          = snapped(v + delta * length(view, world_start_), move_step);
+        // Apply only the world delta, keeping the original values exact for an unmoved handle.
+        p.position = start_.position + affine::vector(parent_inverse_, world + world_start_ * (-1));
+        for (int i = 0; i < 3; ++i)
+            channel(p.position, i) = std::clamp(channel(p.position, i), -10000.f, 10000.f);
     } else if (tool == Tool::scale) {
-        float& v = channel(p.scale, axis_);
-        v        = std::clamp(v + delta, .01f, 1000.f);
+        auto& v = channel(p.scale, axis_);
+        v       = std::clamp(snapped(v + delta, scale_step), .01f, 1000.f);
     } else {
-        float& v = channel(p.rotation, axis_);
-        v        = std::fmod(v + delta * 90, 360.f);
+        auto& v = channel(p.rotation, axis_);
+        v       = std::fmod(snapped(v + delta * 90, rotate_step), 360.f);
     }
     return p;
 }
 
-void Viewport::draw(const Scene& scene) const {
+void Viewport::draw(const Scene& scene, const Hierarchy& tree) {
     const DebugView view{eye};
     auto* list = ImGui::GetBackgroundDrawList();
     for (const auto& object : scene.objects) {
-        const auto& pose = object.pose();
-        auto p           = view.project(pose.position);
+        const auto position = affine::origin(tree.at(object.id).world);
+        auto p              = view.project(position);
         if (!p) continue;
-        if (guides && !object.components.contains("Mesh"))
-            icon(list, *p, object.components.contains("Camera"));
+        if (guides && !object.components.contains("Mesh")) icon(list, *p, object);
         if (object.id != selected) continue;
-        if (object.components.contains("Mesh")) view.box(matrix(pose), amber);
+        if (object.components.contains("Mesh")) view.box(picking_.bounds(object, tree), amber);
         for (int i = 0; i < 3; ++i) {
-            const auto q = endpoint(view, pose.position, i);
+            const auto q = endpoint(view, tree, object, tool, i);
             if (!q) continue;
             const auto color = axis_ == i ? IM_COL32_WHITE : colors[i];
             list->AddLine(*p, *q, dark, 5);

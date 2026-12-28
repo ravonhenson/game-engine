@@ -30,6 +30,25 @@ int main() try {
     const auto project = create(scratch.root);
     Schema schema;
     Document doc(schema, project);
+    auto stage         = doc.scene();
+    auto verify_camera = [&](const char* check) {
+        const auto aligned = project_view::scene_camera(stage, Hierarchy(stage));
+        const auto error   = aligned.position + project_view::home.position * (-1);
+        require(dot(error, error) < 1e-8f &&
+                    std::abs(aligned.yaw - project_view::home.yaw) < 1e-5f &&
+                    std::abs(aligned.pitch - project_view::home.pitch) < 1e-5f,
+                check);
+    };
+    verify_camera("flat camera orientation");
+    auto& rig         = stage.add("Camera rig");
+    rig.pose()        = {{3, 2, 1}, {21, -47, 12}, {2, 2, 2}};
+    const auto rig_id = rig.id;
+    stage.reparent(1, rig_id);
+    verify_camera("keep camera world pose");
+    rig.pose().scale = {2, 3, 1};
+    stage.find(1)->pose() =
+        project_view::camera_pose(project_view::home, Hierarchy(stage).at(rig_id).inverse);
+    verify_camera("align parented camera");
     Engine app;
     require(app.open(1280, 780, "Scene editor test", {}, (project.root / "assets").c_str()),
             "open editor");
@@ -61,6 +80,53 @@ int main() try {
     require(editor.selection() == 1, "select camera in hierarchy");
     click(640, 380);
     require(editor.selection() == 4, "pick cube in viewport");
+    auto drag = [&](float x, float y, float to_x, float to_y) {
+        frame(x, y);
+        frame(x, y, true);
+        frame((x + to_x) * .5f, (y + to_y) * .5f, true);
+        frame(to_x, to_y, true);
+        frame(to_x, to_y, true);
+        frame(to_x, to_y);
+    };
+    const auto cube = Hierarchy(doc.scene()).at(4).world;
+    drag(90, 240, 90, 208);
+    require(doc.dirty() && doc.scene().find(4)->parent == 3 && editor.selection() == 4,
+            "drop onto ground in hierarchy");
+    const auto attached = Hierarchy(doc.scene()).at(4).world;
+    for (unsigned i = 0; i < 16; ++i)
+        require(std::abs(cube[i] - attached[i]) < 1e-5f, "drop moved cube");
+    auto press = [&](Key key) {
+        input.set(key, true);
+        frame(600, 410);
+        input.set(key, false);
+        frame(600, 410);
+    };
+    press(Key::N);
+    drag(709, 405, 774, 416);
+    const auto shifted = affine::origin(Hierarchy(doc.scene()).at(4).world);
+    require(shifted.x > .25f && std::abs(shifted.x * 2 - std::round(shifted.x * 2)) < 1e-5f &&
+                std::abs(shifted.y - .75f) < 1e-5f,
+            "move snapped in world space under scaled parent");
+    shortcut(Key::Z);
+    require(doc.scene().find(4)->parent == 3, "undo snapped drag");
+    drag(92, 240, 60, 105);
+    require(doc.scene().find(4)->parent == 0, "drop onto scene root");
+    shortcut(Key::Z);
+    require(doc.scene().find(4)->parent == 3, "undo detach");
+    shortcut(Key::Z);
+    require(!doc.dirty() && doc.scene().find(4)->parent == 0, "undo parent");
+    press(Key::R);
+    drag(709, 405, 763, 414);
+    const float rotation = doc.scene().find(4)->pose().rotation.x;
+    require(rotation > 0 && std::fmod(rotation, 15) == 0, "angular snapping");
+    shortcut(Key::Z);
+    press(Key::T);
+    drag(709, 405, 765, 414);
+    const float scale = doc.scene().find(4)->pose().scale.x;
+    require(scale > 1.5f && std::fmod(scale, .25f) == 0, "scale snapping");
+    shortcut(Key::Z);
+    press(Key::G);
+    press(Key::N);
     frame(709, 405, true);
     frame(750, 412, true);
     frame(780, 417, true);
@@ -78,7 +144,7 @@ int main() try {
     require(doc.dirty() && roughness() > .65f, "redo slider");
     shortcut(Key::D);
     require(doc.scene().objects.size() == 5 && editor.selection() == 5, "duplicate object");
-    click(160, 702);
+    click(160, 536);
     require(doc.scene().objects.size() == 4, "delete duplicate");
     click(85, 240);
     require(editor.selection() == 4, "select in hierarchy");
@@ -138,7 +204,75 @@ int main() try {
     require(app.stats().assets.images == images + 1, "texture hot reload");
     Document reopened(schema, engine::project::open(project.root));
     require(encode(reopened.scene(), schema) == encode(changed, schema), "reopen scene");
+    const auto arena = project.root / "scenes/Arena.scene";
+    auto name_scene  = [&](const char* name) {
+        frame(620, 380);
+        frame(620, 380);
+        input.enter_text(name);
+        frame(620, 380);
+        press(Key::Enter);
+        frame(620, 380);
+    };
+    click(187, 607);
+    name_scene("Arena");
+    require(doc.path() == arena && doc.scene().objects.empty() && !editor.selection() &&
+                app.stats().assets.images == images,
+            "new blank scene in editor");
+    click(84, 670);
+    require(doc.path() == project.scene && editor.selection() == 4 &&
+                editor.camera().position == moved && app.stats().assets.images == images + 1,
+            "return to scene camera and selection");
+    click(201, 642);
+    require(engine::project::open(project.root).scene == arena && doc.path() == project.scene,
+            "set startup independently");
     shortcut(Key::D);
+    click(84, 642);
+    click(737, 420);
+    require(doc.dirty() && doc.path() == project.scene && doc.scene().objects.size() == 5,
+            "cancel scene change");
+    click(84, 642);
+    click(640, 420);
+    require(!doc.dirty() && doc.path() == arena && !doc.can_undo() &&
+                read_file(project.scene) == encode(changed, schema),
+            "discard scene changes");
+    doc.edit().add("Saved in arena");
+    doc.commit();
+    click(84, 670);
+    click(543, 420);
+    require(doc.path() == project.scene && decode(read_file(arena), schema).objects.size() == 1,
+            "save before scene switch");
+    click(558, 27);
+    click(84, 642);
+    require(editor.playing() && doc.path() == project.scene && editor.scene().objects.size() == 4,
+            "scene changed during Play");
+    click(712, 27);
+    click(86, 240);
+    shortcut(Key::D);
+    require(doc.dirty() && doc.scene().objects.size() == 5, "edit before save as");
+    shortcut(Key::S, true);
+    name_scene("Copy");
+    require(doc.path() == project.root / "scenes/Copy.scene" && !doc.dirty() &&
+                doc.scene().objects.size() == 5 &&
+                read_file(project.scene) == encode(changed, schema),
+            "save current edits as copy");
+    click(84, 700);
+    require(doc.path() == project.scene, "switch back after save as");
+    click(86, 240);
+    shortcut(Key::D);
+    shortcut(Key::N);
+    name_scene("Cancelled");
+    click(737, 420);
+    require(doc.path() == project.scene && doc.dirty() &&
+                !fs::exists(project.root / "scenes/Cancelled.scene"),
+            "cancel new scene wrote a file");
+    shortcut(Key::N);
+    name_scene("New arena");
+    click(640, 420);
+    require(doc.path() == project.root / "scenes/New arena.scene" && doc.scene().objects.empty() &&
+                !doc.dirty() && read_file(project.scene) == encode(changed, schema),
+            "create after discard");
+    doc.edit().add("Unsaved edit");
+    doc.commit();
     require(doc.dirty() && editor.frame(input, 17ms, true) == editor::Next::frame,
             "close did not wait for unsaved changes");
     frame(640, 420);

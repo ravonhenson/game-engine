@@ -37,7 +37,9 @@ void icon(const Object& o, ImVec2 p) {
         d->AddTriangleFilled({p.x + 2, p.y}, {p.x + 7, p.y - 4}, {p.x + 7, p.y + 4}, ink);
     } else {
         const auto ink = IM_COL32(106, 211, 242, 255);
-        if (auto* m = o.get<MeshRenderer>("Mesh"); m && m->shape == 1)
+        if (!o.components.contains("Mesh"))
+            d->AddQuad({p.x, p.y - 6}, {p.x + 6, p.y}, {p.x, p.y + 6}, {p.x - 6, p.y}, ink, 1.5f);
+        else if (auto* m = o.get<MeshRenderer>("Mesh"); m && m->shape == 1)
             d->AddCircle(p, 6, ink, 20, 1.5f);
         else {
             const ImVec2 q[] = {{p.x, p.y - 7}, {p.x + 6, p.y - 4}, {p.x + 6, p.y + 4},
@@ -102,7 +104,7 @@ void Workspace::header() {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2{6, 6});
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 7);
     if (!game_view_) {
-        begin("Transform tools", {center - 147, top + 13}, {294, 40}, strip);
+        begin("Transform tools", {center - 182, top + 13}, {364, 40}, strip);
         int i = 0;
         for (const auto name : {"Move", "Rotate", "Scale"}) {
             if (i) ImGui::SameLine();
@@ -110,7 +112,28 @@ void Workspace::header() {
             if (button(name, 62, viewport_.tool == t)) viewport_.tool = t;
         }
         ImGui::SameLine();
-        if (button(play_ ? "Game" : "Guides", 74, viewport_.guides)) {
+        if (button("Snap", 63, viewport_.snap)) viewport_.snap = !viewport_.snap;
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("N toggles snapping. Right-click for increments.");
+        if (ImGui::BeginPopupContextItem("Snap settings")) {
+            caption("SNAP INCREMENTS");
+            ImGui::PushItemWidth(126);
+            ImGui::SliderFloat("Move", &viewport_.move_step, .05f, 5, "%.2f units",
+                               ImGuiSliderFlags_AlwaysClamp);
+            ImGui::SliderFloat("Rotate", &viewport_.rotate_step, 1, 90, "%.0f deg",
+                               ImGuiSliderFlags_AlwaysClamp);
+            ImGui::SliderFloat("Scale", &viewport_.scale_step, .01f, 2, "%.2f",
+                               ImGuiSliderFlags_AlwaysClamp);
+            ImGui::PopItemWidth();
+            if (button("Reset increments", -1)) {
+                viewport_.move_step   = .5f;
+                viewport_.rotate_step = 15;
+                viewport_.scale_step  = .25f;
+            }
+            ImGui::EndPopup();
+        }
+        ImGui::SameLine();
+        if (button(play_ ? "Game" : "Guides", 74, !play_ && viewport_.guides)) {
             if (play_)
                 game_view_ = true;
             else
@@ -126,25 +149,80 @@ void Workspace::header() {
 }
 
 void Workspace::hierarchy() {
-    const float h = ImGui::GetIO().DisplaySize.y - top - bottom;
+    const float h = ImGui::GetIO().DisplaySize.y - top - bottom - scenes_height();
     begin("Hierarchy", {0, top}, {left_, h}, panel, true);
     caption("HIERARCHY");
     ImGui::SameLine(left_ - 43);
     ImGui::TextDisabled("%zu", scene().objects.size());
     ImGui::Spacing();
-    label(doc_.project().scene.filename().string().c_str(), paper, 16);
+    const Hierarchy tree(scene());
+    std::optional<std::pair<Id, Id>> drop;
+    auto target = [&](Id parent) {
+        if (play_ || !ImGui::BeginDragDropTarget()) return;
+        if (const auto* payload = ImGui::AcceptDragDropPayload("SCENE_ENTITY"))
+            drop = {{*static_cast<const Id*>(payload->Data), parent}};
+        ImGui::EndDragDropTarget();
+    };
+    const auto root = ImGui::GetCursorScreenPos();
+    ImGui::Selectable("##root", false, 0, {0, 16});
+    target(0);
+    ImGui::PushFont(nullptr, 16);
+    ImGui::GetWindowDrawList()->AddText(root, ImGui::GetColorU32(paper),
+                                        doc_.path().filename().string().c_str());
+    ImGui::PopFont();
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Drop here to move an entity to the scene root");
     ImGui::Separator();
     const float room = std::max(80.f, h - 188);
     ImGui::BeginChild("Rows", {-1, room});
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {0, 3});
-    for (const auto& object : scene().objects) {
-        ImGui::PushID(int(object.id));
-        const auto p  = ImGui::GetCursorScreenPos();
-        const bool is = object.id == selection();
-        if (ImGui::Selectable("##object", is, 0, {0, 29})) select(object.id);
-        icon(object, {p.x + 15, p.y + 14});
-        ImGui::GetWindowDrawList()->AddText(
-            {p.x + 31, p.y + 7}, ImGui::GetColorU32(is ? accent : paper), object.name.c_str());
+    std::vector<std::pair<Id, int>> rows;
+    auto append = [&](Id parent, int depth) {
+        const auto& ids = tree.at(parent).children;
+        for (auto it = ids.rbegin(); it != ids.rend(); ++it)
+            rows.emplace_back(*it, depth);
+    };
+    append(0, 0);
+    while (!rows.empty()) {
+        const auto [id, depth] = rows.back();
+        rows.pop_back();
+        const auto& node   = tree.at(id);
+        const auto& object = scene().objects[node.index];
+        ImGui::PushID(int(id));
+        const auto p       = ImGui::GetCursorScreenPos();
+        const bool is      = id == selection();
+        const float indent = std::min(depth * 16.f, left_ - 120);
+        const bool group   = !node.children.empty();
+        const float x      = p.x + indent;
+        if (ImGui::Selectable("##object", is, 0, {0, 29})) {
+            if (group && ImGui::GetMousePos().x < x + 18) {
+                if (!collapsed_.erase(id)) collapsed_.insert(id);
+            } else
+                select(id);
+        }
+        if (!play_ && ImGui::BeginDragDropSource()) {
+            ImGui::SetDragDropPayload("SCENE_ENTITY", &id, sizeof(id));
+            ImGui::TextUnformatted(object.name.c_str());
+            ImGui::TextDisabled(keep_world_ ? "Keep world transform" : "Keep local transform");
+            ImGui::EndDragDropSource();
+        }
+        target(id);
+        auto* draw = ImGui::GetWindowDrawList();
+        if (group) {
+            const auto ink = ImGui::GetColorU32(muted);
+            if (collapsed_.contains(id))
+                draw->AddTriangleFilled({x + 6, p.y + 9}, {x + 6, p.y + 19}, {x + 12, p.y + 14},
+                                        ink);
+            else {
+                draw->AddTriangleFilled({x + 4, p.y + 12}, {x + 14, p.y + 12}, {x + 9, p.y + 18},
+                                        ink);
+                append(id, depth + 1);
+            }
+        }
+        if (depth) draw->AddLine({x - 8, p.y}, {x - 8, p.y + 29}, ImGui::GetColorU32(line), 1);
+        const float base = x + (group ? 16 : 0);
+        icon(object, {base + 15, p.y + 14});
+        draw->AddText({base + 31, p.y + 7}, ImGui::GetColorU32(is ? accent : paper),
+                      object.name.c_str());
         ImGui::PopID();
     }
     ImGui::PopStyleVar();
@@ -162,15 +240,19 @@ void Workspace::hierarchy() {
         }
         ImGui::EndPopup();
     }
-    ImGui::BeginDisabled(!can_duplicate());
+    ImGui::BeginDisabled(!can_duplicate(tree));
     if (button("Duplicate", (left_ - 35) * .55f)) duplicate();
     ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::BeginDisabled(!scene().find(selection()));
     if (button("Delete", -1)) erase();
+    if (ImGui::IsItemHovered() && selection() && tree.contains(selection()) &&
+        !tree.at(selection()).children.empty())
+        ImGui::SetTooltip("Delete this entity and its children");
     ImGui::EndDisabled();
     ImGui::EndDisabled();
     ImGui::End();
+    if (drop) reparent(drop->first, drop->second);
 }
 
 bool Workspace::widget(const std::string& key, const Property& field, Value& value) {
@@ -276,12 +358,35 @@ void Workspace::inspect() {
     if (ImGui::InputText("##name", text, sizeof(text)) && *text) edit_object()->name = text;
     ImGui::EndDisabled();
     std::string remove;
+    std::optional<Id> new_parent;
     auto component = [&](const std::string& key, const std::any& data) {
         ImGui::PushID(key.c_str());
         ImGui::Separator();
         ImGui::AlignTextToFramePadding();
         label(key.c_str(), paper, 16);
-        if (key != "Transform" && !play_) {
+        if (key == "Transform") {
+            ImGui::SameLine(110);
+            ImGui::SetNextItemWidth(-1);
+            const auto* parent = scene().find(entity->parent);
+            const auto preview = std::string("Parent   ") + (parent ? parent->name : "Root");
+            ImGui::BeginDisabled(bool(play_));
+            if (ImGui::BeginCombo("##parent", preview.c_str())) {
+                const Hierarchy tree(scene());
+                ImGui::Checkbox("Keep world", &keep_world_);
+                ImGui::Separator();
+                if (ImGui::Selectable("Scene root", !parent)) new_parent = 0;
+                for (const auto& candidate : scene().objects) {
+                    if (!tree.can_parent(entity->id, candidate.id)) continue;
+                    ImGui::PushID(int(candidate.id));
+                    const auto label = candidate.name + "   #" + std::to_string(candidate.id);
+                    if (ImGui::Selectable(label.c_str(), entity->parent == candidate.id))
+                        new_parent = candidate.id;
+                    ImGui::PopID();
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::EndDisabled();
+        } else if (!play_) {
             ImGui::SameLine(right_ - 76);
             ImGui::PushFont(nullptr, 12);
             if (ImGui::SmallButton("Remove")) remove = key;
@@ -292,10 +397,11 @@ void Workspace::inspect() {
             widget(key, prop, value);
         }
         if (key == "Camera" && !game_view_ && button("Align to current view", -1)) {
+            const auto local = project_view::camera_pose(
+                viewport_.eye, Hierarchy(scene()).at(entity->parent).inverse);
             auto& p    = edit_object()->pose();
-            p.position = viewport_.eye.position;
-            p.rotation = {viewport_.eye.pitch / project_view::radians,
-                          std::fmod(viewport_.eye.yaw / project_view::radians, 360.f), 0};
+            p.position = local.position;
+            p.rotation = local.rotation;
             write("Transform");
         }
         ImGui::PopID();
@@ -321,6 +427,7 @@ void Workspace::inspect() {
     }
     ImGui::PopID();
     ImGui::End();
+    if (new_parent) reparent(selection(), *new_parent);
 }
 
 void Workspace::footer() {
@@ -342,8 +449,10 @@ void Workspace::footer() {
         if (game_view_)
             label("Game camera     /     Esc stop     Tab hide panels", muted, 13);
         else
-            label("WASD fly     Right drag look     F focus     G / R / T tools     Tab hide",
-                  muted, 13);
+            label(
+                "WASD fly     Right drag look     F focus     G / R / T tools     N snap     Tab "
+                "hide",
+                muted, 13);
         if (size.x > 1050) {
             ImGui::SameLine(size.x - right_ + 12);
             label(notice_.c_str(), muted, 13);
@@ -354,7 +463,7 @@ void Workspace::footer() {
 }
 
 bool Workspace::confirm() {
-    if ((next_ != Next::frame && doc_.dirty()) || reload_prompt_) {
+    if (((next_ != Next::frame || pending_scene_) && doc_.dirty()) || reload_prompt_) {
         if (!ImGui::IsPopupOpen("Unsaved scene")) ImGui::OpenPopup("Unsaved scene");
     } else
         return false;
@@ -380,7 +489,8 @@ bool Workspace::confirm() {
         }
         ImGui::SameLine();
         if (button("Cancel", 90)) {
-            next_          = Next::frame;
+            next_ = Next::frame;
+            pending_scene_.reset();
             reload_prompt_ = false;
             ImGui::CloseCurrentPopup();
         }

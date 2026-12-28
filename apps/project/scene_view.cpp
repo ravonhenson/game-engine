@@ -89,24 +89,33 @@ T resolve(const char* path, T fallback, std::map<std::string, T>& cache, auto lo
     warning = std::string("Cannot load assets/") + path;
     return fallback;
 }
+// The engine's fly camera keeps a level horizon. Transform its forward axis into
+// the desired space, then recover yaw and pitch without inheriting a scale.
+Camera look(Vec3 position, Vec3 forward) {
+    return {position, std::atan2(forward.x, -forward.z),
+            std::atan2(forward.y, std::hypot(forward.x, forward.z))};
+}
 }  // namespace
 
-Quaternion rotation(Vec3 degrees) {
-    const Vec3 half = degrees * (.5f * radians);
-    const float cx = std::cos(half.x), sx = std::sin(half.x);
-    const float cy = std::cos(half.y), sy = std::sin(half.y);
-    const float cz = std::cos(half.z), sz = std::sin(half.z);
-    return {sx * cy * cz - cx * sy * sz, cx * sy * cz + sx * cy * sz, cx * cy * sz - sx * sy * cz,
-            cx * cy * cz + sx * sy * sz};
-}
-
-Camera scene_camera(const Scene& scene) {
+Camera scene_camera(const Scene& scene, const Hierarchy& tree) {
     for (const auto& object : scene.objects)
         if (object.components.contains("Camera")) {
-            const auto& pose = object.pose();
-            return {pose.position, pose.rotation.y * radians, pose.rotation.x * radians};
+            const auto& world = tree.at(object.id).world;
+            return look(affine::origin(world), affine::column(world, 2) * -1);
         }
     return home;
+}
+
+Pose camera_pose(const Camera& eye, const Mat4& parent_inverse) {
+    const auto local =
+        look(affine::point(parent_inverse, eye.position),
+             affine::vector(parent_inverse, camera_basis(eye.yaw, eye.pitch).forward));
+    return {local.position, {local.pitch / radians, local.yaw / radians, 0}};
+}
+
+bool View::play(const Scene& scene, const char* capture) {
+    const Hierarchy tree(scene);
+    return draw(scene, tree, scene_camera(scene, tree), capture);
 }
 
 View::View(Engine& app) : app_(app) {
@@ -126,7 +135,8 @@ void View::refresh() {
     initialize();
 }
 
-bool View::draw(const Scene& scene, Camera camera, const char* capture, bool grid) {
+bool View::draw(const Scene& scene, const Hierarchy& tree, Camera camera, const char* capture,
+                bool grid) {
     Lighting light;
     PointLight point{};
     light.shadows      = false;
@@ -134,19 +144,19 @@ bool View::draw(const Scene& scene, Camera camera, const char* capture, bool gri
     items_.clear();
     warning_.clear();
     for (const auto& o : scene.objects) {
-        const Pose& p = o.pose();
+        const auto& world = tree.at(o.id).world;
         if (const auto* c = o.get<CameraSettings>("Camera")) {
             light.exposure = c->exposure;
         }
         if (const auto* sun = o.get<Sun>("Sun")) {
-            light.sun_direction =
-                camera_basis(p.rotation.y * radians, p.rotation.x * radians).forward * (-1);
-            light.sun_radiance = sun->color * sun->intensity;
-            light.environment  = sun->ambient;
-            light.shadows      = sun->shadows;
+            const auto direction = affine::column(world, 2);
+            light.sun_direction  = direction * (1 / std::sqrt(dot(direction, direction)));
+            light.sun_radiance   = sun->color * sun->intensity;
+            light.environment    = sun->ambient;
+            light.shadows        = sun->shadows;
         }
         if (const auto* bulb = o.get<Point>("PointLight")) {
-            point = {p.position, bulb->color * bulb->power};
+            point = {affine::origin(world), bulb->color * bulb->power};
         }
         const auto* model = o.get<MeshRenderer>("Mesh");
         if (!model || !model->visible) continue;
@@ -154,9 +164,7 @@ bool View::draw(const Scene& scene, Camera camera, const char* capture, bool gri
         d.mesh = resolve(
             model->model.path, shapes_[std::clamp(model->shape, 0, 2)], meshes_,
             [&](auto path) { return app_.load_mesh(path); }, warning_);
-        d.position         = p.position;
-        d.rotation         = rotation(p.rotation);
-        d.scale            = p.scale;
+        d.world_matrix     = world;
         d.material.texture = resolve(
             model->texture.path, white_, textures_,
             [&](auto path) { return app_.load_texture(path); }, warning_);

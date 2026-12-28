@@ -2,21 +2,22 @@
 #include <map>
 
 #include "engine/engine.h"
-#include "engine/project.h"
+#include "engine/hierarchy.h"
 
 namespace project_view {
 using namespace engine;
 using namespace engine::project;
 
-constexpr float radians = .017453292519943295f;
-Quaternion rotation(Vec3 degrees);
-Camera scene_camera(const Scene& scene);
+Camera scene_camera(const Scene& scene, const Hierarchy& tree);
+Pose camera_pose(const Camera&, const Mat4& parent_inverse);
 inline constexpr Camera home{{5, 3.5f, 8}, -32 * radians, -16 * radians};
 
 class View {
 public:
     explicit View(Engine& app);
-    bool draw(const Scene&, Camera camera, const char* capture = nullptr, bool grid = false);
+    bool play(const Scene&, const char* capture = nullptr);
+    bool draw(const Scene&, const Hierarchy&, Camera camera, const char* capture = nullptr,
+              bool grid = false);
     const std::string& warning() const { return warning_; }
     void refresh();
 

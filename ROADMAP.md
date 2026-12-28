@@ -213,8 +213,8 @@ The [scene editor](docs/EDITOR.md) uses a project folder, a versioned start scen
 
 **Further authoring tools**
 
-- [ ] Add parent and child transforms, snapping and geometry-aware picking for imported meshes.
-- [ ] Create and switch scenes within one project and choose its start scene in the editor.
+- [x] Add [parent and child transforms](docs/EDITOR.md#assemble-objects), configurable snapping and triangle picking for imported meshes. Verify the [hierarchy](tests/hierarchy.cpp), [ray hits](tests/picking.cpp) and [desktop controls](tests/editor.cpp).
+- [x] [Create, copy and switch scenes](docs/EDITOR.md#work-with-scenes) within one project and choose its startup scene. Verify [file handling](tests/scenes.cpp) and [editor interactions](tests/editor.cpp).
 - [ ] Reload shaders with diagnostics and retain the last working pipeline if compilation fails.
 - [ ] Package a standalone game with its assets and shaders for use outside the build tree.
 

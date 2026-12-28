@@ -18,6 +18,7 @@ namespace engine::project {
 using Id = std::uint32_t;
 struct Identity {
     Id id;
+    Id parent{};
 };
 struct Pose {
     Vec3 position{}, rotation{}, scale{1, 1, 1};  // Euler degrees, local X then Y then Z.
@@ -59,6 +60,7 @@ struct Object {
     Id id{};
     std::string name;
     std::map<std::string, std::any> components;
+    Id parent{};  // Zero denotes a root. Pose is relative to this entity.
     template <class T>
     T* get(const std::string& key) {
         auto it = components.find(key);
@@ -77,6 +79,8 @@ struct Scene {
     Object* find(Id id);
     const Object* find(Id id) const;
     Object& add(std::string name);
+    void reparent(Id id, Id parent, bool keep_world = true);
+    // Duplicate and remove include the entire subtree.
     Object& duplicate(Id id);
     bool remove(Id id);
 };
@@ -184,8 +188,13 @@ private:
 };
 
 struct Project {
-    std::filesystem::path root, scene;
+    std::filesystem::path root, scene;  // Canonical root and startup scene.
     std::string name;
+
+    // Scene names exchanged with the editor are project-relative paths.
+    std::vector<std::filesystem::path> scenes() const;
+    std::filesystem::path resolve_scene(const std::filesystem::path& relative) const;
+    void set_start_scene(const std::filesystem::path& relative, const Schema&);
 };
 Project create(const std::filesystem::path& folder);
 Project open(const std::filesystem::path& folder);
@@ -193,5 +202,7 @@ Scene starter();
 std::string encode(const Scene&, const Schema&);
 Scene decode(const std::string&, const Schema&);
 std::string read_file(const std::filesystem::path&);
+// Creation fails if the name is taken. Saving replaces the previous file atomically.
+void create_file(const std::filesystem::path&, const std::string&);
 void save_file(const std::filesystem::path&, const std::string&);
 }  // namespace engine::project

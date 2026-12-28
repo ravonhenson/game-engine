@@ -1,9 +1,40 @@
 #include "engine/document.h"
 
 namespace engine::project {
+namespace fs = std::filesystem;
+
 Document::Document(const Schema& schema, Project project)
-    : schema_(schema), project_(std::move(project)) {
+    : schema_(schema), project_(std::move(project)), path_(project_.scene) {
     reload();
+}
+
+void Document::open_scene(const fs::path& relative, Unsaved unsaved) {
+    auto target = project_.resolve_scene(relative);
+    if (path_ == target) return;
+    if (dirty() && unsaved == Unsaved::protect) throw std::runtime_error("Unsaved scene changes");
+    // Decode the entire destination before replacing the old scene or its history.
+    apply(read_file(target));
+    path_ = std::move(target);
+}
+
+void Document::create_scene(std::string name, SceneTemplate source, Unsaved unsaved) {
+    if (source != SceneTemplate::copy && dirty() && unsaved == Unsaved::protect)
+        throw std::runtime_error("Unsaved scene changes");
+    if (name.ends_with(".scene")) name.resize(name.size() - 6);
+    if (name.empty() || name.front() == '.' || name.front() == ' ' || name.back() == ' ' ||
+        name.size() > 110 || name.find_first_of("/\\:\r\n\t") != std::string::npos ||
+        name.find('\0') != std::string::npos)
+        throw std::invalid_argument("Enter a scene name without folders or leading dots");
+    const auto dir = project_.root / "scenes";
+    if (fs::is_symlink(dir)) throw std::invalid_argument("Expected a project scenes folder");
+    fs::create_directory(dir);
+    auto target = dir / (name + ".scene");
+    auto data   = source == SceneTemplate::copy
+                      ? encode(scene_, schema_)
+                      : encode(source == SceneTemplate::starter ? starter() : Scene{}, schema_);
+    create_file(target, data);
+    apply(std::move(data));
+    path_ = std::move(target);
 }
 
 void Document::apply(std::string source) {
@@ -18,12 +49,12 @@ void Document::apply(std::string source) {
     error_.clear();
 }
 void Document::reload() {
-    apply(read_file(project_.scene));
+    apply(read_file(path_));
 }
 
 bool Document::poll() {
     try {
-        auto text = read_file(project_.scene);
+        auto text = read_file(path_);
         if (text == source_) {
             error_.clear();
             return false;
@@ -84,10 +115,10 @@ void Document::redo() {
 }
 void Document::save() {
     commit();
-    if (read_file(project_.scene) != source_)
+    if (read_file(path_) != source_)
         throw std::runtime_error("Scene changed on disk. Reload before saving.");
     if (current_ != saved_) {
-        save_file(project_.scene, current_);
+        save_file(path_, current_);
         source_ = saved_ = current_;
     }
     error_.clear();

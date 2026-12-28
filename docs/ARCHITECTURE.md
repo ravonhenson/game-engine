@@ -24,9 +24,15 @@ Dependencies point from applications to games and reusable libraries. An engine 
 
 The [scene editor](EDITOR.md), player and headless runner all register the same game module against `engine_project`. The library depends on the ECS, math and input. The game supplies component types, field metadata and fixed-step systems. A registered field drives validation, text I/O, live reload and its inspector widget.
 
-`Document` owns the editable scene, file baseline and undo history. Each Play session copies its systems and materializes a fresh ECS world. Authored IDs persist in the scene file. ECS handles stay local to one run. The bridge assigns temporary IDs to game-created objects with a `Pose`, then mirrors registered values into a view of the running world. The editor and player render this view. A game can keep internal ECS components private by leaving them unregistered.
+`Project::scene` is the canonical path of the saved startup scene. The editor, player and headless runner all start there. [Changing the startup scene](EDITOR.md#work-with-scenes) validates the destination against the game schema and updates the manifest. `Document::path()` tracks the open file independently for saving and hot reload. A switch validates the new file before replacing the current scene, file baseline and undo history. The editor keeps the camera view, selection and collapsed branches in memory by scene path.
 
-The editor compares a valid external scene with the previous authored values before updating the running world. Only changed fields cross that boundary. Adding or removing entities or components on disk takes effect after Stop. Runtime inspector writes and spawned objects disappear when the session ends.
+Each Play session copies its systems and materializes a fresh ECS world from the open scene. Authored IDs persist in the scene file. ECS handles stay local to one run. The bridge assigns temporary IDs to game-created objects with a `Pose`, then mirrors registered values into a view of the running world. The editor and player render this view. A game can keep internal ECS components private by leaving them unregistered.
+
+The [hierarchy](../engine/project/include/engine/hierarchy.h) resolves parent IDs into world matrices and their inverses. Gameplay systems edit local `Pose` values. `Identity::parent` contains the parent ID or zero at the root. Build a `Hierarchy` from `session.scene()` after a tick and read `tree.at(id).world` for each object. The player, inspector handles, camera, lighting and [mesh picking](../apps/editor/picking.cpp) share this convention. Composed matrices go straight to the renderer so rotated children retain the effect of nonuniform parent scale.
+
+Camera and sun entities retain the angle convention of the original scene format. Positive yaw looks toward +X. The hierarchy converts that local yaw to a right-handed rotation before applying parent transforms. Cameras keep a level horizon. Runtime destruction of a parent removes its visible branch from the play session.
+
+The editor compares a valid external scene with the previous authored values before updating the running world. Only changed fields cross that boundary. Changing parent links or adding or removing entities or components on disk takes effect after Stop. Runtime inspector writes and spawned objects disappear when the session ends.
 
 ## Interactive lifetime
 

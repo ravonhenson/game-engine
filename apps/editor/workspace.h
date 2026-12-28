@@ -1,6 +1,7 @@
 #pragma once
 #include <chrono>
 #include <memory>
+#include <set>
 
 #include "engine/document.h"
 #include "engine/runtime.h"
@@ -29,6 +30,8 @@ private:
     project_view::View view_;
     Overlay overlay_;
     Viewport viewport_;
+    std::set<Id> collapsed_;
+    bool keep_world_ = true;
     std::unique_ptr<PlaySession> play_;
     Scene play_source_;
     runtime::FixedStep clock_{{60, 4}};
@@ -40,6 +43,21 @@ private:
     float check_files_{};
     std::map<std::string, std::filesystem::file_time_type> assets_;
     bool scanned_{};
+    struct SceneRequest {
+        std::filesystem::path path;
+        std::optional<SceneTemplate> create;
+    };
+    struct SceneView {
+        Camera eye;
+        Id selected;
+        std::set<Id> collapsed;
+    };
+    std::map<std::filesystem::path, SceneView> views_;
+    std::vector<std::filesystem::path> scenes_;
+    std::optional<SceneRequest> pending_scene_;
+    bool scenes_collapsed_{}, new_scene_popup_{}, reveal_scene_{true};
+    SceneTemplate template_ = SceneTemplate::blank;
+    char scene_name_[117]{};
 
     Object* edit_object();
     void write(const std::string& name);
@@ -53,6 +71,11 @@ private:
     }
     void inspect();
     void hierarchy();
+    float scenes_height() const { return scenes_collapsed_ ? 50.f : 166.f; }
+    void scenes_panel();
+    void new_scene(SceneTemplate type);
+    void scene_dialog();
+    bool change_scene(const SceneRequest&, Unsaved = Unsaved::protect);
     void header();
     void footer();
     bool confirm();
@@ -62,7 +85,8 @@ private:
     void start();
     void stop();
     void add(const std::string& kind, int shape = 0);
-    bool can_duplicate() const;
+    void reparent(Id child, Id parent);
+    bool can_duplicate(const Hierarchy&) const;
     void duplicate();
     void erase();
     void shortcut(const Input& input);

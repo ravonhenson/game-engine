@@ -23,14 +23,37 @@ Use `./build/editor "$game"` to reopen it. Creation requires a new or empty fold
 | Control | Action |
 | --- | --- |
 | Left click | Pick an object in the viewport or hierarchy |
+| Drag a hierarchy row | Drop on another row to parent it, or on the scene filename to detach it |
 | G, R, T | Move, rotate or scale by dragging a colored axis |
+| N or Snap | Toggle snapping for handle drags. Right-click **Snap** to change increments |
 | Right drag, WASD, Q/E, Shift, wheel | Look, fly, descend or ascend, move faster, zoom |
 | F, C | Frame the selected object or reset the editor camera |
+| ⌘N, ⇧⌘S | Create a scene or save a copy of the open scene |
 | ⌘D, Delete | Duplicate or delete the selection |
 | ⌘Z, ⇧⌘Z, ⌘S | Undo one edit, redo, save |
 | Tab, Esc | Toggle panels, cancel a drag, stop Play or clear selection |
 
-Set the game camera by selecting **Main Camera → Align to current view**. Use **Guides** to toggle the grid and light and camera markers. Each scene supports one camera, one sun and one point light. The hierarchy is a flat list. Picking uses a sphere for sphere primitives and a transformed unit box for other meshes.
+Set the game camera by selecting **Main Camera → Align to current view**. Use **Guides** to toggle the grid and markers. Each scene supports one camera, one sun and one point light. The camera keeps a level horizon. Clicking a model tests its imported triangles, so you can select another mesh through a gap. **F** frames the selected mesh using its actual bounds.
+
+## Work with scenes
+
+In **Scenes** below the hierarchy, click **+ New** or press **⌘N**. Enter a name and choose **Blank** for an empty scene or **Starter** for the camera, sun, ground and spinning cube. **Copy current** (⇧⌘S) saves your current edits in a new scene and opens it. The original file stays untouched.
+
+Click a scene name to open it. The blue row is the scene you edit, save and run with **Play**. Click the star beside any scene to make it the startup scene. The gold star tells you which saved scene the editor, standalone player and headless runner will open next time. This immediately updates `start_scene` in `project.toml` and leaves the open scene and its edits alone.
+
+Press **Stop** before switching scenes. If the current scene has unsaved edits, choose **Save**, **Discard** or **Cancel**. Switching clears undo history. The editor remembers the camera view, selection and collapsed branches for each scene until you close the project.
+
+The editor creates files in `scenes/` and also discovers `.scene` files in its subfolders. Only the open scene hot reloads. If you edit `start_scene` externally, reopen the project before changing it with the star.
+
+## Assemble objects
+
+Choose **Add entity → Empty**, name it `Rotor` and drag two meshes onto its hierarchy row. Add **Spin** to the rotor and press **Play**. The children turn together around its origin. Click the triangle next to a parent to collapse its branch.
+
+The **Parent** menu beside **Transform** offers the same operation. The default **Keep world** setting recalculates local position, rotation and scale so the object stays in place. A rotated object under a nonuniformly scaled parent can require shear to keep its shape. If that happens the editor leaves it in place and explains why. Clear **Keep world** to reuse the local numbers under the new parent.
+
+The inspector always shows local transforms. Move handles follow world axes and snap to half-unit coordinates by default. Rotation and scale handles adjust local values in 15° and 0.25 steps. Use the inspector for finer changes. Each drag or parent change makes one undo entry.
+
+Duplicating or deleting a parent includes its descendants. Duplicating a branch containing a unique component such as the camera is disabled. To delete just the parent, move the children to the scene root first. Make structural edits outside Play.
 
 ## Saved files and hot reload
 
@@ -43,6 +66,8 @@ start_scene = "scenes/main.scene"
 ```
 
 The editor opens the start scene. Keep the final `end` line in the scene file. The loader uses that line to reject partial writes. Every entity has a numeric ID, a quoted name and a Transform. Omitted fields take their registered defaults. Saves rewrite the scene in a consistent order and replace the previous file atomically. Keep custom comments in a separate file.
+
+Flat files keep the `scene 1` header. Saving a hierarchy writes `scene 2`. For example, `entity 12 "Blade" parent 7` makes entity 12 a child of entity 7. Parents can appear later in the file. Missing parents and cycles block a reload. Reparenting on disk during Play takes effect after Stop.
 
 The editor checks the scene and assets about four times a second. A valid external edit to a clean scene clears undo history. If both copies changed, saving is blocked. Undo local changes to accept the disk version, or choose **Reload → Discard**. During Play, changed fields apply to the running world. Structural file edits such as new entities or components take effect on Stop.
 
@@ -70,7 +95,7 @@ The [registration API](../engine/project/include/engine/project.h) supports floa
 ./build/my-game/game_project run "$game" 120
 ```
 
-The player runs the saved scene in a window. Escape exits. The headless runner can also create a project with `game_project create DIR`. It builds with `-DENGINE_BUILD_GRAPHICS=OFF` on Linux and macOS. The player builds with `-DENGINE_BUILD_TOOLS=OFF`. For a screenshot, append `--preview path.png` to the editor or player command and choose a new filename.
+The player runs the saved startup scene in a window. Escape exits. The headless runner can also create a project with `game_project create DIR`. It builds with `-DENGINE_BUILD_GRAPHICS=OFF` on Linux and macOS. The player builds with `-DENGINE_BUILD_TOOLS=OFF`. For a screenshot, append `--preview path.png` to the editor or player command and choose a new filename.
 
 ## Game-specific tools
 

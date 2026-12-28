@@ -44,6 +44,12 @@ variable "shutdown_minutes" {
   }
 }
 
+variable "link_test" {
+  description = "Enable private, worker-initiated iperf3 calibration for this lab."
+  type        = bool
+  default     = false
+}
+
 variable "worker_hosts" {
   description = "Load generator machines. Each needs 4 vCPUs of quota beyond the server."
   type        = number
@@ -147,6 +153,24 @@ resource "aws_vpc_security_group_egress_rule" "match" {
   to_port                      = 4040
 }
 
+resource "aws_vpc_security_group_ingress_rule" "link_test" {
+  count                        = var.link_test ? 1 : 0
+  security_group_id            = aws_security_group.lab["server"].id
+  referenced_security_group_id = aws_security_group.lab["worker"].id
+  ip_protocol                  = "tcp"
+  from_port                    = 5201
+  to_port                      = 5200 + var.worker_hosts
+}
+
+resource "aws_vpc_security_group_egress_rule" "link_test" {
+  count                        = var.link_test ? 1 : 0
+  security_group_id            = aws_security_group.lab["worker"].id
+  referenced_security_group_id = aws_security_group.lab["server"].id
+  ip_protocol                  = "tcp"
+  from_port                    = 5201
+  to_port                      = 5200 + var.worker_hosts
+}
+
 resource "aws_placement_group" "lab" {
   name         = "siege-${aws_vpc.lab.id}"
   strategy     = "spread"
@@ -168,7 +192,7 @@ resource "aws_instance" "host" {
   key_name                             = aws_key_pair.lab.key_name
   vpc_security_group_ids               = [aws_security_group.lab["management"].id, aws_security_group.lab[count.index == 0 ? "server" : "worker"].id]
   instance_initiated_shutdown_behavior = "terminate"
-  user_data                            = templatefile("${path.module}/bootstrap.sh", { shutdown_minutes = var.shutdown_minutes })
+  user_data                            = templatefile("${path.module}/bootstrap.sh", { shutdown_minutes = var.shutdown_minutes, link_test = var.link_test })
   user_data_replace_on_change          = true
   tags                                 = { Name = "siege-${local.roles[count.index]}" }
   metadata_options {
@@ -189,6 +213,7 @@ output "lab" {
     placement_group = aws_placement_group.lab.name
     instance_type   = local.instance_type
     ami             = data.aws_ami.ubuntu.id
+    link_test       = var.link_test
     hosts = [for h in aws_instance.host : {
       id = h.id, private_ip = h.private_ip, public_ip = h.public_ip
     }]

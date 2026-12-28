@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 
-from baseline import SNAPSHOT_FORMATS
+from baseline import WIRE_FORMATS
 from host_study import merge
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -255,7 +255,8 @@ def run(args):
         # Linux caps the request at rmem_max. Raise it on the server for each series.
         tuning["net.core.rmem_max"] = args.receive_bytes
         options = ["--receive-bytes", str(args.receive_bytes), "--send-batch", str(args.send_batch),
-                   "--drain-limit", str(args.drain_limit), "--snapshot-format", args.snapshot_format]
+                   "--drain-limit", str(args.drain_limit), "--snapshot-format", args.snapshot_format,
+                   "--fanout-threads", str(args.fanout_threads), "--early-repairs", str(args.early_repairs)]
         if args.repair_limit is not None:
             options += ["--repair-limit", str(args.repair_limit)]
     manifest = dict(lab=lab, head=head, sha256=digest, work=work, run_id=run_id,
@@ -302,16 +303,20 @@ def main():
                         help="server receive buffer request, enables the options below")
     parser.add_argument("--send-batch", type=int, default=1)
     parser.add_argument("--drain-limit", type=int, default=0)
+    parser.add_argument("--fanout-threads", type=int, default=1, choices=range(1, 9))
+    parser.add_argument("--early-repairs", type=int, default=0, metavar="N")
     parser.add_argument("--repair-limit", type=int, help="snapshots resent per tick, 0 for no limit")
-    parser.add_argument("--snapshot-format", choices=SNAPSHOT_FORMATS, default="full32")
+    parser.add_argument("--snapshot-format", choices=WIRE_FORMATS, default="full32")
     args = parser.parse_args()
     if ((args.receive_bytes and args.receive_bytes < 4096) or not 1 <= args.send_batch <= 64 or
             not 0 <= args.drain_limit <= 256 or (not args.receive_bytes and (
-                args.send_batch != 1 or args.drain_limit or args.repair_limit is not None or args.snapshot_format != "full32"))):
+                args.send_batch != 1 or args.drain_limit or args.early_repairs or
+                args.fanout_threads != 1 or args.repair_limit is not None or args.snapshot_format != "full32"))):
         parser.error("server options require --receive-bytes, sends of 1 to 64 and 0 to 256 reads")
     if not args.key.is_file() or args.out.exists():
         parser.error("provide an existing key and a new output directory")
-    if (min(args.players) < 2 or max(args.players) > 8192 or args.warmup < 0 or
+    if (min(args.players) < max(2, args.fanout_threads) or not 0 <= args.early_repairs <= 32 or
+            max(args.players) > 8192 or args.warmup < 0 or
             min(args.ticks, args.repeats) < 1 or len(set(args.players)) != len(args.players) or
             len(set(args.workers)) != len(args.workers) or
             any(size is not None and size < 4096

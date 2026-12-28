@@ -98,7 +98,7 @@ if(TARGET siege_simulation)
             add_executable(failing_server failing_udp.cpp
                            "${PROJECT_SOURCE_DIR}/apps/network/siege_server.cpp")
             target_include_directories(failing_server PRIVATE "${PROJECT_SOURCE_DIR}/networking/include")
-            target_link_libraries(failing_server PRIVATE siege_protocol)
+            target_link_libraries(failing_server PRIVATE siege_protocol Threads::Threads)
             add_test(NAME udp_send_failure COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/send_failure.py" $<TARGET_FILE:failing_server>)
             if(TARGET battlefield)
@@ -212,8 +212,11 @@ if(TARGET engine_vulkan)
         list(APPEND desktop_tests tools_test)
     endif()
     if(TARGET battlefield AND Python3_Interpreter_FOUND)
+        if(TARGET engine_tools)
+            set(demo_script "${PROJECT_SOURCE_DIR}/tools/cinder_demo.py")
+        endif()
         add_test(NAME battlefield_play_test COMMAND Python3::Interpreter -B
-                 "${CMAKE_CURRENT_SOURCE_DIR}/play_view.py" $<TARGET_FILE:battlefield>)
+                 "${CMAKE_CURRENT_SOURCE_DIR}/play_view.py" $<TARGET_FILE:battlefield> ${demo_script})
         list(APPEND desktop_tests battlefield_play_test)
         add_test(NAME battlefield_profile_test COMMAND Python3::Interpreter -B "${profile_test}"
                  $<TARGET_FILE:battlefield>)

@@ -45,7 +45,7 @@ dd{font-size:18px;font-weight:600}footer{margin-top:16px}#error{margin-top:6px;o
 <div class="legend" id="legend"></div>
 <canvas id="chart" aria-label="Time spent in each server stage, by tick"></canvas>
 <div class="bar"><output id="cursor" for="tick"></output><input type="range" min="1" id="tick" aria-label="Inspect tick">
-<button id="worst">Slowest tick</button><button id="closed" hidden>First skipped receive</button><button id="miss">First missed input</button><button id="sent" hidden></button></div>
+<button id="early" hidden>Next early repair</button><button id="worst">Slowest tick</button><button id="closed" hidden>First skipped receive</button><button id="miss">First missed input</button><button id="sent" hidden></button></div>
 <dl id="reading"></dl><p id="client"></p>
 <section id="network" hidden>
 <dl id="counters"></dl>
@@ -56,7 +56,7 @@ dd{font-size:18px;font-weight:600}footer{margin-top:16px}#error{margin-top:6px;o
 </section>
 </article>
 <footer>Click any tick or use the slider and arrow keys. Shading marks warm-up. In UDP trials, dashed lines mark the next tick and the dispatch budget.
-Repairs happen after dispatch and can delay the next tick. Each row is a separate replay of the same recording.</footer>
+Early repairs count toward dispatch. Later repairs can delay the next tick. Each row is a separate replay of the same recording.</footer>
 </main>
 <script type="application/json" id="results">/*RESULTS*/</script>
 <script>
@@ -70,7 +70,8 @@ function bufferName(r){
     if(!bytes)return 'Request '+fmt(r.receive_request)+' B';
     return bytes%1024===0?fmt(bytes/1024)+' KiB':fmt(bytes)+' B';
 }
-const title=r=>head.receive_requests?bufferName(r):r.send_batch?(r.send_batch===1?'sendto':'sendmmsg × '+r.send_batch)+
+const fixed=head.receive_requests?.length===1 && head.fanout_threads!=null;
+const title=r=>fixed?r.snapshot_format+' · '+r.fanout_threads+' sender'+(r.fanout_threads===1?'':'s'):head.receive_requests?bufferName(r):r.send_batch?(r.send_batch===1?'sendto':'sendmmsg × '+r.send_batch)+
     (head.drain_limits?' · '+(r.drain_limit?'read '+r.drain_limit:'no reads'):''):
     (r.snapshot_format||r.mode[0].toUpperCase()+r.mode.slice(1))+
     (r.workers?' · '+r.workers+(r.workers===1?' worker':' workers'):' only');
@@ -81,11 +82,13 @@ el('setup').textContent=head.transport+' · '+head.hz+' Hz · Seed '+head.seed;
 el('contract').textContent=head.ticks+' measured ticks after '+head.warmup+' warm-up ticks. Dispatch p99 must stay below '+
     head.budget_us/1000+' ms with complete inputs, acknowledgements and exact updates.';
 if(head.snapshot_formats||head.send_batches){
-    const label=head.receive_requests?'Server receive buffer':head.drain_limits?'Reading inputs during fanout':head.send_batches?'UDP send batching':'Snapshot comparison';
+    const label=fixed?'Snapshot fanout':head.receive_requests?'Server receive buffer':head.drain_limits?'Reading inputs during fanout':head.send_batches?'UDP send batching':'Snapshot comparison';
     document.title='Siege · '+label;
     document.querySelector('header b').textContent='SIEGE / 08';
     document.querySelector('h1').textContent=label;
-    el('contract').textContent+=head.receive_requests?
+    el('contract').textContent+=fixed?
+        ' The server sends batches of '+head.send_batches[0]+', reads up to '+head.drain_limits[0]+
+        ' packets between batches and allows '+head.early_repairs+' early repairs per tick.':head.receive_requests?
         ' Rows show the effective receive buffer. Both runs use '+head.snapshot_format+', send size '+head.send_batches[0]+
         ' and a limit of '+head.drain_limits[0]+' reads per gap.':head.drain_limits?
         ' Compare the same '+head.snapshot_format+' replay with and without nonblocking reads between outgoing groups. Dispatch includes the time spent reading.':head.send_batches?
@@ -121,12 +124,12 @@ if(head.send_batches){
         // Split the inclusive send times for the chart so each read is charged once.
         for(const {samples:s,timings_us:timings} of runs){
             if(!timings)continue;
-            s.initial_send_us=s.fanout_us.map((v,i)=>v-s.initial_drain_us[i]);
+            s.initial_send_us=s.fanout_us.map((v,i)=>v-s.initial_drain_us[i]-(s.early_us?.[i]||0));
             s.repair_send_us=s.repair_us.map((v,i)=>v-s.repair_drain_us[i]);
         }
     }
     if(head.receive_requests){
-        el('columns').children[0].textContent='Receive';
+        el('columns').children[0].textContent=fixed?'Snapshot':'Receive';
         el('units').textContent='Dispatch times in ms. TX is the server interface rate including setup and drain. Late inputs arrived after their cutoff. UDP drops count receive-buffer overflows. Totals include warm-up.';
     }
     el('overview').hidden=false;
@@ -209,6 +212,12 @@ function table(preferred){
         const item=document.createElement('span'), swatch=document.createElement('i');
         swatch.style.background=color;item.append(swatch,label);el('legend').append(item);
     }
+    const early=r.samples.early_snapshots;
+    el('early').hidden=!early?.some(Boolean);
+    el('early').onclick=()=>{
+        const next=early.findIndex((count,i)=>i>tick&&count);
+        draw(next<0?early.findIndex(Boolean):next);
+    };
     const misses=r.samples.missing_inputs?.findIndex(v=>v>0)??-1;
     el('miss').disabled=misses<0;
     el('miss').onclick=()=>draw(misses);
@@ -226,6 +235,8 @@ function table(preferred){
         if(head.send_batches){
             metric('Short sends',fmt(+r.server.initial_partial + +r.server.repair_partial),'counters');
             metric('Repair calls',fmt(r.server.repair_calls),'counters');
+            if(r.server.early_injected!=null && r.early_repairs)
+                metric('Induced losses sent early',fmt(r.server.early_injected)+' / '+fmt(r.server.injected_drops),'counters');
         }
         if(head.drain_limits)metric('Send group',fmt(r.server.drain_interval)+' packets','counters');
         metric('Closed windows',fmt(d.closed_windows),'counters');
@@ -245,7 +256,7 @@ function table(preferred){
     el('worst').textContent=r.workers?'Slowest dispatch':'Slowest update';
     el('worst').onclick=()=>{
         const values=r.samples[r.workers?'dispatch_us':'update_us'];
-        draw(values.reduce((best,v,i)=>v>values[best]?i:best,head.warmup));
+        draw(values.reduce((best,v,i)=>i>=head.warmup&&v>values[best]?i:best,head.warmup));
     };
     draw(tick);
 }
@@ -256,6 +267,7 @@ function metric(label,value,target='reading'){
 function series(){
     if(!selected.workers)return [stages[1]];
     if(head.drain_limits)return [...stages.slice(0,3),
+        ...(selected.early_repairs?[['early_us','Early repairs','#f096af']]:[]),
         ['initial_send_us','First sends','#42bdaa'],['initial_drain_us','Read during sends','#ed8be5'],
         ['repair_send_us','Repairs','#f2bc68'],['repair_drain_us','Read during repairs','#ff935a']];
     return stages.map(([key,label,color])=>[key,key==='update_us'&&selected.mode==='replication'?'Snapshot lookup':label,color]);
@@ -297,6 +309,12 @@ function draw(index){
     else metric('Wake delay',ms(s.wake_us[tick])+' ms');
     for(const [key,label] of bars)metric(label,ms(s[key][tick])+' ms');
     if(r.workers){
+        if(s.early_snapshots && r.early_repairs)metric('Early snapshots',fmt(s.early_snapshots[tick]));
+        if(r.snapshot_format==='delta8'){
+            const t=tick+1;
+            const base=t<=3||(t-1)%10===0?0:1+10*Math.floor((t-4)/10);
+            metric('Frame',base?'Delta from '+base:'Absolute');
+        }
         metric('Repair packets',fmt(s.repair_packets[tick]));metric('Missed inputs',fmt(s.missing_inputs[tick]));
         if(s.receive_window_us){
             metric('Receive window',ms(s.receive_window_us[tick])+' ms');

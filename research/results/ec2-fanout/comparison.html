@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Siege • Dense-scene capacity</title>
+<style>
+:root{color-scheme:dark;--ink:#f2f5ef;--sub:#a9bbb9;--rule:#344341;--accent:#91efc5;--warn:#ff917a;--bg:#0b1416}
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums;margin:0}
+main{max-width:1140px;margin:auto;padding:34px 5% 56px}header,nav,.bar{display:flex;justify-content:space-between;gap:10px;align-items:center;flex-wrap:wrap}
+header,b,small,button{font:600 12px/1.5 ui-monospace,monospace;letter-spacing:.06em}header,b{color:var(--accent)}
+header{border-bottom:1px solid var(--rule);padding-bottom:18px}header span:last-child,small,p{color:var(--sub)}
+h1{font-size:clamp(30px,5vw,54px);letter-spacing:-.05em;line-height:1.1;margin:34px 0 12px}
+h2{font-size:23px;letter-spacing:-.03em;margin:0}p{margin:9px 0 18px;max-width:850px;font-size:15px}
+nav{justify-content:flex-start;margin:24px 0 12px;gap:4px}
+button{cursor:pointer;padding:9px 12px;background:transparent;color:var(--sub);border:1px solid var(--rule);border-radius:5px}
+button[aria-pressed=true]{background:var(--accent);color:#0b2521;border-color:var(--accent)}
+button:hover,button:focus-visible{outline:1px solid var(--accent)}
+section{border-top:1px solid var(--rule);padding-top:20px;margin-top:30px}
+svg{width:100%;min-width:650px;display:block}text{fill:var(--sub);font:14px system-ui,sans-serif}
+text.label{fill:var(--ink);font-weight:600}.axis{font:12px ui-monospace,monospace}.plot,.details{overflow:auto}
+line{stroke:var(--rule)}.limit{stroke:#d6ac78;stroke-dasharray:4 4}
+.row{cursor:pointer;outline:none}.row:hover rect,.row:focus rect{fill:#203332}.selected rect{fill:#172928}
+#reading{border-left:3px solid var(--accent);background:#111e20;padding:14px 18px;border-radius:3px}
+table{border-collapse:collapse;text-align:right;font-size:14px;width:100%;white-space:nowrap}
+th{font-weight:500;color:var(--sub)}td,th{padding:6px 8px}td:first-child,th:first-child{text-align:left}
+.good{color:var(--accent)}.bad{color:var(--warn)}.key{display:inline-block;width:9px;height:9px;background:currentColor;border-radius:50%;margin-left:9px}
+#linkvalue{color:var(--ink);font:14px ui-monospace,monospace}input{width:100%;accent-color:var(--accent)}
+footer{margin-top:38px;border-top:1px solid var(--rule);padding-top:12px;color:var(--sub);font-size:13px}
+</style>
+<main>
+<header><span>SIEGE &nbsp; / &nbsp; NETWORK RESEARCH &nbsp; 08</span><span>27 DEC 2026 &nbsp; · &nbsp; US-EAST-2</span></header>
+<h1>Dense-scene capacity</h1>
+<p>Every player receives every other player’s state at 60 Hz. A pass requires dispatch p99 below 25 ms and complete inputs, verified updates and acknowledgements. One lost ACK fails the run.</p>
+<nav id="choices" aria-label="Study"></nav>
+<div class="bar"><h2 id="question"></h2><small><span class="key good"></span> PASS <span class="key bad"></span> FAIL</small></div>
+<p id="summary"></p>
+<div class="plot" id="plot"></div>
+<p>Each dot is one trial. Select a row for its full results. Incomplete runs have no dispatch percentile.</p>
+<div id="reading" aria-live="polite"></div>
+<section>
+<div class="bar"><h2>Outbound link calibration</h2><span id="linkvalue"></span></div>
+<p>Three receivers pulled private TCP traffic from one server. The drop from 12.48 to 1.56 Gbit/s persisted for the final 91 seconds. This test ran separately from the UDP matches.</p>
+<div class="plot" id="trace"></div>
+<input type="range" id="cursor" min="0" aria-label="Link sample">
+</section>
+<footer>Four rack-separated c7i.xlarge instances · Six replay client processes · 60 warm-up ticks · 3–7 ms downstream delay · Deliberate loss every 13 ticks. Server CPU uses one core as 100%. Transfer rates include setup and drain.</footer>
+</main>
+<script>
+const {runs,link}={"runs":{"smoke-8":[{"ok":true,"events":0,"n":8,"ticks":60,"p99":1.576,"cpu":1.0,"rate":0.0002,"miss":0,"inputs":0,"packets":515,"payload":26902,"early":4},{"ok":true,"events":0,"n":8,"ticks":60,"p99":1.507,"cpu":1.1,"rate":0.0002,"miss":0,"inputs":0,"packets":515,"payload":26902,"early":4}],"priority-1296":[{"ok":true,"events":0,"n":1296,"ticks":600,"p99":21.094,"cpu":84.6,"rate":3.2557,"miss":0,"inputs":0,"packets":4276750,"payload":4579538140,"early":0},{"ok":true,"events":0,"n":1296,"ticks":600,"p99":16.786,"cpu":84.9,"rate":3.2794,"miss":0,"inputs":0,"packets":4276750,"payload":4579538140,"early":0},{"ok":true,"events":0,"n":1296,"ticks":600,"p99":17.642,"cpu":85.1,"rate":3.2788000000000004,"miss":0,"inputs":0,"packets":4276750,"payload":4579538140,"early":0}],"priority-1440":[{"ok":true,"events":0,"n":1440,"ticks":600,"p99":22.624,"cpu":92.9,"rate":4.0192,"miss":0,"inputs":0,"packets":4751950,"payload":5635812700,"early":0},{"ok":true,"events":0,"n":1440,"ticks":600,"p99":24.026,"cpu":93.2,"rate":4.0184,"miss":0,"inputs":0,"packets":4751950,"payload":5635812700,"early":0},{"ok":false,"events":0,"n":1440,"ticks":600,"p99":25.024,"cpu":92.7,"rate":4.019,"miss":0,"inputs":0,"packets":4751950,"payload":5635812700,"early":0}],"early-1296":[{"ok":true,"events":0,"n":1296,"ticks":600,"p99":17.865,"cpu":85.7,"rate":3.2811,"miss":0,"inputs":0,"packets":4276750,"payload":4579538140,"early":5272},{"ok":true,"events":0,"n":1296,"ticks":600,"p99":17.852,"cpu":85.1,"rate":3.2989,"miss":0,"inputs":0,"packets":4276750,"payload":4579538140,"early":5272},{"ok":true,"events":0,"n":1296,"ticks":600,"p99":16.569,"cpu":84.7,"rate":3.2963,"miss":0,"inputs":0,"packets":4276750,"payload":4579538140,"early":5272}],"early-1440":[{"ok":true,"events":0,"n":1440,"ticks":600,"p99":24.276,"cpu":93.7,"rate":4.0419,"miss":0,"inputs":0,"packets":4751950,"payload":5635812700,"early":5272},{"ok":false,"events":0,"n":1440,"ticks":600,"p99":26.381,"cpu":93.5,"rate":4.0416,"miss":0,"inputs":0,"packets":4751950,"payload":5635812700,"early":5272},{"ok":true,"events":0,"n":1440,"ticks":600,"p99":24.419,"cpu":93.4,"rate":4.0419,"miss":0,"inputs":0,"packets":4751950,"payload":5635812700,"early":5272}],"parallel-1296":[{"ok":true,"events":0,"n":1296,"ticks":600,"p99":11.286,"cpu":108.7,"rate":3.2921,"miss":0,"inputs":0,"packets":4276750,"payload":4579538140,"early":5272},{"ok":true,"events":0,"n":1296,"ticks":600,"p99":11.405,"cpu":108.6,"rate":3.298,"miss":0,"inputs":0,"packets":4276750,"payload":4579538140,"early":5265},{"ok":true,"events":0,"n":1296,"ticks":600,"p99":11.282,"cpu":107.3,"rate":3.2958000000000003,"miss":0,"inputs":0,"packets":4276750,"payload":4579538140,"early":5272}],"parallel-1440":[{"ok":true,"events":0,"n":1440,"ticks":600,"p99":12.972,"cpu":120.4,"rate":4.0396,"miss":0,"inputs":0,"packets":4751950,"payload":5635812700,"early":5272},{"ok":true,"events":0,"n":1440,"ticks":600,"p99":13.177,"cpu":120.7,"rate":4.0401,"miss":0,"inputs":0,"packets":4751950,"payload":5635812700,"early":5272},{"ok":true,"events":0,"n":1440,"ticks":600,"p99":13.139,"cpu":119.7,"rate":4.0403,"miss":0,"inputs":0,"packets":4751950,"payload":5635812700,"early":5272}],"delta-1296":[{"ok":true,"events":0,"n":1296,"ticks":600,"p99":14.911,"cpu":65.0,"rate":1.8357999999999999,"miss":0,"inputs":0,"packets":2742286,"payload":2538701020,"early":4763},{"ok":true,"events":0,"n":1296,"ticks":600,"p99":14.418,"cpu":64.8,"rate":1.8388,"miss":0,"inputs":0,"packets":2742286,"payload":2538701020,"early":4666},{"ok":true,"events":0,"n":1296,"ticks":600,"p99":14.667,"cpu":65.2,"rate":1.8379,"miss":0,"inputs":0,"packets":2742286,"payload":2538701020,"early":4580}],"delta-1440":[{"ok":true,"events":0,"n":1440,"ticks":600,"p99":16.386,"cpu":72.6,"rate":2.2519,"miss":0,"inputs":0,"packets":3046990,"payload":3122701660,"early":5272},{"ok":true,"events":0,"n":1440,"ticks":600,"p99":17.09,"cpu":72.8,"rate":2.252,"miss":0,"inputs":0,"packets":3046990,"payload":3122701660,"early":5272},{"ok":true,"events":0,"n":1440,"ticks":600,"p99":18.081,"cpu":72.8,"rate":2.2519,"miss":0,"inputs":0,"packets":3046990,"payload":3122701660,"early":5272}],"combined-1296":[{"ok":true,"events":0,"n":1296,"ticks":600,"p99":10.256,"cpu":80.2,"rate":1.8288,"miss":0,"inputs":0,"packets":2742286,"payload":2538701020,"early":781},{"ok":true,"events":0,"n":1296,"ticks":600,"p99":10.276,"cpu":80.9,"rate":1.8304,"miss":0,"inputs":0,"packets":2742286,"payload":2538701020,"early":831},{"ok":true,"events":0,"n":1296,"ticks":600,"p99":10.153,"cpu":80.5,"rate":1.8303,"miss":0,"inputs":0,"packets":2742286,"payload":2538701020,"early":818}],"combined-1440":[{"ok":true,"events":0,"n":1440,"ticks":600,"p99":11.401,"cpu":90.0,"rate":2.2481,"miss":0,"inputs":0,"packets":3046990,"payload":3122701660,"early":4159},{"ok":true,"events":0,"n":1440,"ticks":600,"p99":11.535,"cpu":88.7,"rate":2.2481999999999998,"miss":0,"inputs":0,"packets":3046990,"payload":3122701660,"early":4133},{"ok":true,"events":0,"n":1440,"ticks":600,"p99":11.584,"cpu":91.1,"rate":2.2488,"miss":0,"inputs":0,"packets":3046990,"payload":3122701660,"early":4396}],"isolated-1440":[{"ok":true,"events":0,"n":1440,"ticks":600,"p99":13.801,"cpu":125.2,"rate":3.9958,"miss":0,"inputs":0,"packets":4751950,"payload":5635812700,"early":99},{"ok":true,"events":0,"n":1440,"ticks":600,"p99":13.123,"cpu":122.2,"rate":4.0184,"miss":0,"inputs":0,"packets":4751950,"payload":5635812700,"early":105},{"ok":true,"events":0,"n":1440,"ticks":600,"p99":13.183,"cpu":124.3,"rate":4.017,"miss":0,"inputs":0,"packets":4751950,"payload":5635812700,"early":88}],"scaling-1440":[{"ok":true,"events":0,"n":1440,"ticks":600,"p99":11.332,"cpu":89.9,"rate":2.2277,"miss":0,"inputs":0,"packets":3046990,"payload":3122701660,"early":164},{"ok":true,"events":0,"n":1440,"ticks":600,"p99":11.815,"cpu":89.6,"rate":2.238,"miss":0,"inputs":0,"packets":3046990,"payload":3122701660,"early":167},{"ok":true,"events":0,"n":1440,"ticks":600,"p99":11.813,"cpu":89.0,"rate":2.2385,"miss":0,"inputs":0,"packets":3046990,"payload":3122701660,"early":148}],"scaling-1728":[{"ok":false,"events":0,"n":1728,"ticks":600,"p99":16.567,"cpu":112.8,"rate":3.3481,"miss":41,"inputs":0,"packets":3773902,"payload":4475847772,"early":139},{"ok":true,"events":0,"n":1728,"ticks":600,"p99":17.953,"cpu":113.9,"rate":3.3149,"miss":0,"inputs":0,"packets":3773902,"payload":4475847772,"early":164},{"ok":true,"events":0,"n":1728,"ticks":600,"p99":17.994,"cpu":114.5,"rate":3.3456,"miss":0,"inputs":0,"packets":3773902,"payload":4475847772,"early":148}],"scaling-1920":[{"ok":false,"events":0,"n":1920,"ticks":600,"p99":22.722,"cpu":141.2,"rate":4.237,"miss":861480,"inputs":0,"packets":5460430,"payload":5552995420,"early":0},{"ok":false,"events":0,"n":1920,"ticks":600,"p99":22.848,"cpu":140.4,"rate":4.2266,"miss":843648,"inputs":76,"packets":5460430,"payload":5552995420,"early":0},{"ok":false,"events":0,"n":1920,"ticks":600,"p99":23.21,"cpu":141.9,"rate":4.2352,"miss":656334,"inputs":81,"packets":5460430,"payload":5552995420,"early":0}],"middle-1536":[{"ok":true,"events":0,"n":1536,"ticks":600,"p99":14.248,"cpu":98.8,"rate":2.5369,"miss":0,"inputs":0,"packets":3354574,"payload":3549132892,"early":192},{"ok":true,"events":0,"n":1536,"ticks":600,"p99":14.047,"cpu":97.3,"rate":2.5431,"miss":0,"inputs":0,"packets":3354574,"payload":3549132892,"early":143},{"ok":true,"events":0,"n":1536,"ticks":600,"p99":14.43,"cpu":96.9,"rate":2.542,"miss":0,"inputs":0,"packets":3354574,"payload":3549132892,"early":146}],"middle-1632":[{"ok":true,"events":0,"n":1632,"ticks":600,"p99":15.315,"cpu":105.6,"rate":2.8891,"miss":0,"inputs":0,"packets":3564238,"payload":3999071836,"early":182},{"ok":true,"events":0,"n":1632,"ticks":600,"p99":15.131,"cpu":104.3,"rate":2.8790999999999998,"miss":0,"inputs":0,"packets":3564238,"payload":3999071836,"early":184},{"ok":true,"events":0,"n":1632,"ticks":600,"p99":14.97,"cpu":103.4,"rate":2.8646,"miss":0,"inputs":0,"packets":3564238,"payload":3999071836,"early":246}],"capped-960":[{"ok":false,"events":0,"n":960,"ticks":600,"p99":10.495,"cpu":57.7,"rate":1.9139000000000002,"miss":30,"inputs":0,"packets":2534350,"payload":2519134300,"early":0},{"ok":false,"events":0,"n":960,"ticks":600,"p99":9.685,"cpu":55.0,"rate":1.8160999999999998,"miss":2,"inputs":0,"packets":2534350,"payload":2519134300,"early":0},{"ok":false,"events":0,"n":960,"ticks":600,"p99":10.123,"cpu":57.0,"rate":1.9218,"miss":41,"inputs":0,"packets":2534350,"payload":2519134300,"early":0}],"unlimited-960":[{"ok":false,"events":0,"n":960,"ticks":600,"p99":25.811,"cpu":92.4,"rate":3.5376999999999996,"miss":293526,"inputs":0,"packets":2534350,"payload":2519134300,"early":0},{"ok":false,"events":0,"n":960,"ticks":600,"p99":21.979,"cpu":93.4,"rate":3.5690999999999997,"miss":302668,"inputs":0,"packets":2534350,"payload":2519134300,"early":0},{"ok":false,"events":0,"n":960,"ticks":600,"p99":21.705,"cpu":80.6,"rate":2.9638,"miss":180833,"inputs":0,"packets":2534350,"payload":2519134300,"early":0}],"capped-early-960":[{"ok":false,"events":0,"n":960,"ticks":600,"p99":10.251,"cpu":57.1,"rate":1.9148,"miss":33,"inputs":0,"packets":2534350,"payload":2519134300,"early":87},{"ok":false,"events":0,"n":960,"ticks":600,"p99":10.074,"cpu":57.0,"rate":1.9218,"miss":36,"inputs":0,"packets":2534350,"payload":2519134300,"early":68},{"ok":false,"events":0,"n":960,"ticks":600,"p99":10.132,"cpu":57.2,"rate":1.9227,"miss":32,"inputs":0,"packets":2534350,"payload":2519134300,"early":79}],"five-minute-1440":[{"ok":true,"events":0,"n":1440,"ticks":18000,"p99":11.424,"cpu":89.6,"rate":2.3433,"miss":0,"inputs":0,"packets":83224851,"payload":85224614406,"early":2568}],"link-1440-1440":[{"ok":true,"events":0,"n":1440,"ticks":3600,"p99":11.257,"cpu":89.8,"rate":2.3258,"miss":0,"inputs":0,"packets":16870759,"payload":17278203694,"early":593}],"link-1440-long-1440":[{"ok":false,"events":22253,"n":1440,"stop":10116}],"link-1200-1200":[{"ok":true,"events":0,"n":1200,"ticks":10800,"p99":10.315,"cpu":78.5,"rate":1.6496,"miss":0,"inputs":0,"packets":41706365,"payload":35827294490,"early":928}],"link-1152-1152":[{"ok":true,"events":0,"n":1152,"ticks":3600,"p99":8.551,"cpu":61.6,"rate":1.4747999999999999,"miss":0,"inputs":0,"packets":9280231,"payload":11006353966,"early":285}]},"link":[[5.07,12.4815],[10.13,12.4807],[15.19,12.481200000000001],[20.25,12.4811],[25.31,12.4807],[30.37,12.481200000000001],[35.43,12.481],[40.49,12.4807],[45.55,12.4811],[50.61,12.4805],[55.67,12.4813],[60.74,12.4813],[65.8,12.481],[70.87,12.4804],[75.95,12.4813],[81.01,12.4811],[86.08,12.480799999999999],[91.14,12.4806],[96.2,12.481200000000001],[101.26,12.4811],[106.32,12.481],[111.38,12.4805],[116.44,12.481200000000001],[121.51,12.4815],[126.57,12.4806],[131.63,12.4809],[136.7,12.4811],[141.77,12.481],[146.83,12.480799999999999],[151.89,12.481200000000001],[156.95,12.481],[162.01,12.481],[167.08,12.4809],[172.14,12.4806],[177.2,12.4815],[182.26,12.481200000000001],[187.33,12.480799999999999],[192.39,12.4811],[197.46,12.4806],[202.51,12.480799999999999],[207.58,12.480799999999999],[212.65,12.4809],[217.71,12.481],[222.77,12.481200000000001],[227.84,12.4807],[232.89,12.4809],[237.95,12.480799999999999],[243.02,12.4813],[248.09,12.481],[253.16,12.480799999999999],[258.22,12.481],[263.28,12.4811],[268.34,12.481],[273.4,12.481200000000001],[278.46,12.4807],[283.53,12.481200000000001],[288.59,12.4811],[293.66,12.480799999999999],[298.73,12.4811],[303.78,12.4807],[308.85,12.4809],[313.91,12.4809],[318.97,12.4809],[324.03,12.4813],[329.09,12.4805],[334.15,12.4813],[339.21,12.481],[344.28,12.4809],[349.34,12.481200000000001],[354.4,12.4807],[359.47,12.4811],[364.53,12.4807],[369.59,12.4813],[374.65,12.481200000000001],[379.72,12.4807],[384.79,12.481399999999999],[389.85,12.480799999999999],[394.92,12.4809],[399.98,12.4813],[405.04,12.4806],[410.11,12.480799999999999],[415.17,12.4811],[420.24,12.4809],[425.3,12.4807],[430.36,12.4817],[435.42,12.480799999999999],[440.48,12.481],[445.54,12.480799999999999],[450.61,12.4813],[455.67,12.4807],[460.73,12.4806],[465.8,12.4815],[470.87,12.4807],[475.92,12.4809],[480.99,12.481200000000001],[486.05,12.4809],[491.12,12.4809],[496.18,12.4811],[501.24,12.481],[506.3,12.4811],[511.37,12.481200000000001],[516.43,12.480799999999999],[521.51,12.4815],[526.57,12.4803],[531.63,10.1446],[536.69,1.5597999999999999],[541.76,1.5595999999999999],[546.82,1.5597],[551.88,1.5597],[556.95,1.5597999999999999],[562.01,1.5597999999999999],[567.08,1.5595999999999999],[572.13,1.5597999999999999],[577.2,1.5595999999999999],[582.26,1.5599],[587.32,1.5597],[592.38,1.5597],[597.45,1.5597],[602.51,1.5597],[607.58,1.5597],[612.63,1.5597999999999999],[617.69,1.5595999999999999],[622.77,1.5597999999999999]]};
+const el=id=>document.getElementById(id);
+const dot=(x,y,c)=>'<circle cx="'+x+'" cy="'+y+'" r="5.2" fill="'+c+'" stroke="#102023" stroke-width="1.2"/>';
+const txt=(x,y,t,cl='',align='start')=>'<text x="'+x+'" y="'+y+'" class="'+cl+'" text-anchor="'+align+'">'+t+'</text>';
+const line=(x,y,u,v,c='')=>'<line class="'+c+'" x1="'+x+'" y1="'+y+'" x2="'+u+'" y2="'+v+'"/>';
+const scale=[1440,1536,1632,1728,1920].map(n=>[([1536,1632].includes(n)?'middle':'scaling')+'-'+n,n.toLocaleString('en-US')+' players']);
+const configs=[['priority','Grid16 · 1 sender'],['early','Grid16 · 1 + early'],['parallel','Grid16 · 2 + early'],['delta','Delta8 · 1 + early'],['combined','Delta8 · 2 + early']].map(([k,t])=>[k+'-1440',t]);
+const after=Object.keys(runs).filter(k=>k.startsWith('link-')).map(k=>{
+ const a=runs[k],n=a[0].n.toLocaleString('en-US'),v=a.find(r=>r.ticks);
+ return [k,n+' · '+(k.includes('grid')?'grid16':'delta8')+' · '+(v?(v.ticks/3600)+' min':'stopped')];
+});
+const groups=[
+ ['Players','How many players passed?', 'Two senders, delta8 and the retained early repair rule. Each count ran three times for ten measured seconds. Every trial met the timing target. Delivery failures set the upper end of this bracket.',scale],
+ ['Design','What changed at 1,440 players?', 'Each row used the same recording. The early rows used the initial selector. Two senders shortened dispatch, and delta8 reduced traffic. The tighter selector is used in the player sweep.',configs],
+ ['After calibration','How did the UDP trials hold up?', 'Each row shows a separate series after the link test. Short pauses can restore burst capacity. The event count records server bandwidth pressure across the full trial.',after]
+];
+let tab=0,row=0;
+function details(){
+ const [key,label]=groups[tab][3][row];
+ const data=runs[key];
+ let body='<b>'+label.toUpperCase()+'</b><div class="details"><table><thead><tr><th>Trial</th><th>p99 ms</th><th>CPU</th><th>TX Gbit/s</th><th>Missed inputs</th><th>Missed ACKs</th>'+(tab===2?'<th>BW events</th>':'<th>Early retries</th>')+'</tr></thead><tbody>';
+ for(const [i,d] of data.entries()){
+   const cells=d.stop?['Stopped at tick '+d.stop,'—','—','—','—',d.events]:[d.p99.toFixed(3),d.cpu+'%',d.rate.toFixed(3),d.inputs,d.miss,tab===2?d.events:d.early];
+   body+='<tr><td class="'+(d.ok?'good':'bad')+'">'+(i+1)+' · '+(d.ok?'Pass':d.stop?'Incomplete':'Fail')+'</td>'+cells.map(x=>'<td>'+x.toLocaleString('en-US')+'</td>').join('')+'</tr>';
+ }
+ el('reading').innerHTML=body+'</tbody></table></div>';
+}
+function chart(){
+ const [name,question,summary,rows]=groups[tab],h=56+rows.length*46, x=v=>226+20*v;
+ el('question').textContent=question;el('summary').textContent=summary;
+ const svg=content=>'<svg viewBox="0 0 930 '+h+'" role="group" aria-label="Dispatch p99 by condition">'+content+'</svg>';
+ let s=txt(10,16,tab===1?'CONFIGURATION':'WORKLOAD','axis')+txt(226,16,'DISPATCH P99  /  ms','axis')+txt(915,16,'PASS','axis','end');
+ for(let v=0;v<=30;v+=5)s+=line(x(v),26,x(v),h-22,v===25?'limit':'')+txt(x(v),h-4,v===25?'25 ms':v,'axis','middle');
+ rows.forEach(([key,text],i)=>{
+   const y=50+i*46,data=runs[key],p=data.filter(r=>r.ok).length,vals=data.filter(r=>!r.stop).map(r=>r.p99);
+   s+='<g data-i="'+i+'" tabindex="0" role="button" aria-pressed="'+(i===row)+'" class="row '+(i===row?'selected':'')+'"><rect x="0" width="930" y="'+(y-21)+'" height="42" rx="5" fill="transparent" opacity=".82"/>';
+   s+=txt(10,y+5,text,'label')+txt(915,y+5,p+' / '+data.length,'label','end');
+   if(vals.length){
+    s+=line(x(Math.min(...vals)),y,x(Math.max(...vals)),y);
+    s+=txt(x(Math.max(...vals))+10,y+5,Math.max(...vals).toFixed(2),'axis');
+   }else s+=txt(236,y+5,'No complete trial');
+   data.forEach((r,j)=>{if(!r.stop)s+=dot(x(r.p99),y+10*(j-(data.length-1)/2),r.ok?'#91efc5':'#ff917a')});
+   s+='</g>';
+ });
+ el('plot').innerHTML=svg(s);
+ el('plot').querySelectorAll('g').forEach((g,i)=>{
+  const pick=()=>{row=i;chart();el('plot').querySelectorAll('g')[i].focus({preventScroll:true})};
+  g.onclick=pick;g.onkeydown=e=>{if(['Enter',' '].includes(e.key)){e.preventDefault();pick()}};
+ });
+ [...el('choices').children].forEach((b,i)=>b.setAttribute('aria-pressed',i===tab));details();
+}
+function showLink(){
+ const i=+el('cursor').value,[time,rate]=link[i],x=t=>76+824*t/link.at(-1)[0],y=v=>183-v*12;
+ let s='';
+ for(const v of [12.5,8,4,1.562])s+=txt(60,y(v)+4,v,'axis','end')+line(76,y(v),900,y(v),v===1.562?'limit':'');
+ for(let t=0;t<=600;t+=100)s+=txt(x(t),203,t+' s','axis','middle');
+ s+='<polyline fill="none" stroke="#91efc5" stroke-width="2.5" points="'+link.map(([t,v])=>x(t)+','+y(v)).join(' ')+'"/>';
+ s+=line(x(time),12,x(time),184)+dot(x(time),y(rate),'#fff');
+ el('trace').innerHTML='<svg viewBox="0 0 930 215" role="img" aria-label="Link throughput falls from 12.48 to 1.56 gigabits per second">'+s+'</svg>';
+ el('linkvalue').textContent=time.toFixed(1)+' s  ·  '+rate.toFixed(3)+' Gbit/s';
+}
+groups.forEach(([name],i)=>{
+ const b=document.createElement('button');b.textContent=name;
+ b.onclick=()=>{tab=i;row=0;chart()};el('choices').append(b);
+});
+el('cursor').max=link.length-1;el('cursor').value=link.length-1;el('cursor').oninput=showLink;showLink();chart();
+</script>
+</html>

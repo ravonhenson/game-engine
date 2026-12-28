@@ -15,7 +15,48 @@ int main() {
     using namespace siege;
     using namespace siege::wire;
     constexpr Time session = 123'456;
-    const Time expiry      = cutoff(session, 1 + retries + 1);
+    {
+        DeliveryWindow window(session, 80, 3, Policy::strict);
+        auto frame = spawn_state(80);
+        frame.tick = 1;
+        (void)window.publish(frame);
+        for (unsigned i = 1; i <= 78; ++i)
+            if (i != 3 && i != 37) CHECK(window.acknowledge({session, 1, i}, session));
+        CHECK(window.early_repairs(2, 0, 0).players.empty());
+        auto early = window.early_repairs(2, 5, 1);
+        CHECK(early.frame->tick == 1 && early.players == std::vector<unsigned>{36});
+        const auto post = window.repairs(2, 0);
+        CHECK(post.size() == 1 && post[0].players == std::vector<unsigned>{2, 78, 79});
+        frame.tick = 2;
+        (void)window.publish(frame);
+        for (unsigned i = 1; i <= 80; ++i)
+            if (i != 37 && i != 5) CHECK(window.acknowledge({session, 2, i}, cutoff(session, 2)));
+        // A repeat offender keeps the ordinary retry path. Age two is still eligible.
+        CHECK(window.early_repairs(3, 0, 8).players == std::vector<unsigned>{4});
+        const auto again = window.repairs(3, 0);
+        CHECK(again.size() == 3 && again[1].frame->tick == 2 &&
+              again[1].players == std::vector<unsigned>{36});
+        CHECK(again[2].frame->tick == 1 && again[2].players == std::vector<unsigned>{36});
+    }
+    {
+        DeliveryWindow jitter(session, 32, 6, Policy::strict);
+        auto frame = spawn_state(32);
+        for (Tick t = 1; t <= 6; ++t) {
+            frame.tick = t;
+            (void)jitter.publish(frame);
+            for (unsigned i = 1; i <= 32; ++i)
+                if (!(t == 1 && i == 16) && !((t <= 2 || t == 6) && i == 17))
+                    CHECK(jitter.acknowledge({session, t, i}, cutoff(session, t)));
+            // An adjacent pair is probably in flight. Even when all ACKs
+            // arrive by the ordinary pass, remember the earlier delay.
+            const auto pass = jitter.early_repairs(t + 1, 0, 8);
+            CHECK(pass.players.empty());
+            for (unsigned i : {16, 17})
+                CHECK(jitter.acknowledge({session, t, i}, cutoff(session, t + 1)));
+            CHECK(jitter.repairs(t + 1, 0).empty());
+        }
+    }
+    const Time expiry = cutoff(session, 1 + retries + 1);
     CHECK(expiry == session + 50'000);
     for (unsigned ticks : {1, 3, 4}) {
         DeliveryWindow deliveries(session, 2, ticks, Policy::strict);
@@ -123,26 +164,47 @@ int main() {
     CHECK(compact.acknowledge(*restored.ack, cutoff(session, 2)));
     CHECK(frame.acknowledged[288] && compact.acknowledged() == 1);
 
-    // Resends go to isolated losses first, with each player's final attempt ahead
-    // of a first one. Players missing both frames come last.
+    // Resends go first to players who are usually on time, and a first attempt goes
+    // before a second. Players whose ACKs keep missing the first resend come last.
     DeliveryWindow window(session, 5, 4, Policy::strict);
     auto crowd = spawn_state(5);
-    crowd.tick = 1;
-    CHECK(window.publish(crowd).tick == 1 && window.repairs(1, 0).empty());
-    auto ack = [&](Tick tick, PlayerId id) {
-        return window.acknowledge({session, tick, id}, cutoff(session, 2) + 1);
+    auto send  = [&](Tick tick) {
+        crowd.tick = tick;
+        return window.publish(crowd).tick == tick;
     };
-    // Player 1 has everything, 2 lost the old frame, 3 the new one, 4 and 5 both.
-    CHECK(ack(1, 1) && ack(1, 3));
+    auto ack = [&](Tick tick, PlayerId id) {
+        return window.acknowledge({session, tick, id}, cutoff(session, tick) + 1);
+    };
+    using Players = std::vector<unsigned>;
+    // Players 4 and 5 are late from the start. Player 2 loses tick 1.
+    CHECK(send(1) && window.repairs(1, 0).empty() && ack(1, 1) && ack(1, 3) && send(2));
     auto passes = window.repairs(2, 0);
     CHECK(passes.size() == 1 && passes[0].frame->tick == 1);
-    CHECK(passes[0].players == std::vector<unsigned>{1, 3, 4});
-    crowd.tick = 2;
-    CHECK(window.publish(crowd).tick == 2 && ack(2, 1) && ack(2, 2));
+    CHECK(passes[0].players == Players{1, 3, 4});
+    // Player 3 now loses tick 2. Its first attempt precedes every other resend.
+    CHECK(ack(2, 1) && ack(2, 2) && send(3));
     passes = window.repairs(3, 4);
     CHECK(passes.size() == 4);
-    CHECK(passes[0].frame->tick == 1 && passes[0].players == std::vector<unsigned>{1});
-    CHECK(passes[1].frame->tick == 2 && passes[1].players == std::vector<unsigned>{2});
-    CHECK(passes[2].frame->tick == 1 && passes[2].players == std::vector<unsigned>{4, 3});
-    CHECK(passes[3].frame->tick == 2 && passes[3].players == std::vector<unsigned>{4, 3});
+    CHECK(passes[0].frame->tick == 2 && passes[0].players == Players{2});
+    CHECK(passes[1].frame->tick == 1 && passes[1].players == Players{1});
+    CHECK(passes[2].frame->tick == 2 && passes[2].players == Players{4, 3});
+    CHECK(passes[3].frame->tick == 1 && passes[3].players == Players{4, 3});
+    // An occasional on-time ACK does not make a slow client look reliable.
+    CHECK(ack(3, 1) && ack(3, 2) && ack(3, 3) && ack(3, 4) && send(4));
+    passes = window.repairs(4, 0);
+    CHECK(passes.size() == 3 && passes[0].frame->tick == 2 && passes[0].players == Players{2});
+    CHECK(passes[1].frame->tick == 3 && passes[1].players == Players{4});
+    CHECK(passes[2].frame->tick == 2 && passes[2].players == Players{3, 4});
+    // Three late ACKs fade after eight on-time ones, down to a single step.
+    DeliveryWindow later(session, 2, 20, Policy::strict);
+    auto pair = spawn_state(2);
+    for (Tick t = 1; t <= 13; ++t) {
+        pair.tick = t;
+        CHECK(later.publish(pair).tick == t);
+        passes = later.repairs(t, 0);
+        CHECK(later.acknowledge({session, t, 1}, cutoff(session, t) + 1));
+        if (t > 3 && t < 12) CHECK(later.acknowledge({session, t, 2}, cutoff(session, t) + 1));
+    }
+    // Only tick 12 is outstanding, for the client that used to be slow.
+    CHECK(passes.size() == 1 && passes[0].players == Players{1});
 }

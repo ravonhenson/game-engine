@@ -12,9 +12,10 @@ from network_study import rows
 from verify_match import report, send_failure
 
 
-def run(server, trace, scenario, batch, limit=0, repairs=0):
+def run(server, trace, scenario, batch, limit=0, repairs=0, threads=1):
     return subprocess.run([server, "--players", "145", "--ticks", "3", "--trace", trace,
-                           "--send-batch", str(batch), "--drop-every", "1", "--drain-limit", str(limit), "--repair-limit", str(repairs)],
+                           "--send-batch", str(batch), "--drop-every", "1", "--drain-limit", str(limit),
+                           "--repair-limit", str(repairs), "--fanout-threads", str(threads)],
                           env=dict(os.environ, TEST_SEND_FAILURE=scenario),
                           capture_output=True, text=True, timeout=3)
 
@@ -31,7 +32,7 @@ def check(server, trace, scenario, code, dispatch, failed, completed, batch):
     # on initial sends. Each interruption is at player two's second fragment.
     initial_sent, repair_sent = {
         "first": (2, 0), "initial": (289 + 2, 0),
-        "repair": (2 * 289, 3), "drain": (3 * 289, 4 * 290 + 3),
+        "repair": (2 * 289, 3), "drain": (3 * 289, 3 * 290 + 3),
     }[scenario]
     expected = dict(phase="initial" if initial else "repair", player="2", send_api=api,
                     send_batch=str(batch), initial_partial=str(int(batch > 1 and initial)),
@@ -61,6 +62,19 @@ def check(server, trace, scenario, code, dispatch, failed, completed, batch):
     raise AssertionError("rescored a failed dispatch")
 
 
+def worker_error(server, trace, batch):
+    # Sender zero finishes 72 players minus one dropped fragment. Sender
+    # one accepts three packets before the second fragment for player 74 fails.
+    result = run(server, trace, "worker", batch, threads=2)
+    failure = send_failure(result.stdout, trace)
+    info = failure["server_failure"]
+    expected = dict(player="74", fragment="1", dispatch_tick="1", errno=str(errno.ENOBUFS),
+                    initial_packets="146", initial_partial=str(int(batch > 1)), fanout_threads="2")
+    if (result.returncode != 1 or failure["partial_trace"] or
+            any(info.get(key) != value for key, value in expected.items())):
+        raise AssertionError(result)
+
+
 def interleave(server, folder, batch):
     trace, log = folder / "reads.csv", folder / "reads.txt"
     result = run(server, trace, "interleave", batch, 2)
@@ -88,6 +102,7 @@ if __name__ == "__main__":
         for batch in (1, 32):
             interleave(sys.argv[1], Path(folder), batch)
         for batch in (1, 8):
+            worker_error(sys.argv[1], Path(folder) / "worker.csv", batch)
             check(sys.argv[1], Path(folder) / "first.csv", "first", errno.EWOULDBLOCK, 1, 1, 0, batch)
             check(sys.argv[1], Path(folder) / "initial.csv", "initial", errno.ENOBUFS, 2, 2, 1, batch)
             check(sys.argv[1], Path(folder) / "repair.csv", "repair", errno.EAGAIN, 2, 1, 1, batch)

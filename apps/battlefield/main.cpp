@@ -184,7 +184,7 @@ int main(int argc, char** argv) try {
            "Usage: battlefield --play [--players N] [--demo] [--single-shadow]\n"
            "           [--capture FILE.png --tick N | --frames DIR]\n"
            "       battlefield --live (--replay FILE | --players N --ticks N) [--player ID] "
-           "[--port N]\n"
+           "[--port N] [--metrics FILE]\n"
            "       battlefield [--replay FILE | --players N --ticks N --seed N] [--time SECONDS] "
            "[--fps N]\n"
            "    [--scene dusk|classic] [--camera breach|gate|overview]\n"

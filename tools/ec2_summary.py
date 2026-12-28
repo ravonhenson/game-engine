@@ -16,7 +16,7 @@ ALLOWANCES = ("bw_in", "bw_out", "pps", "conntrack", "linklocal")
 # IPv4 addresses, EC2 and VPC resource IDs, ARNs, account numbers and SSH keys.
 # Twelve digits inside a longer hexadecimal hash or in a byte counter are not an account number.
 PRIVATE = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])|\b(?:i|vpc|subnet|sg|eni|ami|igw|pg)-"
-                     r"[0-9a-f]{8,17}\b|arn:aws|(?<![0-9a-f])(?<!_bytes\":)(?<!_bytes\":\")\d{12}(?![0-9a-f])|ssh-ed25519")
+                     r"[0-9a-f]{8,17}\b|arn:aws|(?<![0-9a-f])(?<!_bytes=)(?<!_bytes\":)(?<!_bytes\":\")\d{12}(?![0-9a-f])|ssh-ed25519")
 
 
 def thirds(values):
@@ -47,6 +47,12 @@ def reduce_trial(head, run):
         # Keep the last words of a process that died before writing its trace.
         out["logs"] = [log.strip().splitlines()[-1:] for log in run.get("logs", [])]
         out["server_counters"] = (run.get("counters") or [None])[0]
+        if "server_failure" in run:
+            failure = run["server_failure"]
+            out["send_failure"] = {key: failure[key] for key in (
+                "phase", "dispatch_tick", "failed_tick", "last_complete_tick", "player",
+                "fragment", "errno", "temporary", "sndbuf_bytes") if key in failure}
+            out["partial_missing_inputs"] = sum(r["missing_inputs"] for r in run["partial_trace"])
         return out
     warmup, samples, server = head["warmup"], run["samples"], run["server"]
     dispatch = samples["dispatch_us"][warmup:]
@@ -66,6 +72,13 @@ def reduce_trial(head, run):
         late_inputs=int(server["late_inputs"]), acked=server["acked"],
         remote_updates=[c["remote_updates"] for c in clients],
         injected_drops=int(server["injected_drops"]), repair_packets=int(server["repair_packets"]),
+        initial_packets=int(server["initial_packets"]), initial_bytes=int(server["initial_bytes"]),
+        snapshot_format=server["snapshot_format"], fanout_threads=int(server.get("fanout_threads", 1)),
+        early_limit=int(server.get("early_repairs", 0)),
+        early_snapshots=sum(samples.get("early_snapshots", [])),
+        early_injected=int(server["early_injected"]) if "early_injected" in server else None,
+        repair_snapshots=int(server["repair_snapshots"]) if "repair_snapshots" in server else None,
+        delta_repairs=int(server.get("delta_repairs", 0)),
         repair_limit=int(server.get("repair_limit", 0)),
         repair_deferred=int(server.get("repair_deferred", 0)),
         payload_bytes=int(server["payload_bytes"]),

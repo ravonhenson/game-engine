@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import ec2_summary
+from ec2_link import plateau
 import run_distributed_benchmark as study
 from baseline_report import read_matrix
 from host_study import capture
@@ -24,6 +25,17 @@ def check(condition, message):
 
 
 def planning():
+    def sample(rate=1560, allowance=10, pps=0):
+        return dict(worker_rx_mbps=rate,
+                    hosts=[dict(us=5_000_000, bw_out=allowance, bw_in=0, pps=pps)])
+
+    history = [sample(12000, 0)] * 5 + [sample()] * 17
+    check(not plateau(history, 1562), "classified a short slowdown as sustained")
+    check(plateau(history + [sample()], 1562), "missed sustained server bandwidth pressure")
+    for invalid in (sample(12000), sample(allowance=0), sample(pps=1), sample(700)):
+        check(not plateau(history + [invalid], 1562), "ambiguous link bottleneck")
+    check(not plateau([sample()] * 9 + [sample(12000)] + [sample()] * 9, 1562),
+          "combined nonconsecutive samples")
     trials = list(study.schedule(study.STUDY, False))
     check([t[1] for t in trials] == [1, 2] and all(t[2] == study.STUDY for t in trials), "sweep")
     check(study.trial_flags(study.STUDY) == "--players 288 320 336 432 --ticks 600 --warmup 60 "
@@ -167,7 +179,7 @@ cpu0 10 0 {} 100 0 0 5 0 0 0
           server["sysctl"] == {"rmem_default": 212992}, "wrong host counters")
     ec2_summary.sanitized(json.dumps(passed), "trial")
     ec2_summary.sanitized("ac6e266196855959b96d", "hash")
-    ec2_summary.sanitized('"tx_bytes":102200577082,"payload_bytes":"102200577082"', "counters")
+    ec2_summary.sanitized('"tx_bytes":102200577082,"payload_bytes":"102200577082" initial_bytes=154216304646', "counters")
     for secret in ("10.77.0.10", "i-0123456789abcdef0", "123456789012",
                    '"account":"123456789012"'):
         TestCase().assertRaisesRegex(ValueError, "identifying", ec2_summary.sanitized, secret, "x")

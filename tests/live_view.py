@@ -9,10 +9,13 @@ launcher = Path(__file__).resolve().parents[1] / "tools/live_battlefield.py"
 with tempfile.TemporaryDirectory() as folder:
     image = Path(folder) / "frame.png"
     trace = Path(folder) / "presentation.csv"
+    server = Path(folder) / "ticks.csv"
+    metrics = Path(folder) / "dispatch.csv"
     result = subprocess.run([sys.executable, "-B", launcher, "--build", sys.argv[1],
                              "--ticks", "90", "--players", "16", "--player", "12", "--drop-every", "6",
                              "--policy", "eventual", "--buffer-ticks", "8", "--frame-trace", trace,
-                             "--time", "0.75", "--capture", image], check=True,
+                             "--server-trace", server, "--metrics", metrics,
+                             "--time", "1.25", "--capture", image], check=True,
                             stdout=subprocess.PIPE, text=True)
     print(result.stdout)
     if "mismatches=0" not in result.stdout or "confirmed=90" not in result.stdout:
@@ -25,6 +28,20 @@ with tempfile.TemporaryDirectory() as folder:
         frames = list(csv.DictReader(data))
     if not frames or not any(0 < float(row["alpha"]) < 1 for row in frames):
         raise AssertionError("no fractional playback sample")
+    with server.open() as data:
+        ticks = list(csv.DictReader(data))
+    with metrics.open() as data:
+        window, = csv.DictReader(data)
+    dispatched = [int(r["dispatched_us"]) for r in ticks[:60]]
+    times = sorted(t - int(r["cutoff_us"]) for t, r in zip(dispatched, ticks))
+    late = sum(t >= int(r["cutoff_us"]) for t, r in zip(dispatched, ticks[1:]))
+    if (int(window["p50_us"]) != times[29] or int(window["p99_us"]) != times[59]
+            or int(window["late_ticks"]) != late or int(window["payload_bytes"]) <= 0
+            or int(window["elapsed_us"]) != int(ticks[59]["finished_us"]) - int(ticks[0]["cutoff_us"])):
+        raise AssertionError("dispatch panel disagrees with the authoritative trace")
+    if not any(row["metrics_tick"] == "60" and row["visible"] and 0 <= int(row["visible"]) <= 16
+               for row in frames):
+        raise AssertionError("missing server or renderer metrics in the presentation trace")
     for row in frames:
         if not int(row["remote_tick"]) <= int(row["confirmed"]) <= int(row["sent"]):
             raise AssertionError("sampled future state")

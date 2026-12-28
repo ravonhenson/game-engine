@@ -1,6 +1,7 @@
 """Run the authoritative server and the interactive Vulkan client on localhost."""
 import argparse
 from contextlib import ExitStack
+from itertools import combinations
 from pathlib import Path
 import subprocess
 import sys
@@ -29,6 +30,8 @@ def main():
     parser.add_argument("--delay-us", type=int, default=3000)
     parser.add_argument("--jitter-us", type=int, default=4000)
     parser.add_argument("--frame-trace", type=Path)
+    parser.add_argument("--server-trace", type=Path, help="keep the per-tick server CSV")
+    parser.add_argument("--metrics", type=Path, help="keep one CSV row per 60 server ticks")
     parser.add_argument("--capture", type=Path)
     parser.add_argument("--time", type=float, default=0)
     args = parser.parse_args()
@@ -41,12 +44,19 @@ def main():
 
     with tempfile.TemporaryDirectory() as path:
         recording = Path(path) / "live.trace"
+        metrics = args.metrics or Path(path) / "dispatch.csv"
+        paths = [metrics, args.server_trace, args.frame_trace, args.capture]
+        for a, b in combinations(filter(None, paths), 2):
+            if a.resolve() == b.resolve() or (a.exists() and b.exists() and a.samefile(b)):
+                parser.error("trace and capture paths must be distinct")
         roster = ["--players", str(args.players), "--ticks", str(args.ticks)]
         if not args.split or args.players > 1:
             subprocess.run([args.build / "breach", *roster, "--seed", str(args.seed),
                             "--record", recording], check=True)
-        command = [args.build / "siege_server", *roster, "--port", "0", "--policy",
+        command = [args.build / "siege_server", *roster, "--metrics", metrics, "--port", "0", "--policy",
                    args.policy, "--drop-every", str(args.drop_every), "--drop-player", str(args.player)]
+        if args.server_trace:
+            command.extend(["--trace", args.server_trace])
         with ExitStack() as stack:
             server = launch(stack, command)
             ready = server.stdout.readline()
@@ -65,7 +75,7 @@ def main():
                                               "--replay", recording, "--player", str(first),
                                               "--count", str(count), *connection]))
             source = roster if args.split else ["--replay", recording]
-            view = [args.build / "battlefield", "--live", *source, *connection,
+            view = [args.build / "battlefield", "--live", *source, *connection, "--metrics", metrics,
                     "--player", str(args.player), "--buffer-ticks", str(args.buffer_ticks)]
             if args.capture:
                 view.extend(["--capture", args.capture, "--time", str(args.time)])

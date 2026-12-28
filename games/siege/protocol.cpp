@@ -34,23 +34,30 @@ struct Layout {
     unsigned capacity, stride;
     unsigned groups(unsigned n) const { return (n + capacity - 1) / capacity; }
 };
-constexpr Layout layout(SnapshotFormat format) {
+constexpr Layout layout(SnapshotFormat format, Tick tick) {
     switch (format) {
         case SnapshotFormat::full32: return {group_size, 8};
         case SnapshotFormat::grid16: return {2 * group_size, 4};
         case SnapshotFormat::grid16_fixed: return {group_size, 4};
+        case SnapshotFormat::delta8:
+            return baseline_tick(tick) ? Layout{4 * group_size, 2} : Layout{2 * group_size, 4};
     }
     return {};
 }
-std::uint16_t grid_coordinate(int mm) {
+int grid_coordinate(int mm) {
     // Siege currently moves by 35 or 50 mm from spawns on this grid.
     // Reject a changed simulation contract before silently rounding positions.
     if (mm < -bound || mm > bound || mm % grid_mm)
         throw std::invalid_argument("position outside the 5 mm snapshot grid");
-    return std::uint16_t(mm / grid_mm);
+    return mm / grid_mm;
+}
+std::uint8_t delta(int mm, int base) {
+    const int d = grid_coordinate(mm) - grid_coordinate(base);
+    if (d < INT8_MIN || d > INT8_MAX) throw std::invalid_argument("snapshot delta out of range");
+    return std::uint8_t(d);
 }
 bool valid(const Fragment& p) {
-    const auto spec = layout(p.format);
+    const auto spec = layout(p.format, p.tick);
     return spec.capacity && p.session && p.tick && p.players && p.players <= max_players &&
            p.index < spec.groups(p.players) &&
            p.positions.size() ==
@@ -106,8 +113,12 @@ Bytes encode(ClockReply r) {
     return out;
 }
 
-std::vector<Bytes> encode(Time session, const Snapshot& snapshot, SnapshotFormat format) {
-    const auto spec = layout(format);
+std::vector<Bytes> encode(Time session, const Snapshot& snapshot, SnapshotFormat format,
+                          const Snapshot* baseline) {
+    const auto spec = layout(format, snapshot.tick);
+    if (spec.stride == 2 && (!baseline || baseline->tick != baseline_tick(snapshot.tick) ||
+                             baseline->players.size() != snapshot.players.size()))
+        throw std::invalid_argument("missing or mismatched delta baseline");
     if (!spec.capacity || !session || !snapshot.tick || snapshot.players.empty() ||
         snapshot.players.size() > max_players)
         throw std::invalid_argument("invalid snapshot");
@@ -129,6 +140,11 @@ std::vector<Bytes> encode(Time session, const Snapshot& snapshot, SnapshotFormat
             if (format == SnapshotFormat::full32) {
                 put(out, std::uint32_t(p.x), 4);
                 put(out, std::uint32_t(p.z), 4);
+            } else if (spec.stride == 2) {
+                const auto& base = baseline->players[i];
+                if (base.id != p.id) throw std::invalid_argument("unordered baseline roster");
+                put(out, delta(p.x, base.x), 1);
+                put(out, delta(p.z, base.z), 1);
             } else {
                 put(out, grid_coordinate(p.x), 2);
                 put(out, grid_coordinate(p.z), 2);
@@ -182,6 +198,7 @@ std::optional<Message> decode(std::span<const std::uint8_t> bytes) {
             return response;
         }
         case std::uint8_t(SnapshotFormat::full32):
+        case std::uint8_t(SnapshotFormat::delta8):
         case std::uint8_t(SnapshotFormat::grid16):
         case std::uint8_t(SnapshotFormat::grid16_fixed): {
             if (bytes.size() < 34) return {};
@@ -241,8 +258,15 @@ bool Assembler::verified(const Fragment& p) const {
 
 PublishedSnapshot Assembler::receive(const Fragment& p) {
     if (!valid(p) || p.session != session_ || p.players != players_) return {};
-    const auto spec = layout(p.format);
-    auto& slot      = slots_[p.tick % slots_.size()];
+    const auto spec      = layout(p.format, p.tick);
+    const Snapshot* base = nullptr;
+    if (spec.stride == 2) {
+        const auto tick = baseline_tick(p.tick);
+        base            = anchors_[anchor_slot(tick)].get();
+        // Leave the slot untouched. A repair can succeed once the anchor arrives.
+        if (!base || base->tick != tick) return {};
+    }
+    auto& slot = slots_[p.tick % slots_.size()];
     if (p.tick < slot.state.tick) return {};
     if (p.tick != slot.state.tick) {
         slot.state.tick = p.tick;
@@ -255,12 +279,14 @@ PublishedSnapshot Assembler::receive(const Fragment& p) {
     }
     if (slot.format != p.format || slot.checksum != p.checksum || slot.seen[p.index]) return {};
     Reader r{p.positions};
-    auto coordinate = [&]() -> int {
+    auto coordinate = [&](int origin) -> int {
+        if (base) return origin + std::int8_t(r.get(1)) * grid_mm;
         if (p.format == SnapshotFormat::full32) return std::int32_t(r.word());
         return std::int16_t(r.get(2)) * grid_mm;
     };
     for (unsigned i = p.index * spec.capacity; !r.bytes.empty(); ++i) {
-        const int x = coordinate(), z = coordinate();
+        const int x = coordinate(base ? base->players[i].x : 0);
+        const int z = coordinate(base ? base->players[i].z : 0);
         if (x < -bound || x > bound || z < -bound || z > bound) return {};
         slot.state.players[i] = {i + 1, x, z};
     }
@@ -270,6 +296,10 @@ PublishedSnapshot Assembler::receive(const Fragment& p) {
         throw std::runtime_error("corrupt snapshot at tick " + std::to_string(p.tick));
     auto verified = std::make_shared<const Snapshot>(std::move(slot.state));
     slot.verified = true;
+    if (p.format == SnapshotFormat::delta8 && is_anchor(p.tick)) {
+        auto& anchor = anchors_[anchor_slot(p.tick)];
+        if (!anchor || anchor->tick < p.tick) anchor = verified;
+    }
     if (!latest_ || p.tick > latest_->tick) {
         previous_ = latest_ && p.tick - latest_->tick == 1 ? latest_ : nullptr;
         latest_   = verified;

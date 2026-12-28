@@ -15,6 +15,64 @@ int main() {
     using namespace siege;
     using namespace siege::wire;
     constexpr Time epoch = 100'000;
+    {
+        constexpr auto format = SnapshotFormat::delta8;
+        CHECK(!baseline_tick(1) && !baseline_tick(2) && !baseline_tick(3));
+        CHECK(baseline_tick(4) == 1 && !baseline_tick(11));
+        CHECK(baseline_tick(13) == 1 && baseline_tick(14) == 11);
+        auto anchor = spawn_state(577);
+        anchor.tick = 1;
+        auto moved  = anchor;
+        moved.tick  = 13;
+        moved.players[0].x += 600;
+        moved.players[1].z -= 600;
+        auto next    = anchor;
+        next.tick    = 11;
+        auto key     = encode(epoch, anchor, format);
+        auto changes = encode(epoch, moved, format, &anchor);
+        CHECK(key.size() == 3 && changes.size() == 2);
+        CHECK(changes[0].size() == 1186 && changes[1].size() == 36);
+        auto part = [](const Bytes& packet) { return std::get<Fragment>(*decode(packet)); };
+        Assembler client(epoch, 577);
+        CHECK(!client.receive(part(changes[0])));
+        CHECK(!client.receive(part(key[2])) && !client.receive(part(key[0])));
+        CHECK(!client.receive(part(changes[1])) && !client.latest());
+        CHECK(client.receive(part(key[1])) && *client.latest() == anchor);
+        // Tick 11 can arrive before a tick still relative to tick 1.
+        for (const auto& packet : encode(epoch, next, format))
+            (void)client.receive(part(packet));
+        CHECK(*client.latest() == next);
+        CHECK(!client.receive(part(changes[1])));
+        CHECK(client.receive(part(changes[0])) && *client.latest() == moved);
+        CHECK(client.verified(part(changes[0])));
+        auto truncated = changes[1];
+        truncated.pop_back();
+        CHECK(!decode(truncated));
+        auto rejects = [&](const Snapshot* base) {
+            try {
+                (void)encode(epoch, moved, format, base);
+            } catch (const std::invalid_argument&) {
+                return true;
+            }
+            return false;
+        };
+        CHECK(rejects(nullptr) && rejects(&next));
+        moved.players[0].x += 40;
+        CHECK(rejects(&anchor));
+        moved.players[0].x -= 41;
+        CHECK(rejects(&anchor));
+        moved.tick = 14;
+        moved.players[0].x -= 599;
+        auto corrupt = encode(epoch, moved, format, &next);
+        corrupt[0][34] ^= 1;
+        CHECK(!client.receive(part(corrupt[0])));
+        try {
+            (void)client.receive(part(corrupt[1]));
+            CHECK(false);
+        } catch (const std::runtime_error&) {
+            CHECK(client.latest()->tick == 13);
+        }
+    }
     CHECK(cutoff(epoch, 61) == epoch + 1'000'000);
     const auto input = encode(Input{epoch, 42, {7, -1, 1}});
     CHECK(input == Bytes{'S', 'G', 1, 3, 0, 0, 0,  0, 0, 1, 0x86, 0xa0, 0,

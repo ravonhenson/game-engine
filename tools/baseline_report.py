@@ -25,6 +25,9 @@ def read_matrix(path):
                run.get("send_batch"), run.get("drain_limit"), run.get("receive_request"))
         if key not in remaining:
             raise ValueError(f"duplicate or unknown trial {key}")
+        for setting in ("fanout_threads", "early_repairs", "repair_limit"):
+            if head.get(setting) != run.get(setting):
+                raise ValueError(f"inconsistent {setting} for {key}")
         remaining.remove(key)
         # Keep timeouts and socket errors visible, even without a complete trace.
         if "timings_us" not in run:
@@ -74,7 +77,8 @@ def main():
 
     if "receive_requests" in head:
         print(f"Fixed settings · {head['snapshot_format']} · send size {head['send_batches'][0]} · "
-              f"read limit {head['drain_limits'][0]}")
+              f"read limit {head['drain_limits'][0]} · senders {head.get('fanout_threads', 1)} · "
+              f"early repair cap {head.get('early_repairs', 0)}")
         for request in head["receive_requests"]:
             effective = next((r["server"]["rcvbuf_bytes"] for r in runs
                               if r["receive_request"] == request and "timings_us" in r), None)

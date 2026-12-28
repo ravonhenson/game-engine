@@ -13,7 +13,7 @@ using namespace siege::wire;
 constexpr unsigned players = group_size + 1;
 Time clock_us              = 10'000;
 std::uint16_t joined{};
-bool unfinished_batch{};
+thread_local bool unfinished_batch{};
 Bytes packet;
 }  // namespace
 
@@ -104,7 +104,7 @@ std::optional<Datagram> SocketSet::try_receive(std::size_t local) {
 
 SendResult SocketSet::try_send(std::size_t, Endpoint to,
                                std::span<const std::uint8_t> bytes) const {
-    if (to.port != 2) return {};
+    if (to.port != 2 && to.port != 74) return {};
     const auto msg = decode(bytes);
     if (!msg) throw std::logic_error("unexpected datagram");
     const auto* part = std::get_if<Fragment>(&*msg);
@@ -112,6 +112,10 @@ SendResult SocketSet::try_send(std::size_t, Endpoint to,
     const char* scenario = std::getenv("TEST_SEND_FAILURE");
     if (!scenario) throw std::logic_error("missing test scenario");
     const std::string_view mode(scenario);
+    if (to.port == 74) {
+        if (mode == "worker" && part->tick == 1) return {{ENOBUFS, std::generic_category()}};
+        return {};
+    }
     if (mode == "first" && part->tick == 1) return {{EWOULDBLOCK, std::generic_category()}};
     if (now() == cutoff(part->session, 2)) {
         if (mode == "initial" && part->tick == 2) return {{ENOBUFS, std::generic_category()}};

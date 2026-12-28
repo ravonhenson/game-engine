@@ -146,8 +146,13 @@ The EC2 study identified server socket buffers as the first bottleneck. Sustaine
 - [x] Measure [bounded reads between sends](research/INTERLEAVING.md) with the same socket buffers, including their cost inside dispatch and the effect on missed inputs.
 - [x] Compare [effective receive buffer sizes](research/BUFFERS.md) with the send method and read limit fixed. Track UDP drops, strict delivery and outbound traffic through 960 players.
 - [x] Repeat the larger buffers on [independent hosts](research/CAPACITY.md). 1,152 players passed three five-minute trials with a 16 MiB server send buffer.
-- [ ] Request the send buffer in the server, survive a full one and limit resends to slow clients.
-- [ ] Compare shared serialization, delta snapshots, memory layouts and parallel replication individually.
+- [x] Measure the [fifth snapshot fragment](research/CAPACITY.md#the-fifth-fragment) and repeat 1,296 and 1,440 players with a third worker machine. 1,296 passed three five-minute trials and 1,440 passed two of three.
+- [x] [Limit resends per tick](research/CAPACITY.md#resend-limit) without changing the delivery deadline or scoring. Stalled clients no longer delay the server.
+- [x] [Test the current resend order and repair isolated ACK gaps before fanout](research/FANOUT.md#which-losses-to-repair-early). The two-process stress control still fails at 960.
+- [x] [Compare one and two senders, then absolute and delta snapshots](research/FANOUT.md#what-changed-at-1440-players). At 1,440 players delta8 saved 35.9% of initial datagrams and 44.6% of initial payload bytes.
+- [x] [Measure sustained bandwidth](research/FANOUT.md#sustained-outbound-bandwidth) separately from short player sweeps. The private link sustained 1.56 Gbit/s. A post-calibration run at 1,440 stopped with bandwidth pressure and a temporary send failure.
+- [ ] Request the send buffer in the server and survive a full one.
+- [ ] Compare shared and per-recipient serialization, then vary memory layout independently.
 - [x] Compare [wall occlusion and direct instancing at Cinder Gate](research/BATTLEFIELD.md#cinder-gate-at-dusk) on the same replay. Check rendered pixels, frame time, GPU time and memory.
 - [ ] Compare state accuracy, tail latency and bandwidth with the baseline. Report regressions and negative results.
 
@@ -172,11 +177,13 @@ This work can proceed independently of the networking experiments. Keep the engi
 
 ### 9. Playable breach and portfolio demo
 
-- [x] Play Cinder Gate locally with opposing crowds, melee, a spectator camera, cascaded shadows, haze, impact debris and a stylized dusk resolve.
-- [ ] Overlay live player counts, latency percentiles, tick deadlines, bandwidth, visible units and GPU frame time.
-- [ ] Package a scripted demonstration, architecture diagrams, a short video and a technical report. Document macOS and Linux workflows and assess native Windows Vulkan support.
+- [x] Play [Cinder Gate](research/PLAYABLE.md) locally with opposing crowds, melee, a spectator camera, cascaded shadows, haze, impact debris and a stylized dusk resolve.
+- [x] Show roster size, dispatch p50 and p99, missed tick deadlines, payload bandwidth, visible units and GPU frame time in the [live UDP viewer](tools/live_battlefield.py).
+- [x] Package the [scripted demo](tools/cinder_demo.py), [30-second video](research/results/cinder-gate/cinder-gate.mp4) and [technical report](research/PLAYABLE.md) with diagrams, macOS and Linux workflows and a Windows port assessment.
 
 **Exit check:** A viewer can follow the breach, see saturation and trace each displayed claim to a reproducible run.
+
+The local game and the network workload share movement. The EC2 chart measures full-roster movement replication. Its strict delivery results exclude melee, which has no wire format yet.
 
 ### 10. Distributed simulation research
 

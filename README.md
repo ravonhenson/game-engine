@@ -1,5 +1,7 @@
 # Multiplayer game engine
 
+[Watch Cinder Gate in 30 seconds](research/results/cinder-gate/cinder-gate.mp4) · [Play the breach and inspect the network results](research/PLAYABLE.md)
+
 A C++20 engine for real-time rendering and headless simulation. Siege is the first game and the dense multiplayer workload for the [research roadmap](ROADMAP.md). A small sawmill demo exercises the same ECS and collision code with different rules.
 
 See [Engine architecture](docs/ARCHITECTURE.md) for module ownership, the path from a simulation tick to a rendered frame, and how to add another game.
@@ -88,7 +90,14 @@ The [receive buffer comparison](research/BUFFERS.md) holds the send and read sch
 python3 -B tools/baseline_report.py research/results/receive-buffers/linux.jsonl --html build/udp/buffers.html
 ```
 
-The [EC2 capacity study](research/CAPACITY.md) repeats the larger buffers on separate machines. 1,152 players passed three five-minute trials.
+The [EC2 capacity study](research/CAPACITY.md) repeats the larger buffers on separate machines. 1,296 players passed three five-minute trials.
+
+The [fanout study](research/FANOUT.md) compares early repairs, two parallel senders and lossless delta snapshots. Replay the 1,440-player comparison offline and select **Next early repair** in the tick viewer.
+
+```sh
+gzip -dc research/results/ec2-fanout/isolated-series-6.jsonl.gz > build/fanout.jsonl
+python3 -B tools/baseline_report.py build/fanout.jsonl --html build/fanout.html
+```
 
 The [receive timing study](research/RECEIVE.md) adds per-tick input windows, OS buffer-drop counters and opening and closing clock samples. Inspect a failed trial with the same viewer.
 
@@ -110,7 +119,7 @@ cmake --build build -j
 ./build/battlefield
 ```
 
-**Play** with `./build/battlefield --play`. Move the Coral captain with **WASD**, hold **Space** to strike, press **F** to spectate and **R** to restart. Each knockdown earns one point. Most points in 30 seconds wins. Combat runs locally.
+**Play** with `./build/battlefield --play`. Move the Coral captain with **WASD**, hold **Space** to strike, press **F** to spectate and **R** to restart. Each knockdown earns one point. Most points in 30 seconds wins. Combat runs locally. Run `python3 -B tools/cinder_demo.py` for a camera tour and the archived EC2 comparison, or `python3 -B tools/live_battlefield.py` for the live UDP movement test.
 
 **Breach** without flags opens a 2,048-soldier replay at [Cinder Gate](research/BATTLEFIELD.md#cinder-gate-at-dusk). Fly with **WASD**, drag to look and use **Q/E** to descend or ascend. **Space** pauses the armies, fires and sky while the camera stays free. **T** switches between toon and PBR. **O** toggles outlines.
 
@@ -139,6 +148,8 @@ Use the **arrow keys** to steer the marked soldier and **Space** to resume recor
 To play through a single UDP endpoint, run `python3 tools/live_battlefield.py --split --player 12`. Headless workers drive the other soldiers. Your soldier starts idle, the arrow keys move it and Space returns it to idle. The viewer needs no replay in [this mode](research/NETWORKING.md#one-player-with-headless-bots).
 
 The gold diamond marks the controlled player. The mint ring tracks the latest confirmed position. Pink flashes show prediction corrections. See [live diagnostics](research/NETWORKING.md#live-battlefield) for the timing controls, loss settings and frame traces.
+
+The right panel shows the roster, visible units and GPU time alongside dispatch p50 and p99, missed tick deadlines and outbound snapshot bandwidth. [Compare the HUD to the server trace](research/PLAYABLE.md#inspect-live-network-performance) using `--metrics`, `--server-trace` and `--frame-trace`.
 
 ### Other scenes
 

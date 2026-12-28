@@ -24,9 +24,13 @@ public:
     [[nodiscard]] const Delivery& publish(const Snapshot& snapshot);
     [[nodiscard]] bool acknowledge(Ack ack, Time received);
     [[nodiscard]] const Delivery* repair(Tick dispatch_tick, unsigned age) const;
+    // Reserve holes in an otherwise acknowledged run before the next fanout.
+    // Send the returned pass once. Its recipients skip this tick's later first retry.
+    [[nodiscard]] RepairPass early_repairs(Tick dispatch_tick, unsigned first, unsigned limit);
     // Every unacknowledged recipient due at this cutoff, most recoverable first.
     // Players start from the given index and wrap around within each pass.
-    [[nodiscard]] std::vector<RepairPass> repairs(Tick dispatch_tick, unsigned first) const;
+    // Call once per dispatch tick. It updates each player's record of late ACKs.
+    [[nodiscard]] std::vector<RepairPass> repairs(Tick dispatch_tick, unsigned first);
     [[nodiscard]] std::uint64_t acknowledged() const { return acknowledged_; }
     [[nodiscard]] bool complete() const;
 
@@ -37,6 +41,13 @@ private:
     SnapshotFormat format_;
     Tick published_{};
     std::uint64_t acknowledged_{};
+    // Rises when a frame reaches its first resend unacknowledged, then fades.
+    std::vector<unsigned> late_;
+    struct EarlyHistory {
+        Tick missing{}, sent{};
+    };
+    std::vector<EarlyHistory> early_;
+    std::array<Snapshot, 2> anchors_;
     std::array<Delivery, retries + 1> frames_;
 };
 

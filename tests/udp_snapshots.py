@@ -8,7 +8,7 @@ import tempfile
 
 tools = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(tools))
-from baseline import profiles
+from baseline import profiles, repair_totals, snapshot_layout
 from baseline_report import read_matrix
 
 
@@ -124,6 +124,43 @@ def compare(build, root):
     reject(lambda t: t["server"].update(rcvbuf_bytes="4194304"))
 
 
+def delta(build, root):
+    # A one-tick recording permits only final drain retries.
+    single = dict(n=3, server=dict(repair_packets=1, repair_snapshots=1, early_repairs=0,
+                                   early_injected=0, delta_repairs=0),
+                  samples=dict(repair_packets=[0], repair_snapshots=[0], repair_fresh=[0],
+                               early_snapshots=[0], early_us=[0], fanout_us=[0]))
+    check(repair_totals(single, [snapshot_layout("delta8", 3, 1)]) == (46, [0]), "one-tick drain")
+    path = root / "parallel.jsonl"
+    batch = 16 if sys.platform.startswith("linux") else 1
+    subprocess.run([sys.executable, "-B", tools / "host_study.py", "local", "--out", path,
+                    "--build", build, "--players", "31", "--workers", "2",
+                    "--ticks", "92", "--warmup", "1", "--repeats", "1", "--receive-bytes", "65536",
+                    "--send-batch", str(batch), "--drain-limit", "64", "--fanout-threads", "3",
+                    "--early-repairs", "4", "--snapshot-format", "delta8"], check=True, timeout=15)
+    head, (trial,) = read_matrix(path)
+    check(head["worker_hosts"] == trial["worker_hosts"] == 1, "loopback host count")
+    check(trial["passed"] and trial["server"]["acked"] == "2883/2883", "incomplete delta run")
+    # The seventh loss hits anchor 91. Six earlier drops affect offsets.
+    check(int(trial["server"]["initial_bytes"]) == 31 * (12 * 158 + 81 * 96) - 6 * 96 - 158,
+          "wrong delta wire bytes")
+    for mutate in (lambda t: t["server"].update(fanout_threads="2"),
+                   lambda t: t["server"].update(delta_repairs="999"),
+                   lambda t: t["server"].update(early_injected="8"),
+                   lambda t: t["samples"]["early_snapshots"].__setitem__(1, 5),
+                   lambda t: t["samples"]["repair_fresh"].__setitem__(0, 1),
+                   lambda t: t.update(early_repairs=3)):
+        bad = deepcopy(trial)
+        mutate(bad)
+        path.write_text(json.dumps(head) + "\n" + json.dumps(bad))
+        try:
+            read_matrix(path)
+        except ValueError:
+            continue
+        raise AssertionError("accepted inconsistent delta or parallel accounting")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         compare(Path(sys.argv[1]), Path(folder))
+        delta(Path(sys.argv[1]), Path(folder))

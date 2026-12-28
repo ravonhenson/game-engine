@@ -39,6 +39,7 @@ if(ENGINE_BUILD_ANIMATION OR ENGINE_BUILD_PHYSICS OR (ENGINE_BUILD_GRAPHICS AND 
 endif()
 add_subdirectory(engine)
 if(UNIX)
+    find_package(Threads REQUIRED)
     add_subdirectory(networking)
 endif()
 

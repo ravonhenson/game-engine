@@ -69,7 +69,8 @@ def local(build, folder):
                            "--out", archive], timeout=15)
     fixed = folder / "fixed.jsonl"
     # One fixed server configuration, as used by the AWS runner. macOS has no send batches.
-    flags = ["--receive-bytes", "65536", "--drain-limit", "64", "--snapshot-format", "grid16"]
+    flags = ["--receive-bytes", "65536", "--drain-limit", "64", "--snapshot-format", "grid16",
+             "--worker-hosts", "2"]
     subprocess.run([sys.executable, "-B", tools / "host_study.py", "local", "--build", build,
                     "--players", "7", "--workers", "2", "--ticks", "13", "--warmup", "1",
                     "--repeats", "1", "--port", str(port), "--out", fixed, *flags], timeout=15)

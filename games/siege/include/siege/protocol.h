@@ -19,16 +19,31 @@ inline constexpr unsigned input_window = 4, retries = 2;
 inline constexpr unsigned group_size = 144;
 // Values are the snapshot message kinds on the wire. The fixed-size control
 // holds the number of player positions per fragment at the original 144.
-enum class SnapshotFormat : std::uint8_t { full32 = 5, grid16 = 8, grid16_fixed = 9 };
+enum class SnapshotFormat : std::uint8_t { full32 = 5, grid16 = 8, grid16_fixed = 9, delta8 = 10 };
 constexpr std::string_view format_name(SnapshotFormat format) {
     switch (format) {
         case SnapshotFormat::full32: return "full32";
         case SnapshotFormat::grid16: return "grid16";
         case SnapshotFormat::grid16_fixed: return "grid16-fixed";
+        case SnapshotFormat::delta8: return "delta8";
     }
     return "unknown";
 }
 enum class Policy : std::uint8_t { strict, eventual };
+
+// Absolute anchors at 1, 11, 21, ... become usable after the strict ACK window.
+// During a handover, keep using the preceding anchor. Ticks 2 and 3 stand alone.
+inline constexpr unsigned anchor_period = 10;
+constexpr bool is_anchor(Tick tick) {
+    return tick && (tick - 1) % anchor_period == 0;
+}
+constexpr Tick baseline_tick(Tick tick) {
+    if (tick <= retries + 1 || is_anchor(tick)) return 0;
+    return 1 + (tick - retries - 2) / anchor_period * anchor_period;
+}
+constexpr unsigned anchor_slot(Tick tick) {
+    return unsigned((tick - 1) / anchor_period % 2);
+}
 
 struct Join {
     Time nonce;
@@ -78,7 +93,8 @@ Bytes encode(Ack ack);
 Bytes encode(ClockProbe probe);
 Bytes encode(ClockReply reply);
 std::vector<Bytes> encode(Time session, const Snapshot& snapshot,
-                          SnapshotFormat format = SnapshotFormat::full32);
+                          SnapshotFormat format    = SnapshotFormat::full32,
+                          const Snapshot* baseline = nullptr);
 // A decoded fragment borrows the bytes until consumed.
 std::optional<Message> decode(std::span<const std::uint8_t> bytes);
 
@@ -128,6 +144,7 @@ private:
     Time session_;
     unsigned players_;
     std::array<Partial, retries + 2> slots_;
+    std::array<PublishedSnapshot, 2> anchors_;
     PublishedSnapshot latest_, previous_;
 };
 }  // namespace siege::wire

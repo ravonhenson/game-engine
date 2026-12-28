@@ -31,12 +31,14 @@ def main():
         for output in ("original.trace", "./original.trace", "folder/../original.trace",
                        "sym", "hard"):
             reject(server, "--replay", replay.name, "--trace", output)
+            reject(server, "--replay", replay.name, "--metrics", output)
             reject(client, "--replay", replay.name, "--batch-trace", output)
             if len(sys.argv) > 2:
                 reject(sys.argv[2], "--replay", replay.name, "--capture", output)
                 reject(sys.argv[2], "--live", "--replay", replay.name, "--frame-trace", output)
         # Two outputs can also alias before either file has been created.
         reject(client, "--replay", replay, "--trace", "folder/new", "--batch-trace", "alias/new")
+        reject(server, "--trace", "folder/new", "--metrics", "alias/new")
         if len(sys.argv) > 2:
             reject(sys.argv[2], "--live", "--replay", replay, "--frame-trace", "folder/new",
                    "--capture", "alias/new")

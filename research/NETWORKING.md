@@ -114,6 +114,7 @@ The [codec](../games/siege/protocol.cpp) writes integers in big-endian order. Ev
 | 7 Clock reply | Echoed probe fields (20), server receive time (8), server send time (8) |
 | 8 Compact snapshot fragment | Same fields as type 5 with 4 bytes per position, up to 288 players |
 | 9 Compact snapshot control | Same fields as type 8 with the original 144-player fragment limit |
+| 10 Delta snapshot fragment | Same header as type 5, absolute positions at 4 bytes each or signed offsets at 2 bytes each, selected by tick |
 
 The fixed roster makes each player ID implicit in the fragment index and position. In the default `full32` format, X and Z are signed 32-bit millimeters. A full fragment carries 144 players, or 1,186 bytes including its header, within a 1,200-byte UDP payload budget. The final fragment has the exact remaining length. No raw C++ structs, ECS handles or floating-point coordinates cross the wire.
 
@@ -121,18 +122,46 @@ For the [snapshot experiment](SNAPSHOTS.md), pass `--snapshot-format grid16` (ty
 
 A tick sequences each player's input stream. Session, tick and zero-based fragment index identify a snapshot fragment. Retries reuse that identity. ACKs confirm complete snapshots. There is no separate per-packet ACK window in v1. Four independent assembly slots accommodate reordering across the repair window. Duplicates never count twice. The client checks fragment bounds, coordinate ranges, the reconstructed state checksum and the independent trace checksum. An invalid replica fails the study.
 
+### Shared delta baseline
+
+Use `--snapshot-format delta8` for the strict-only experiment. Every recipient gets the same encoding, including on retry. The tick identifies the baseline without adding a field to the 34-byte header.
+
+| Tick | Position encoding | Baseline |
+| --- | --- | --- |
+| 1, 2, 3 | Absolute, 288 players per fragment | None |
+| 4–10 | Offsets, 576 per fragment | 1 |
+| 11 | Absolute | None |
+| 12–13 | Offsets | 1 |
+| 14–20 | Offsets | 11 |
+
+The pattern repeats every ten ticks. Tick 1 and every tenth tick after it are absolute anchors. The first two following ticks continue using the previous anchor, or carry absolute positions at startup. At the third cutoff the new anchor's ACK deadline has expired. A passing strict run therefore has a verified anchor at every recipient before its first dependent dispatch.
+
+Each signed byte measures displacement on one axis in 5 mm units. Twelve ticks at 50 mm per tick require at most 120 units. The encoder checks both rosters, the baseline tick, the grid, bounds and signed range. A change that exceeds the contract fails explicitly. The decoder reconstructs full positions and checks the original checksum before publishing or acknowledging. Both sides retain two anchors by tick. Losing an offset frame leaves other deltas decodable. A fragment with no matching verified anchor is ignored until a repair. An unrecovered anchor fails strict delivery and the next absolute anchor allows decoding to resume. There is no per-client fallback or delta chain.
+
 ## Recovery and convergence
 
 The [delivery window](../games/siege/replication.cpp) accepts an ACK for published tick `t` when the session and owning endpoint match and the server read time falls in `[cutoff(t), cutoff(t + 3))`. At 60 Hz the interval is 50 ms. The upper bound is exclusive even if the socket wait wakes late. Each player counts once per tick. This rule also expires the final frames when no newer snapshot will reuse their slots.
 
 | Policy | After the initial full send |
 | --- | --- |
-| Strict | At the next two cutoffs, resend all fragments of each unacknowledged tick only to its missing recipients. Report failure if any required receipt is still unacknowledged after the final drain. |
+| Strict | At the next two cutoffs, resend all fragments of each unacknowledged tick only to its missing recipients, up to the [resend limit](#resend-limit). Report failure if any required receipt is still unacknowledged after the final drain. |
 | Eventual | Send newer self-contained snapshots. Only the final tick gets the same bounded repair attempts, since no successor can cover it. Every skipped exact tick remains visible. |
 
 A newly verified state replaces the client replica if it advances the tick. A late repair can fill the immediate predecessor slot and the viewer's presentation buffer without moving the latest state backwards. A gap leaves the predecessor unavailable.
 
-Each full snapshot is independently decodable. There is no delta baseline to retain. The server keeps three encoded ticks, covering the first send and two retry opportunities. A missing ACK triggers a resend of the entire snapshot to that endpoint. After the second retry the server has one more tick interval to accept the ACK. The four client assembly slots allow partial snapshots to coexist. The 32-tick server history and presentation buffer serve gameplay and rendering. Neither extends the repair window.
+The three absolute formats need no baseline. Type 10 retains the [two anchors](#shared-delta-baseline) separately. The server keeps three encoded ticks, covering the first send and two retry opportunities. A missing ACK triggers a resend of the entire snapshot to that endpoint. After the second retry the server has one more tick interval to accept the ACK. The four client assembly slots allow partial snapshots to coexist. The 32-tick server history and presentation buffer serve gameplay and rendering. Neither extends the repair window.
+
+### Resend limit
+
+`--repair-limit N` caps how many whole snapshots the server resends per simulated tick. The default is one sixteenth of the roster and at least 32. Zero removes the cap. The final drain is exempt because it delays no later tick. The cap changes neither the ACK deadline nor scoring. A snapshot that is never acknowledged still fails strict delivery.
+
+Players who usually acknowledge on time come first, then clients with a recent record of late ACKs. Within each group, first attempts go before second ones. When the cap cuts a tick short, the next tick starts from the first player left out. The trace column `repair_deferred` counts resends skipped each tick, and the scorer accepts a deferral only if that tick used its whole allowance. The [capacity study](CAPACITY.md#resend-limit) measures the effect.
+
+### Repairs before fanout
+
+`--early-repairs N` reserves up to 32 first attempts before the next tick's initial sends. Zero keeps the original schedule. A candidate must be the only missing ACK within 16 roster positions on either side, with at least four neighbors. It must also have a clean recent history at both the early and ordinary passes. Missing the early pass disqualifies that recipient for the next four ticks even if the ACK arrives before the ordinary pass. This keeps most in-flight tails out of the early pass. The selector sees ACKs and the rotating start index only. After the pass the server counts deliberately suppressed snapshots covered by these sends in `early_injected`.
+
+The early pass draws from the same whole-snapshot budget, skips interleaved reads and counts inside dispatch. A recipient sent early skips that tick's post-fanout retry for that frame. Its final opportunity remains at the next cutoff. The trace records `early_us` inside `fanout_us`. The counts nest in order from `early_snapshots` to `repair_fresh` (age one) to `repair_snapshots` (both ages). The scorer uses the ages to reconstruct packet counts across absolute and delta frames and checks the terminal drain separately.
 
 The deterministic loss fixture suppresses the first transmission of fragment zero to one client every K ticks. The server's `--drop-player` defaults to 1. The live launcher targets the watched player. The client can also defer snapshot processing by `--delay-us` plus a deterministic offset from zero through `--jitter-us`, keyed by tick, player and fragment. The combined maximum is 30 ms for this bounded test. The input and ACK paths use ordinary network timing. These fixtures exercise recovery and reordering without modeling an Internet connection.
 
@@ -196,7 +225,7 @@ Both runs ended at checksum `14233886455620602673`. Player 12 needed two 35 mm c
 
 ## How to read the measurements
 
-**The target is server dispatch p99 strictly below 25 ms.** For each tick subtract the scheduled cutoff from the timestamp immediately after the server completes its first send pass for all players. This includes scheduling delay, input sealing, simulation, publication, serialization and UDP fanout. Queuing before cutoff, that tick's repairs, receiver verification and rendering have separate timings. Repairs that delay a later tick still count against its original cutoff. At 60 Hz, a new tick starts every 16.67 ms. A 25 ms tail allowance cannot sustain 25 ms of work every tick.
+**The target is server dispatch p99 strictly below 25 ms.** For each tick subtract the scheduled cutoff from the timestamp immediately after the server completes its first send pass for all players. This includes scheduling delay, input sealing, simulation, publication, serialization and UDP fanout. Pre-fanout repair work counts toward dispatch. Queuing before cutoff, post-fanout repairs, verification and rendering have separate timings. Repairs that delay a later tick still count against its original cutoff. At 60 Hz, a new tick starts every 16.67 ms. A 25 ms tail allowance cannot sustain 25 ms of work every tick.
 
 Every timeline row is keyed by scheduled tick. Per-client verification time is recorded after assembly and checksum validation. Server ACK timing is separate. For each client and scheduled tick, the [scorer](../apps/network/delivery.h) computes both delivery contracts, regardless of which recovery policy was used.
 
@@ -220,6 +249,12 @@ The server uses `--send-batch 1` by default. On Linux, values from 2 through 64 
 The server walks players and fragments in order, applying loss injection and repair ACK masks before filling a batch. Each entry borrows one encoded fragment and carries its own destination. Each batch ends at the selected size or the end of its frame. Dispatch ends after the last initial batch. Each repair frame has a separate batch sequence.
 
 If the kernel accepts a prefix, the server accounts for that prefix and submits only the unsent suffix. A failed submission identifies the first unsent player and fragment. The counters `initial_calls` and `repair_calls` count successful submissions, including short ones. The corresponding `*_partial` counters count accepted prefixes shorter than the submitted list. A final, smaller batch accepted in full counts as a complete call. All totals include warm-up and the repair totals include the final drain.
+
+### Parallel sends
+
+`--fanout-threads K` defaults to one and supports up to eight senders including the simulation thread. Persistent workers each take the contiguous half-open roster range from `floor(N*i/K)` to `floor(N*(i+1)/K)`. All send through the bound socket, preserving the source endpoint. Each sender has a separate batch, partial-send cursor and counters. The main thread alone receives, updates ACK masks and sends repairs. Read gaps are measured against its own range.
+
+The dispatch clock includes waking the senders and waiting for all of them. The server joins every in-flight task before reusing a frame or reporting a failure. Another range may complete after the first error. The incomplete tick still fails. Linux permits concurrent batched submissions. On macOS concurrent nonblocking writes to the same socket returned `EAGAIN` during testing, so the server serializes individual writes there.
 
 ## Interleaved reads
 

@@ -18,6 +18,8 @@ run "isolated_lab" {
   assert {
     condition = (
       length(output.lab.hosts) == 3 && output.lab.region == "us-east-2" &&
+      length(aws_vpc_security_group_ingress_rule.link_test) == 0 &&
+      length(aws_vpc_security_group_egress_rule.link_test) == 0 &&
       aws_placement_group.lab.strategy == "spread" && aws_placement_group.lab.spread_level == "rack" &&
       alltrue([for i, host in aws_instance.host :
         host.placement_group == aws_placement_group.lab.name &&
@@ -67,6 +69,7 @@ run "reject_long_lab" {
 run "extra_worker" {
   variables {
     worker_hosts = 3
+    link_test    = true
   }
   override_data {
     target = data.aws_servicequotas_service_quota.standard
@@ -75,6 +78,16 @@ run "extra_worker" {
   assert {
     condition     = length(output.lab.hosts) == 4 && aws_instance.host[3].tags.Name == "siege-worker-3"
     error_message = "Expected one server and three workers."
+  }
+  assert {
+    condition = (
+      output.lab.link_test && strcontains(aws_instance.host[0].user_data, "install --no-install-recommends iperf3") &&
+      aws_vpc_security_group_ingress_rule.link_test[0].referenced_security_group_id == aws_security_group.lab["worker"].id &&
+      aws_vpc_security_group_egress_rule.link_test[0].referenced_security_group_id == aws_security_group.lab["server"].id &&
+      aws_vpc_security_group_ingress_rule.link_test[0].from_port == 5201 &&
+      aws_vpc_security_group_ingress_rule.link_test[0].to_port == 5203
+    )
+    error_message = "The optional link test must stay between lab security groups."
   }
 }
 

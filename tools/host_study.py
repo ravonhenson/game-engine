@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 
-from baseline import (BUDGET_US, DELAY_US, DROP_EVERY, HZ, JITTER_US, LEAD, SEED, SNAPSHOT_FORMATS,
+from baseline import (BUDGET_US, DELAY_US, DROP_EVERY, HZ, JITTER_US, LEAD, SEED, WIRE_FORMATS,
                       profiles, read_trial, revision, sha256, verify_bridge_buffers)
 from host_counters import difference, hardware, snapshot
 from network_study import fields
@@ -29,10 +29,11 @@ def fixed_settings(args):
         return {}
     fixed = dict(send_batches=[args.send_batch], drain_limits=[args.drain_limit],
                  snapshot_format=args.snapshot_format, receive_requests=[args.receive_bytes])
+    fixed.update(fanout_threads=args.fanout_threads, early_repairs=args.early_repairs)
     if args.repair_limit is not None:
         fixed["repair_limit"] = args.repair_limit
-    if args.worker_hosts:
-        fixed["worker_hosts"] = args.worker_hosts
+    if args.worker_hosts or args.server == "127.0.0.1":
+        fixed["worker_hosts"] = args.worker_hosts or 1
     return fixed
 
 
@@ -76,7 +77,9 @@ def capture(args, role, folder, barrier=None):
                 cmd += ["--receive-bytes", str(args.receive_bytes),
                         "--send-batch", str(args.send_batch),
                         "--drain-limit", str(args.drain_limit),
-                        "--snapshot-format", args.snapshot_format]
+                        "--snapshot-format", args.snapshot_format,
+                        "--fanout-threads", str(args.fanout_threads),
+                        "--early-repairs", str(args.early_repairs)]
                 if args.repair_limit is not None:
                     cmd += ["--repair-limit", str(args.repair_limit)]
         # Count shared loopback traffic just once. A remote interface is
@@ -143,7 +146,8 @@ def merge(folders, out):
                 trial.update(send_batch=plan["send_batches"][0], drain_limit=plan["drain_limits"][0],
                              snapshot_format=plan["snapshot_format"],
                              receive_request=plan["receive_requests"][0],
-                             **{k: plan[k] for k in ("repair_limit", "worker_hosts") if k in plan})
+                             **{k: plan[k] for k in ("repair_limit", "worker_hosts",
+                                                     "fanout_threads", "early_repairs") if k in plan})
             try:
                 logs = [json.loads((folder / f"{name}.json").read_text()) for folder in folders]
                 trial["exit_codes"] = [item["exit"] for item in logs]
@@ -183,9 +187,11 @@ def main():
                        help="server receive buffer request, enables the options below")
         p.add_argument("--send-batch", type=int, default=1)
         p.add_argument("--drain-limit", type=int, default=0)
+        p.add_argument("--fanout-threads", type=int, default=1, choices=range(1, 9))
+        p.add_argument("--early-repairs", type=int, default=0, metavar="N")
         p.add_argument("--repair-limit", type=int, help="snapshots resent per tick, 0 for no limit")
         p.add_argument("--worker-hosts", type=int, help="distinct worker addresses to expect")
-        p.add_argument("--snapshot-format", choices=SNAPSHOT_FORMATS, default="full32")
+        p.add_argument("--snapshot-format", choices=WIRE_FORMATS, default="full32")
         if mode == "capture":
             p.add_argument("--role", type=int, choices=range(7), required=True,
                            help="0 for the server, 1 to 6 for a worker")
@@ -204,6 +210,7 @@ def main():
         if args.mode == "merge":
             return merge(args.folders, args.out)
         if not args.receive_bytes and (args.send_batch != 1 or args.drain_limit or
+                                       args.early_repairs or args.fanout_threads != 1 or
                                        args.snapshot_format != "full32" or args.worker_hosts or
                                        args.repair_limit is not None):
             parser.error("server options require --receive-bytes")
@@ -212,7 +219,8 @@ def main():
                 for block in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
             parser.error("capture requires a private server address, use local for loopback")
         if (args.role > args.workers or not 1 <= args.port <= 65535 or
-                min(args.players) < args.workers or max(args.players) > 8192 or
+                min(args.players) < max(args.workers, args.fanout_threads) or max(args.players) > 8192 or
+                not 0 <= args.early_repairs <= 32 or
                 len(set(args.players)) != len(args.players) or args.warmup < 0 or
                 min(args.repeats, args.ticks) < 1 or (args.link_mbps is not None and args.link_mbps <= 0)):
             parser.error("invalid roster, role, port, link speed or duration")

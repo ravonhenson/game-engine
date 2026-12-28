@@ -64,7 +64,7 @@ Once both 8-player checks pass, capture the full [independent-host study](../../
 python3 -B tools/run_distributed_benchmark.py --key "$HOME/.ssh/siege-lab" --out build/aws-full
 ```
 
-Change the matrix with `--players`, `--workers`, `--ticks`, `--warmup` and `--repeats`. Add `--isolate` for long trials. Each trial then becomes its own series with separate ENA counters, and an early exit cannot push later trials out of step. `--server-receive-default BYTES` and `--server-send-default BYTES` temporarily change the default socket buffer sizes on the server only. Keep those experiments apart from the baseline. `--receive-bytes` enables `--send-batch`, `--drain-limit` and `--snapshot-format` for the [capacity study](../../research/CAPACITY.md). `--workers 4` runs two client processes on each worker machine.
+Change the matrix with `--players`, `--workers`, `--ticks`, `--warmup` and `--repeats`. Add `--isolate` for long trials. Each trial then becomes its own series with separate ENA counters, and an early exit cannot push later trials out of step. `--server-receive-default BYTES` and `--server-send-default BYTES` temporarily change the default socket buffer sizes on the server only. Keep those experiments apart from the baseline. `--receive-bytes` enables `--send-batch`, `--drain-limit` and `--snapshot-format` for the [capacity study](../../research/CAPACITY.md). `--repair-limit` sets the resend cap. `--workers 4` runs two client processes on each worker machine. Set `TF_VAR_worker_hosts=3` before planning for a third worker machine, which needs 16 vCPUs of quota and costs about $0.73 per hour in total, then use `--workers 6`.
 
 ```sh
 python3 -B tools/run_distributed_benchmark.py --key "$HOME/.ssh/siege-lab" --out build/aws-long \
@@ -90,3 +90,16 @@ The full series repeats 288, 320, 336 and 432 players three times with one worke
 Keep `lab.json` with the archives for the commit, bundle hash and verified EC2 placement. Each `series-*` has a `report.html`, `results.jsonl`, role exits and raw captures. Compare worker send margins, clock shifts, receive queues and UDP drops at equal loads. Check each role's `before.txt` and `after.txt` for increases in [ENA allowance counters](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/monitoring-network-performance-ena.html). Compare interface byte deltas over elapsed time with the [1.562 Gbps baseline](https://docs.aws.amazon.com/ec2/latest/instancetypes/co.html). Short runs can [use burst credits](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-network-bandwidth.html). Repeat near the failure boundary under sustained load before claiming capacity.
 
 For offline checks, use Terraform 1.7 or later with `terraform -chdir=infra/aws init -backend=false`, `terraform -chdir=infra/aws validate` and `terraform -chdir=infra/aws test`. The tests mock the provider. The headless CTest suite includes `udp_aws_study`, which uses local UDP sockets and simulates AWS and SSH.
+
+## Sustained outbound bandwidth
+
+For an isolated link measurement, set `TF_VAR_link_test=true` and `TF_VAR_worker_hosts=3` **before planning**. The optional configuration installs iperf3 and allows worker-initiated TCP to the server security group on private ports 5201–5203. No listener is needed for the game itself. The default lab leaves these ports closed. Allocate enough shutdown time for calibration, game runs and cleanup within the approved duration.
+
+```sh
+python3 -B tools/ec2_link.py --key "$HOME/.ssh/siege-lab" \
+    --out build/link.jsonl --seconds 3600
+```
+
+The controller checks placement and instance identity, pins the SSH keys, and starts one private reverse TCP test per worker machine with three streams each. It samples interface bytes and ENA counters every five seconds. The test ends when aggregate worker receive throughput has stayed within 15% of the advertised baseline for 90 consecutive seconds, the server has recorded outbound bandwidth pressure throughout that interval, and no inbound or packet-rate allowance counter has risen. The duration is an upper bound. A timeout without the required observations returns 1. Each guest also stops transfers on controller disconnect or at its own deadline.
+
+Run game trials separately. TCP measures available outbound throughput. Only strict UDP replay trials count toward player capacity. A pause below baseline can restore credits, so check `bw_out_allowance_exceeded` in the game series too. Use `--isolate` when assigning ENA deltas to individual trials. The server options `--early-repairs 8`, `--fanout-threads 2` and `--snapshot-format delta8` are independent and require `--receive-bytes` in the study runner. See the [protocol notes](../../research/NETWORKING.md#shared-delta-baseline) for encoding and timing rules.

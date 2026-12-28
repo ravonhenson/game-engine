@@ -20,6 +20,7 @@ SEED, HZ, LEAD = 2026, 60, 2
 DELAY_US, JITTER_US = 3000, 4000
 WORKER_SAMPLES = ("send_us", "queued", "overdue_us", "whole_us")
 SNAPSHOT_FORMATS = ("full32", "grid16-fixed", "grid16")
+WIRE_FORMATS = (*SNAPSHOT_FORMATS, "delta8")
 DRAIN_SAMPLES = ("drain_gaps", "drain_packets", "drain_inputs", "drain_full",
                  "initial_drain_us", "repair_drain_us")
 
@@ -46,7 +47,7 @@ def profiles(head, repeat=0):
         if (not isinstance(batches, list) or any(type(b) is not int or not 1 <= b <= 64 for b in batches) or
                 not ((len(batches) == 1 and "drain_limits" in head) or
                      (len(batches) == 2 and batches[0] == 1 and batches[1] > 1)) or
-                head["snapshot_format"] not in SNAPSHOT_FORMATS or "snapshot_formats" in head):
+                head["snapshot_format"] not in WIRE_FORMATS or "snapshot_formats" in head):
             raise ValueError("unexpected send batch comparison")
         return [("integrated", w, head["snapshot_format"]) for w in head["workers"]]
     if "snapshot_formats" in head:
@@ -82,28 +83,90 @@ def verify_bridge_buffers(run, request, observed):
     observed[request] = receive, controls
 
 
+def snapshot_layout(fmt, n, tick):
+    # Recompute the wire contract from the session tick, independent of the server.
+    delta = fmt == "delta8" and tick > 3 and (tick - 1) % 10 != 0
+    capacity = 576 if delta else 288 if fmt in ("grid16", "delta8") else 144
+    stride = 2 if delta else 8 if fmt == "full32" else 4
+    count = (n + capacity - 1) // capacity
+    return count, 34 * count + stride * n, 34 + stride * min(capacity, n), delta
+
+
+def repair_totals(trial, layouts):
+    """Check both retry ages, including absolute/delta transitions and final drain."""
+    server, data = trial["server"], trial["samples"]
+    packets = int(server["repair_packets"])
+    per_tick = data["repair_packets"]
+    count, size, _, _ = layouts[0]
+    if "repair_snapshots" not in server:
+        if (trial["snapshot_format"] == "delta8" or trial.get("early_repairs") or
+                packets < sum(per_tick) or packets % count or any(p % count for p in per_tick)):
+            raise ValueError("inconsistent repair packet counts")
+        return packets // count * size, [p // count for p in per_tick]
+
+    required = ("repair_snapshots", "repair_fresh", "early_snapshots", "early_us")
+    cap = trial.get("early_repairs", 0)
+    if (any(key not in data for key in required) or type(cap) is not int or not 0 <= cap <= 32 or
+            int(server["early_repairs"]) != cap):
+        raise ValueError("inconsistent early repair settings")
+    if "early_injected" in server:
+        eligible = sum(data["early_snapshots"][i] > 0
+                       for i in range(DROP_EVERY, len(layouts), DROP_EVERY))
+        if not 0 <= int(server["early_injected"]) <= eligible:
+            raise ValueError("impossible injected loss coverage")
+    n, delta = trial["n"], 0
+    for i, sent in enumerate(data["repair_snapshots"]):
+        fresh, early = data["repair_fresh"][i], data["early_snapshots"][i]
+        older = sent - fresh
+        reads = data["initial_drain_us"][i] if "initial_drain_us" in data else 0
+        # A one-tick session has neither a previous nor a penultimate frame.
+        previous = layouts[i-1] if i else (0, 0, 0, False)
+        penultimate = layouts[i-2] if i >= 2 else (0, 0, 0, False)
+        if (not 0 <= older <= (n if i >= 2 else 0) or fresh > (n if i else 0) or
+                early > min(cap, fresh) or (not cap and data["early_us"][i]) or
+                data["early_us"][i] + reads > data["fanout_us"][i] or
+                per_tick[i] != fresh * previous[0] + older * penultimate[0]):
+            raise ValueError("inconsistent repair ages or early pass")
+        delta += fresh * previous[3] + older * penultimate[3]
+    total, compressed = int(server["repair_snapshots"]), int(server["delta_repairs"])
+    drain = total - sum(data["repair_snapshots"])
+    # The last snapshot has two retry opportunities left, its predecessor one.
+    available = [layouts[-1][3]] + [layout[3] for layout in layouts[-2:]]
+    if any(not 0 <= pending <= n * available.count(kind) for kind, pending in
+           [(True, compressed - delta), (False, drain - (compressed - delta))]):
+        raise ValueError("inconsistent final repair drain")
+    short, small, _, _ = snapshot_layout("delta8", n, 4)
+    if packets != (total - compressed) * count + compressed * short:
+        raise ValueError("repair packet count disagrees with snapshot types")
+    return (total - compressed) * size + compressed * small, data["repair_snapshots"]
+
+
 def verify_snapshot_traffic(trial):
     """Reconstruct successful UDP payload totals independently from the fixed roster."""
     server = trial["server"]
     fmt = trial["snapshot_format"]
-    if (fmt not in SNAPSHOT_FORMATS or server["snapshot_format"] != fmt or
+    if (fmt not in WIRE_FORMATS or server["snapshot_format"] != fmt or
             any(g["client"]["snapshot_format"] != fmt for g in trial["groups"])):
         raise ValueError("snapshot format differs from plan")
     n, ticks = trial["n"], int(server["ticks"])
-    capacity = 288 if fmt == "grid16" else 144
-    stride = 8 if fmt == "full32" else 4
-    fragments = (n + capacity - 1) // capacity
-    snapshot = 34 * fragments + stride * n
-    # One deliberate loss suppresses only fragment zero for one player.
+    lanes = trial.get("fanout_threads", 1)
+    if (type(lanes) is not int or not 1 <= lanes <= min(n, 8) or
+            int(server.get("fanout_threads", 1)) != lanes):
+        raise ValueError("unexpected fanout thread count")
+    layouts = [snapshot_layout(fmt, n, t) for t in range(1, ticks + 1)]
     drops = int(server["injected_drops"])
-    first = n * ticks * snapshot - drops * (34 + stride * min(n, capacity))
+    if drops != ticks // DROP_EVERY:
+        raise ValueError("unexpected loss injection")
+    first = n * sum(layout[1] for layout in layouts) - sum(
+        layout[2] for layout in layouts[DROP_EVERY-1::DROP_EVERY])
+    packets = n * sum(layout[0] for layout in layouts) - drops
     repairs = int(server["repair_packets"])
-    if (int(server["initial_packets"]) != n * ticks * fragments - drops or
-            int(server["initial_bytes"]) != first or repairs < 0 or repairs % fragments or
-            int(server["payload_bytes"]) != first + repairs // fragments * snapshot):
+    repair_bytes, sent = repair_totals(trial, layouts)
+    if (int(server["initial_packets"]) != packets or int(server["initial_bytes"]) != first or
+            int(server["payload_bytes"]) != first + repair_bytes):
         raise ValueError("snapshot payload accounting disagrees with server")
     if "repair_limit" in server:
-        verify_repair_limit(trial, fragments, ticks)
+        verify_repair_limit(trial, sent, ticks)
     if "send_batch" in trial:
         batch = trial["send_batch"]
         api = "sendto" if batch == 1 else "sendmmsg"
@@ -114,39 +177,41 @@ def verify_snapshot_traffic(trial):
         def submissions(packets):
             return (packets + batch - 1) // batch
 
-        # Each first pass starts fresh. A short prefix requires another call
-        # for the remainder before starting the next batch. Repair passes can
-        # have different ACK masks and include two ticks of final drain.
-        full = n * fragments
-        expected = ((ticks - drops) * submissions(full) + drops * submissions(full - 1))
+        # Each sender flushes its own tail. Only the range containing the
+        # designated recipient suppresses fragment zero on a loss tick.
+        starts = [n * i // lanes for i in range(lanes + 1)]
+        expected, main = 0, []
+        for t, (fragments, _, _, _) in enumerate(layouts, 1):
+            for i, (a, b) in enumerate(zip(starts, starts[1:])):
+                dropped = t % DROP_EVERY == 0 and a < min(12, n) <= b
+                lane = (b - a) * fragments - dropped
+                expected += submissions(lane)
+                if not i:
+                    main.append(lane)
         per_tick = trial["samples"]["repair_packets"]
         drain = repairs - sum(per_tick)
-        if drain < 0 or drain % fragments or any(p % fragments for p in per_tick):
-            raise ValueError("inconsistent repair packet counts")
-        # Separate dispatch ticks cannot share a batch. Combining both repair
-        # ages within each tick gives a lower bound on completed batches.
         minimum_repairs = sum(map(submissions, per_tick)) + submissions(drain)
-        for phase, packets in (("initial", full * ticks - drops), ("repair", repairs)):
+        for phase, count in (("initial", packets), ("repair", repairs)):
             calls = int(server[phase + "_calls"])
             partial = int(server[phase + "_partial"])
             batches = calls - partial
-            if (not 0 <= partial <= calls <= packets or
+            if (not 0 <= partial <= calls <= count or
                     (phase == "repair" and batches < minimum_repairs) or
                     (phase == "initial" and batches != expected)):
                 raise ValueError(f"inconsistent {phase} UDP submissions")
         if "drain_limit" in trial or "drain_limit" in server:
-            verify_drains(trial, full, batch)
+            verify_drains(trial, main, batch)
 
 
-def verify_repair_limit(trial, fragments, ticks):
+def verify_repair_limit(trial, snapshots, ticks):
     """Deferral is allowed only after the tick used its whole allowance."""
     server, data = trial["server"], trial["samples"]
     limit, deferred = int(server["repair_limit"]), data.get("repair_deferred")
     if (trial.get("repair_limit", limit) != limit or deferred is None or len(deferred) != ticks or
             sum(deferred) != int(server["repair_deferred"]) or
-            any(limit and sent > limit * fragments or
-                skipped and (not limit or sent != limit * fragments)
-                for sent, skipped in zip(data["repair_packets"], deferred))):
+            any(limit and sent > limit or
+                skipped and (not limit or sent != limit)
+                for sent, skipped in zip(snapshots, deferred))):
         raise ValueError("resends disagree with the repair limit")
 
 
@@ -162,7 +227,7 @@ def verify_drains(trial, full, batch):
     for i, repairs in enumerate(data["repair_packets"]):
         # Each frame has a gap only if another packet follows a complete group.
         # Repair packets may be split across two older frames.
-        packets = full - int((i + 1) % DROP_EVERY == 0)
+        packets = full[i]
         initial = (packets - 1) // interval if limit and packets else 0
         extra = max(0, (repairs - 1) // interval) if limit else 0
         gaps, read, inputs, capped, first_us, repair_us = (data[k][i] for k in DRAIN_SAMPLES)
@@ -200,8 +265,9 @@ def stages(timeline, warmup, ticks, simulation):
             raise ValueError(f"invalid {name} interval")
     for key in ("repair_packets", "missing_inputs", "different_batch"):
         samples[key] = [row[key] for row in timeline]
-    if "repair_deferred" in timeline[0]:
-        samples["repair_deferred"] = [row["repair_deferred"] for row in timeline]
+    for key in ("repair_deferred", "repair_snapshots", "repair_fresh", "early_snapshots", "early_us"):
+        if key in timeline[0]:
+            samples[key] = [row[key] for row in timeline]
     if "drain_gaps" in timeline[0]:
         for key in DRAIN_SAMPLES:
             samples[key] = [row[key] for row in timeline]

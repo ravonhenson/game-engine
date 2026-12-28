@@ -13,6 +13,10 @@ systemctl mask --now apt-daily.timer apt-daily-upgrade.timer apt-daily.service \
 export DEBIAN_FRONTEND=noninteractive
 apt-get -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 update
 apt-get -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 -y install --no-install-recommends cmake make g++ python3 ethtool chrony
+%{ if link_test ~}
+apt-get -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 -y install --no-install-recommends iperf3
+systemctl disable --now iperf3.service || true
+%{ endif ~}
 echo 'server 169.254.169.123 prefer iburst minpoll 4 maxpoll 4' >/etc/chrony/sources.d/ec2.sources
 systemctl restart chrony
 chronyc waitsync 60 0.01 0 2

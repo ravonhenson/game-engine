@@ -9,6 +9,7 @@
 #include "common.h"
 #include "field.h"
 #include "live_controls.h"
+#include "live_stats.h"
 #include "siege/replay.h"
 #include "trace_paths.h"
 #ifdef ENGINE_TOOLS
@@ -25,7 +26,7 @@ using experiment::number;
 struct Options {
     experiment::ClientOptions client;
     unsigned player = 1, buffer = 2, players = 0, ticks = 0;
-    std::string trace, capture;
+    std::string trace, capture, metrics;
     double capture_time = 0;
 };
 
@@ -54,6 +55,8 @@ Options parse(int argc, char** argv) {
             opt.buffer = number(value, 0, 8);
         else if (key == "--frame-trace")
             opt.trace = value;
+        else if (key == "--metrics")
+            opt.metrics = value;
         else if (key == "--capture")
             opt.capture = value;
         else if (key == "--time") {
@@ -64,7 +67,7 @@ Options parse(int argc, char** argv) {
         } else
             throw std::invalid_argument("invalid live option " + std::string(key));
     }
-    experiment::check_trace_paths({opt.client.replay, opt.trace, opt.capture});
+    experiment::check_trace_paths({opt.client.replay, opt.trace, opt.capture, opt.metrics});
     if (!opt.client.replay.empty()) {
         if (opt.players || opt.ticks)
             throw std::invalid_argument("--replay already sets --players and --ticks");
@@ -89,20 +92,29 @@ struct Sample {
     std::uint64_t corrections, replayed;
     float error;
     bool holding, manual, suspended, show_prediction, smooth;
+    std::optional<profile::InstanceStats> instances;
+    std::optional<double> gpu;
+    siege::wire::Tick metrics_tick;
 };
 
 void save(const std::string& path, const std::vector<Sample>& samples) {
     auto out = experiment::output(path);
     out << "time_us,confirmed,sent,remote_tick,alpha,predicted_x_mm,predicted_z_mm,"
            "authoritative_x_mm,authoritative_z_mm,corrections,last_error_mm,holding,manual,"
-           "player,cutoff_us,verified_us,replayed,suspended,show_prediction,smooth\n";
-    for (const auto& s : samples)
+           "player,cutoff_us,verified_us,replayed,suspended,show_prediction,smooth,"
+           "visible,gpu_ms,metrics_tick\n";
+    for (const auto& s : samples) {
         out << s.time << ',' << s.confirmed << ',' << s.sent << ',' << s.lower << ',' << s.alpha
             << ',' << s.predicted.x << ',' << s.predicted.z << ',' << s.authoritative.x << ','
             << s.authoritative.z << ',' << s.corrections << ',' << s.error << ',' << s.holding
             << ',' << s.manual << ',' << s.predicted.id << ',' << s.cutoff << ',' << s.received
             << ',' << s.replayed << ',' << s.suspended << ',' << s.show_prediction << ','
-            << s.smooth << '\n';
+            << s.smooth << ',';
+        if (s.instances) out << s.instances->visible;
+        out << ',';
+        if (s.gpu) out << *s.gpu;
+        out << ',' << s.metrics_tick << '\n';
+    }
     out.close();
 }
 
@@ -132,7 +144,8 @@ Lighting diagnostics(const LiveFrame& frame, const LiveControls& controls, bool 
 }  // namespace
 
 int run_live(int argc, char** argv) {
-    const auto opt    = parse(argc, argv);
+    const auto opt = parse(argc, argv);
+    LiveStats stats(opt.metrics);
     const bool single = opt.client.replay.empty();
     const std::array programs{
         EffectProgram{SANDBOX_SHADER_DIR "toon.frag.spv", LIVE_SHADER_DIR "live.frag.spv"},
@@ -145,6 +158,7 @@ int run_live(int argc, char** argv) {
                      "P predict  •  I smooth  •  H HUD",
             programs, ASSET_DIR))
         return 1;
+    if (!app.enable_profiling()) std::cerr << "GPU timing unavailable\n";
     const Field assets(app);
     std::vector<Instance> units(opt.players);
     auto scene = assets.scene(units);
@@ -195,9 +209,12 @@ int run_live(int argc, char** argv) {
             eye.position =
                 unit.position + Vec3{0, 1, 0} + camera_basis(eye.yaw, eye.pitch).forward * (-8.f);
         const auto lighting = diagnostics(frame, controls, feed.manual(), unit, time);
+        stats.update(time, frame.session, opt.players);
+        const auto counters = app.stats().frame;
 #ifdef ENGINE_TOOLS
         if (controls.overlay) {
             overlay.begin(keys, elapsed);
+            stats.draw(opt.players, counters);
             const auto& p = frame.local;
             char info[160];
             std::snprintf(
@@ -210,8 +227,8 @@ int run_live(int argc, char** argv) {
             overlay.end();
         }
 #endif
-        const bool take     = !captured && !opt.capture.empty() && time >= frame.session &&
-                              double(time - frame.session) * .000001 >= opt.capture_time;
+        const bool take = !captured && !opt.capture.empty() && time >= frame.session &&
+                          double(time - frame.session) * .000001 >= opt.capture_time;
         if (!app.render(eye, assets.field, {}, lighting, take ? opt.capture.c_str() : nullptr,
                         scene))
             throw std::runtime_error("live frame failed");
@@ -224,11 +241,26 @@ int run_live(int argc, char** argv) {
                 const auto& p = frame.local;
                 const auto cutoff =
                     p.confirmed ? siege::wire::cutoff(frame.session, p.confirmed) : 0;
-                samples.push_back({time, cutoff, frame.received, p.confirmed, p.sent,
-                                   frame.lower->tick, frame.alpha, p.position,
-                                   frame.latest->players[opt.player - 1], p.corrections, p.replayed,
-                                   p.error_mm, frame.holding, feed.manual(), p.suspended,
-                                   controls.predicted, controls.smooth});
+                samples.push_back({time,
+                                   cutoff,
+                                   frame.received,
+                                   p.confirmed,
+                                   p.sent,
+                                   frame.lower->tick,
+                                   frame.alpha,
+                                   p.position,
+                                   frame.latest->players[opt.player - 1],
+                                   p.corrections,
+                                   p.replayed,
+                                   p.error_mm,
+                                   frame.holding,
+                                   feed.manual(),
+                                   p.suspended,
+                                   controls.predicted,
+                                   controls.smooth,
+                                   counters.previous_instances,
+                                   counters.previous_gpu_ms,
+                                   stats.latest ? stats.latest->last : 0});
             }
         }
         // A long presentation buffer can outlive the worker's final ACK interval.

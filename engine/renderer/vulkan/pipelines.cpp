@@ -31,7 +31,8 @@ VkResult Pipelines::init(VkDevice device, VkFormat swapchainFormat, bool scene,
                                                   VK_VERTEX_INPUT_RATE_VERTEX};
     const VkVertexInputAttributeDescription attributes[] = {
         {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(assets::Vertex, position)},
-        {4, 0, VK_FORMAT_R32_UINT, offsetof(assets::Vertex, joint)},
+        {4, 0, VK_FORMAT_R16G16B16A16_UINT, offsetof(assets::Vertex, joints)},
+        {5, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(assets::Vertex, weights)},
         {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(assets::Vertex, normal)},
         {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(assets::Vertex, uv)},
         {3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(assets::Vertex, tangent)}};
@@ -44,7 +45,7 @@ VkResult Pipelines::init(VkDevice device, VkFormat swapchainFormat, bool scene,
         .sType                         = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
         .vertexBindingDescriptionCount = scene ? 1u : 0u,
         .pVertexBindingDescriptions    = &binding,
-        .vertexAttributeDescriptionCount = scene ? 5u : 0u,
+        .vertexAttributeDescriptionCount = scene ? 6u : 0u,
         .pVertexAttributeDescriptions    = attributes,
     };
 
@@ -155,7 +156,7 @@ VkResult Pipelines::init(VkDevice device, VkFormat swapchainFormat, bool scene,
     Shader shadowShader{device}, quad{device};
     VK_TRY(shadowShader.load("shadow.vert.spv"));
     stages[0].module                            = shadowShader.module;
-    vertexInput.vertexAttributeDescriptionCount = 2;
+    vertexInput.vertexAttributeDescriptionCount = 3;  // Position, joint indices and weights.
     createInfo.stageCount                       = 1;
     colorBlending.attachmentCount = renderingInfo.colorAttachmentCount = 0;
     VK_TRY(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &createInfo, nullptr, &shadow));

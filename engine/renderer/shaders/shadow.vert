@@ -4,5 +4,6 @@
 layout(location=0) in vec3 position;
 #include "instances.glsl"
 void main() {
-    gl_Position=vec4(lightSpace((objectTransform()*vec4(position,1)).xyz),1);
+    vec3 p=lightSpace((objectTransform()*vec4(position,1)).xyz);
+    gl_Position=vec4(splitSpace(p,batch.w),1);
 }

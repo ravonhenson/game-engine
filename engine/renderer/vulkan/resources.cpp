@@ -229,11 +229,13 @@ VkResult Resources::finishUpload() {
     VK_TRY(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
     return vkQueueWaitIdle(queue);
 }
-VkResult Resources::upload(const assets::Geometry& geometry) {
-    auto mesh   = std::make_unique<Mesh>();
-    mesh->count = geometry.indices.size();
+VkResult Resources::upload(const assets::Geometry& geometry, bool generated, uint32_t replace) {
+    auto mesh       = std::make_unique<Mesh>();
+    mesh->generated = generated;
+    mesh->count     = geometry.indices.size();
     for (const auto& v : geometry.vertices)
-        mesh->maxJoint = std::max(mesh->maxJoint, v.joint);
+        for (const auto joint : v.joints)
+            mesh->maxJoint = std::max(mesh->maxJoint, uint32_t(joint));
     const auto vb = geometry.vertices.size() * sizeof(assets::Vertex);
     const auto ib = geometry.indices.size() * sizeof(uint32_t);
     Buffer vertices, indices;
@@ -256,7 +258,11 @@ VkResult Resources::upload(const assets::Geometry& geometry) {
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0,
                          1, &barrier, 0, nullptr, 0, nullptr);
     VK_TRY(finishUpload());
-    meshes.push_back(std::move(mesh));
+    // finishUpload waits for the queue. Keep the old buffers alive until success.
+    if (replace)
+        meshes[replace - 1] = std::move(mesh);
+    else
+        meshes.push_back(std::move(mesh));
     return VK_SUCCESS;
 }
 
@@ -342,7 +348,8 @@ VkResult Resources::updateCamera(const engine::Camera& eye, float aspect, engine
                               {lighting.sun_radiance.x, lighting.sun_radiance.y,
                                lighting.sun_radiance.z, lighting.exposure},
                               {lighting.shadows ? 1.f : 0.f, lighting.shadow_extent,
-                               lighting.shadow_extent * (48.f / 13.f), 0},
+                               lighting.shadow_extent * (48.f / 13.f),
+                               lighting.shadow_passes() > 1 ? shadowSize * .5f : 0.f},
                               lighting.parameters};
     return camera.write(&frame, sizeof(frame));
 }
@@ -350,12 +357,12 @@ void Resources::draw(VkPipelineLayout pipelineLayout, const engine::Draw& item, 
     const auto& mesh    = *meshes[item.mesh.id - 1];
     const auto& mat     = item.material;
     const auto& texture = textures[mat.texture.id - 1];
-    const Object object{engine::model_matrix(item.position, item.scale, item.yaw),
+    const Object object{item.matrix(),
                         {mat.tint.x, mat.tint.y, mat.tint.z, mat.emission},
                         {mat.tiling, mat.metallic, mat.roughness, mat.occlusion_strength},
                         {texture.hasNormal ? mat.normal_scale : 0.f, mat.parameters.x,
                          mat.parameters.y, mat.parameters.z},
-                        {batch.enabled, batch.base, batch.joints, 0}};
+                        {batch.enabled, batch.base, batch.joints, batch.cascade}};
     VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &mesh.vertices.handle, &offset);
     vkCmdBindIndexBuffer(cmd, mesh.indices.handle, 0, VK_INDEX_TYPE_UINT32);

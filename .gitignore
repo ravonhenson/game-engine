@@ -12,6 +12,9 @@ CMakeUserPresets.json
 compile_commands.json
 .cache/
 
+# Working copy created by the in-game terrain tools
+/island.world
+
 # Compiled shaders
 *.spv
 

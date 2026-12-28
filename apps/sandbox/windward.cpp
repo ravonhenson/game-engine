@@ -17,10 +17,10 @@ int main(int argc, char** argv) {
     if (!app.open(mode == "--preview" ? 640 : 960, mode == "--preview" ? 360 : 540,
                   "Windward Gate   /   WASD move   •   Drag to look   •   T shading   •   O "
                   "outlines   •   Esc exit",
-                  sandbox::programs))
+                  sandbox::programs, ASSET_DIR))
         return 1;
-    auto scene    = app.load_model(ASSET_DIR "windward/courtyard.gltf");
-    auto soldiers = app.load_model(ASSET_DIR "windward/guard.gltf");
+    auto scene    = app.load_model("windward/courtyard.gltf");
+    auto soldiers = app.load_model("windward/guard.gltf");
     if (scene.empty() || soldiers.empty()) {
         std::cerr << "Unable to load the courtyard or guard glTF in " ASSET_DIR "windward/\n";
         return 1;

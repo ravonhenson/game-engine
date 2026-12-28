@@ -36,7 +36,7 @@ add_library(engine STATIC
     vulkan/resources.cpp
     vulkan/swapchain.cpp
     vulkan/vk_renderer.cpp)
-target_include_directories(engine PRIVATE .)
+target_include_directories(engine PUBLIC include PRIVATE .)
 target_compile_definitions(engine PRIVATE SHADER_DIR="${shader_output}")
 target_link_libraries(engine PUBLIC engine_scene engine_input engine_profiling
     PRIVATE engine_assets engine_platform Vulkan::Vulkan)
@@ -45,4 +45,10 @@ add_dependencies(engine shaders)
 # Low-level triangle and lifecycle tests opt into the backend API.
 add_library(engine_vulkan INTERFACE)
 target_include_directories(engine_vulkan INTERFACE .)
-target_link_libraries(engine_vulkan INTERFACE engine engine_platform)
+target_link_libraries(engine_vulkan INTERFACE engine engine_platform engine_assets)
+
+if(TARGET imgui_vulkan)
+    add_library(engine_overlay_renderer STATIC vulkan/overlay.cpp)
+    target_include_directories(engine_overlay_renderer PUBLIC overlay)
+    target_link_libraries(engine_overlay_renderer PRIVATE engine_vulkan imgui_vulkan)
+endif()

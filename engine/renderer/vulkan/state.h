@@ -1,17 +1,22 @@
 #pragma once
+#include <functional>
+#include <utility>
+
 #include "vulkan/asset_cache.h"
 #include "vulkan/pipelines.h"
 #include "vulkan/profiler.h"
 #include "vulkan/swapchain.h"
 
 struct VulkanState {
+    explicit VulkanState(assets::Catalog catalog = {}) : assets(resources, std::move(catalog)) {}
     gpu::Context context;
     gpu::Swapchain target;
     gpu::Pipelines pipelines;
     gpu::FrameProfiler profiler;
     gpu::Resources resources;
     gpu::Instancing instances;
-    gpu::AssetCache assets{resources};
+    gpu::AssetCache assets;
+    std::function<void(VkCommandBuffer)> overlay;
 
     ~VulkanState();
     VkResult init(platform::Window* window, bool scene);

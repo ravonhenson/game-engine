@@ -41,6 +41,8 @@ using PublishedSnapshot = std::shared_ptr<const Snapshot>;
 class World {
 public:
     explicit World(PlayerId player_count);
+    // Alternate formations still require ordered IDs and unoccupied spawn points.
+    explicit World(std::vector<Player> formation);
     // Require exactly one command per player in ascending ID order.
     [[nodiscard]] bool step(std::span<const Movement> inputs);
     // Publish lazily. All readers of this tick share one immutable player array.

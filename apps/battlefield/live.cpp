@@ -11,6 +11,11 @@
 #include "live_controls.h"
 #include "siege/replay.h"
 #include "trace_paths.h"
+#ifdef ENGINE_TOOLS
+#include <cstdio>
+
+#include "engine/overlay.h"
+#endif
 
 namespace battlefield {
 namespace {
@@ -138,7 +143,7 @@ int run_live(int argc, char** argv) {
             single ? "Breach Live   /   Arrows move  •  Space idle  •  WASD fly  •  F follow"
                    : "Breach Live   /   Arrows move  •  Space auto  •  WASD fly  •  F follow  •  "
                      "P predict  •  I smooth  •  H HUD",
-            programs))
+            programs, ASSET_DIR))
         return 1;
     const Field assets(app);
     std::vector<Instance> units(opt.players);
@@ -151,6 +156,9 @@ int run_live(int argc, char** argv) {
     scene.models = models;
     Camera eye{{3, 4, 8}, -.30f, -.70f};
     LiveControls controls;
+#ifdef ENGINE_TOOLS
+    Overlay overlay(app);
+#endif
     LiveFeed feed(opt.player, opt.ticks);
     std::vector<Sample> samples;
     unsigned rendered = 0, holds = 0, interpolated = 0;
@@ -165,9 +173,10 @@ int run_live(int argc, char** argv) {
     } cancel{feed};
     auto previous = now();
     for (;;) {
-        const auto time = now();
+        const auto time     = now();
+        const float elapsed = float(time - previous) * .000001f;
         Input keys;
-        if (!app.poll(keys) || !controls.read(keys, feed, eye, float(time - previous) * .000001f)) {
+        if (!app.poll(keys) || !controls.read(keys, feed, eye, elapsed)) {
             feed.stop = true;
             break;
         }
@@ -186,6 +195,21 @@ int run_live(int argc, char** argv) {
             eye.position =
                 unit.position + Vec3{0, 1, 0} + camera_basis(eye.yaw, eye.pitch).forward * (-8.f);
         const auto lighting = diagnostics(frame, controls, feed.manual(), unit, time);
+#ifdef ENGINE_TOOLS
+        if (controls.overlay) {
+            overlay.begin(keys, elapsed);
+            const auto& p = frame.local;
+            char info[160];
+            std::snprintf(
+                info, sizeof(info), "P%u   /   %llu pending\n%llu corrections   /   %llu replayed",
+                unsigned(opt.player), static_cast<unsigned long long>(p.sent - p.confirmed),
+                static_cast<unsigned long long>(p.corrections),
+                static_cast<unsigned long long>(p.replayed));
+            DebugView{eye}.label(unit.position + Vec3{0, 2.4f, 0}, info,
+                                 IM_COL32(96, 242, 188, 255));
+            overlay.end();
+        }
+#endif
         const bool take     = !captured && !opt.capture.empty() && time >= frame.session &&
                               double(time - frame.session) * .000001 >= opt.capture_time;
         if (!app.render(eye, assets.field, {}, lighting, take ? opt.capture.c_str() : nullptr,

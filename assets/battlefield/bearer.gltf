@@ -27,43 +27,88 @@
       ]
     },
     {
-      "name": "helmet"
+      "name": "helmet",
+      "translation": [
+        0,
+        1.32,
+        0
+      ]
     },
     {
       "name": "left arm",
+      "translation": [
+        -0.226,
+        1.19,
+        0
+      ],
       "children": [
         4
       ]
     },
     {
-      "name": "shield"
+      "name": "shield",
+      "translation": [
+        -0.04400000000000001,
+        -0.22999999999999998,
+        0
+      ]
     },
     {
       "name": "right arm",
+      "translation": [
+        0.226,
+        1.19,
+        0
+      ],
       "children": [
         6
       ]
     },
     {
-      "name": "sword"
+      "name": "sword",
+      "translation": [
+        0.04400000000000001,
+        -0.22999999999999998,
+        0
+      ]
     },
     {
       "name": "left thigh",
+      "translation": [
+        -0.103,
+        0.68,
+        0
+      ],
       "children": [
         8
       ]
     },
     {
-      "name": "left boot"
+      "name": "left boot",
+      "translation": [
+        0.0,
+        -0.34,
+        0
+      ]
     },
     {
       "name": "right thigh",
+      "translation": [
+        0.103,
+        0.68,
+        0
+      ],
       "children": [
         10
       ]
     },
     {
-      "name": "right boot"
+      "name": "right boot",
+      "translation": [
+        0.0,
+        -0.34,
+        0
+      ]
     }
   ],
   "skins": [
@@ -80,7 +125,8 @@
         8,
         9,
         10
-      ]
+      ],
+      "inverseBindMatrices": 6
     }
   ],
   "meshes": [
@@ -102,7 +148,7 @@
   "buffers": [
     {
       "uri": "bearer.bin",
-      "byteLength": 87952
+      "byteLength": 88592
     }
   ],
   "bufferViews": [
@@ -115,6 +161,11 @@
       "buffer": 0,
       "byteOffset": 79924,
       "byteLength": 8028
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 87952,
+      "byteLength": 640
     }
   ],
   "accessors": [
@@ -168,6 +219,12 @@
       "componentType": 5125,
       "count": 2007,
       "type": "SCALAR"
+    },
+    {
+      "bufferView": 2,
+      "componentType": 5126,
+      "count": 10,
+      "type": "MAT4"
     }
   ]
 }

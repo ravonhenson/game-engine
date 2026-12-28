@@ -133,6 +133,10 @@ void poll_events(Window* window, engine::Input* input) {
                                                      dequeue:YES]) {
             if (window->window.keyWindow && event.window == window->window) {
                 using engine::MouseButton;
+                if (event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeLeftMouseUp)
+                    devices.set(MouseButton::Left, event.type == NSEventTypeLeftMouseDown);
+                if (event.type == NSEventTypeRightMouseDown || event.type == NSEventTypeRightMouseUp)
+                    devices.set(MouseButton::Right, event.type == NSEventTypeRightMouseDown);
                 if (event.type == NSEventTypeLeftMouseDragged)
                     devices.add_drag(MouseButton::Left, event.deltaX, event.deltaY);
                 if (event.type == NSEventTypeRightMouseDragged)
@@ -163,6 +167,11 @@ void poll_events(Window* window, engine::Input* input) {
                         ([NSEvent modifierFlags] & NSEventModifierFlagShift) != 0);
         else
             devices.lose_focus();
+        NSView* view = window->window.contentView;
+        const NSPoint p = [view convertPoint:window->window.mouseLocationOutsideOfEventStream fromView:nil];
+        const auto size = view.bounds.size;
+        devices.pointer({float(p.x), float(size.height - p.y), float(size.width), float(size.height),
+                         bool(window->window.keyWindow)});
         if (input) *input = devices;
     }
 }

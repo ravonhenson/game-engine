@@ -153,9 +153,26 @@ The EC2 study identified server socket buffers as the first bottleneck. Sustaine
 
 **Exit check:** Publish before-and-after curves and isolate the contribution of each retained change.
 
+### 8.5. Engine runtime and in-game tools
+
+This work can proceed independently of the networking experiments. Keep the engine usable by the next game and keep the Siege benchmark workload stable.
+
+- [x] Vendor [ozz-animation and Jolt Physics](third_party/README.md) behind independent build options. Run skeletal sampling and rigid body tests without Siege, a window or Vulkan.
+- [x] Bake the shared infantry poses through the animation module. Run a separate [destructible wall sandbox](apps/sandbox/impact.cpp) using ECS entities, fixed-step physics and quaternion rendering.
+- [x] Embed [three in-game tools](docs/EDITOR.md) in the existing Vulkan window. Pick and edit resource patches and starting spots with a live inspector and move handles.
+- [x] Draw collision shapes in Impact, the courier path in the island sandbox and player network statistics in live Siege.
+- [x] Regenerate a heightmap with noise and thermal erosion sliders. Save settings, hand edits and placements, then restore them in the game and in a headless test.
+- [x] Separate [game rules, storage, presentation and tools](docs/ARCHITECTURE.md). Run Island tests headlessly, build its viewer with tools disabled and build the engine independently of the games.
+- [x] Share the interactive session lifecycle and fixed-step scheduling across Island and Impact. Test pause, single-step, restart and catch-up with a synthetic clock.
+- [x] Run the wall collapse headlessly and publish immutable snapshots from Impact and Island. Keep physics and ECS handles on the simulation thread.
+- [x] Resolve content by root-relative names and support shared CPU glTF imports. Verify infantry bounds without Vulkan and reject stale GPU handles after scene changes.
+- [x] Import [glTF skeletons, inverse bind matrices and linear animation clips](docs/ANIMATION.md). Blend up to four joint weights per vertex in both the main and shadow passes.
+
+**Tooling check** — Move a resource patch, sculpt the ground and change the seed while the game runs. Reopen the world and verify the same sites and hand edits. Keep all three tools optional in game builds.
+
 ### 9. Playable breach and portfolio demo
 
-- [ ] Build the castle, terrain, opposing crowds, minimal combat and a spectator camera. Add cascaded shadows, fog, dust, debris and post-processing where the measured budget permits.
+- [x] Play Cinder Gate locally with opposing crowds, melee, a spectator camera, cascaded shadows, haze, impact debris and a stylized dusk resolve.
 - [ ] Overlay live player counts, latency percentiles, tick deadlines, bandwidth, visible units and GPU frame time.
 - [ ] Package a scripted demonstration, architecture diagrams, a short video and a technical report. Document macOS and Linux workflows and assess native Windows Vulkan support.
 
@@ -174,9 +191,15 @@ The EC2 study identified server socket buffers as the first bottleneck. Sustaine
 | --- | --- |
 | `engine/` | Portable core, ECS, math, memory, jobs, assets, platform, input, renderer and profiling as needed |
 | `engine/simulation/` | Reusable simulation primitives and collision detection |
-| `networking/` | Transport, protocol, serialization, replication, prediction and interpolation |
-| `games/siege/` | Siege world, tick rules, map geometry, spawning and breach agents |
-| `apps/` | Sandbox, server, client and benchmark entry points |
+| `engine/runtime/`, `engine/assets/` | Interactive frame scheduling, asset identity and CPU imports |
+| `engine/animation/`, `engine/physics/` | CPU skeletal animation and fixed-step rigid bodies |
+| `engine/terrain/`, `engine/scene/` | Heightmap operations and portable scene descriptions |
+| `engine/tools/`, `engine/renderer/` | In-game UI and debug drawing, rendering and Vulkan integration |
+| `networking/` | Reusable UDP transport |
+| `games/siege/` | Siege world, tick rules, map geometry, spawning, wire protocol, replication and prediction |
+| `games/island/` | Site and resource rules, courier simulation and a separate world file library |
+| `games/impact/` | Physics sandbox layout, simulation and collision snapshots |
+| `apps/` | Entry points, clocks, user input, views, inspectors, network sessions and benchmarks |
 | `assets/`, `third_party/` | Project assets and vendored dependencies |
 | `tests/`, `tools/`, `docs/`, `research/` | Verification, tooling, design notes, methods, experiments, datasets and reports |
 

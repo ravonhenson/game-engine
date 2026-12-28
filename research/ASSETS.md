@@ -3,7 +3,9 @@
 Each open [Engine](../engine/renderer/include/engine/engine.h) owns a [cache](../engine/renderer/vulkan/asset_cache.cpp). A draw borrows mesh and texture handles. Copying a draw or editing its transform and material leaves the cached model and other copies unchanged.
 
 ```cpp
-auto guard = app.load_model("assets/windward/guard.gltf");
+engine::Engine app;
+if (!app.open(960, 540, "Courtyard", {}, "assets")) return 1;
+auto guard = app.load_model("windward/guard.gltf");
 if (guard.empty()) return 1;
 auto second = guard;
 for (auto& part : second) part.position.x += 2;
@@ -11,7 +13,24 @@ for (auto& part : second) part.position.x += 2;
 if (!app.release_assets()) return 1;
 ```
 
-## Lifetime
+## Source identity and CPU ownership
+
+The [catalog](../engine/assets/include/assets/library.h) resolves source names relative to a content root. Use `windward/guard.gltf` as the persistent ID. Moving the root preserves that ID. Renaming a file requires updating its references. Aliases that resolve to the same canonical path share an ID. The root applies to imported content. Shader filenames still come from the build. Omitting the root from `Engine::open` preserves native path loading.
+
+Headless tools and simulations can own a separate CPU library. A model retains primitive boundaries and includes root-relative material image names. A mesh contains merged geometry. Each representation is cached independently.
+
+```cpp
+assets::Library library("assets");
+auto mesh = library.mesh("battlefield/footman.gltf");
+if (!mesh) return 1;
+library.clear();
+// The reader still owns the immutable geometry.
+auto vertex_count = mesh->vertices.size();
+```
+
+Clearing the CPU library releases its references. The last reader frees each retained import. The renderer shares the catalog rules and uploads directly from temporary import data. GPU release and CPU cache clearing operate independently. Both paths assume trusted project assets. The catalog resolves top-level files and material images, while cgltf reads referenced geometry buffers.
+
+## GPU lifetime
 
 Load on the rendering thread. `release_assets()` waits for the graphics queue and frees **all** imported meshes, images and descriptor sets for this engine. The window, render targets, lighting environment and fallback white image survive. Destroying the engine also frees its assets. Call release between scenes or to reload changed files. Individual assets stay resident even when the last draw using them goes out of scope.
 

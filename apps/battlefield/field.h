@@ -17,15 +17,15 @@ struct Field {
     std::vector<engine::Mat4> poses = gait();
     explicit Field(engine::Engine& app, bool dusk = false) {
         using namespace engine;
-        field = app.load_model(dusk ? ASSET_DIR "battlefield/cinder.gltf"
-                                    : ASSET_DIR "battlefield/field.gltf");
-        const std::array colors{app.load_texture(ASSET_DIR "battlefield/coral.png"),
-                                app.load_texture(ASSET_DIR "battlefield/lagoon.png")};
+        field = app.load_model(dusk ? "battlefield/cinder.gltf"
+                                    : "battlefield/field.gltf");
+        const std::array colors{app.load_texture("battlefield/coral.png"),
+                                app.load_texture("battlefield/lagoon.png")};
         if (field.empty() || !colors[0].id || !colors[1].id)
             throw std::runtime_error("unable to load battlefield assets");
         for (const auto& [name, center, radius] :
              std::span{uniforms}.first(dusk ? uniforms.size() : 1)) {
-            const std::string path = std::string(ASSET_DIR "battlefield/") + name;
+            const std::string path = std::string("battlefield/") + name;
             const auto detailed    = app.load_mesh((path + ".gltf").c_str());
             const auto proxy       = app.load_mesh((path + "_far.gltf").c_str());
             if (!detailed.id || !proxy.id) throw std::runtime_error("unable to load " + path);
@@ -40,7 +40,7 @@ struct Field {
         }
         static_draws = field.size();
         if (dusk) {
-            const auto flame = app.load_model(ASSET_DIR "battlefield/flame.gltf");
+            const auto flame = app.load_model("battlefield/flame.gltf");
             if (flame.size() != 1) throw std::runtime_error("unable to load the flame mesh");
             for (float x : {-brazier.x, brazier.x})
                 for (float z : {-brazier.z, brazier.z}) {

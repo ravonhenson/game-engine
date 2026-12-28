@@ -3,7 +3,7 @@ layout(set=0,binding=0) uniform Frame {
     vec4 eye, lightPosition, intensity;
     vec4 sun;       // direction to source, environment gain
     vec4 radiance;  // sun radiance, exposure
-    vec4 options;   // shadows enabled, half-width, depth range
+    vec4 options;   // shadows enabled, half-width, depth range, atlas tile size (0 for single)
     vec4 effectParams[8]; // application parameters shared by both fragment stages
 };
 
@@ -14,6 +14,21 @@ vec3 lightSpace(vec3 p) {
     vec3 y=cross(z,x);
     p-=vec3(0,2,0);
     return vec3(dot(p,x)/options.y,dot(p,y)/options.y,.5-dot(p,z)/options.z);
+}
+
+// The outer split covers the original world bounds. Keep its full depth range
+// for all three tiles so distant buildings can still shadow nearby receivers.
+float splitScale(uint split) {
+    return split == 0u ? .2 : split == 1u ? .5 : 1.;
+}
+vec3 splitSpace(vec3 p, uint split) {
+    if (split == 2u || options.w == 0.) return p;
+    vec3 forward=vec3(viewProjection[0].w,viewProjection[1].w,viewProjection[2].w);
+    float scale=splitScale(split);
+    vec2 center=lightSpace(eye.xyz+forward*(.4*scale*options.y)).xy;
+    float pitch=2.*scale/options.w;
+    p.xy=(p.xy-round(center/pitch)*pitch)/scale;
+    return p;
 }
 
 layout(set=0,binding=2) uniform sampler2D sky;

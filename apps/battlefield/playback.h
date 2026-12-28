@@ -8,6 +8,9 @@
 namespace battlefield {
 inline constexpr unsigned joints = 10, frames = 32;
 std::vector<engine::Mat4> gait();
+// The wider sphere includes outstretched swords and fallen standards.
+inline constexpr float melee_bounds = 1.6f;
+void add_actions(std::vector<engine::Mat4>& palette);
 
 // Live presentation uses only two consecutive published ticks. Reject gaps,
 // changed rosters and extrapolation without touching the last displayed frame.

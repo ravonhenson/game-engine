@@ -15,16 +15,22 @@ jobs:
           - name: Siege
             compiler: g++
             siege: "ON"
+            island: "ON"
+            impact: "ON"
             build: Release
             flags: ""
           - name: Sanitizers
             compiler: clang++
             siege: "ON"
+            island: "ON"
+            impact: "ON"
             build: Debug
             flags: -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all
           - name: Standalone
             compiler: g++
             siege: "OFF"
+            island: "OFF"
+            impact: "OFF"
             build: Release
             flags: ""
     name: Linux / ${{ matrix.name }}
@@ -38,7 +44,9 @@ jobs:
           CXXFLAGS: ${{ matrix.flags }}
         run: >-
           cmake -S . -B build/ci -DENGINE_BUILD_GRAPHICS=OFF
-          -DBUILD_SIEGE=${{ matrix.siege }} -DCMAKE_BUILD_TYPE=${{ matrix.build }}
+          -DBUILD_SIEGE=${{ matrix.siege }} -DBUILD_ISLAND=${{ matrix.island }}
+          -DBUILD_IMPACT=${{ matrix.impact }}
+          -DCMAKE_BUILD_TYPE=${{ matrix.build }}
       - run: cmake --build build/ci --parallel 4
       - run: ctest --test-dir build/ci --output-on-failure --no-tests=error
 
@@ -56,3 +64,9 @@ jobs:
           -DCMAKE_PREFIX_PATH="$(brew --prefix)"
       - run: cmake --build build/ci --parallel 4
       - run: ctest --test-dir build/ci -LE desktop --output-on-failure --no-tests=error
+      - name: Build Island without the editor or Siege
+        run: |
+          cmake -S . -B build/island -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$(brew --prefix)" \
+            -DENGINE_BUILD_GRAPHICS=ON -DENGINE_BUILD_TOOLS=OFF -DBUILD_SIEGE=OFF \
+            -DENGINE_BUILD_ANIMATION=OFF -DENGINE_BUILD_PHYSICS=OFF
+          cmake --build build/island --parallel 4 --target world

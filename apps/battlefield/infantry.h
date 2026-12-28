@@ -13,10 +13,7 @@ struct Uniform {
 inline constexpr std::array uniforms{Uniform{"footman", 1, 1.28f}, Uniform{"guard", 1, 1.28f},
                                      Uniform{"bearer", 1.7f, 2.05f}};
 
-inline void sample_armies(const Recording& recording, double t, std::span<engine::Instance> units,
-                          bool dusk) {
-    recording.sample(t, units);
-    if (!dusk) return;
+inline void equip(std::span<engine::Instance> units) {
     // The recording is in stable player ID order. Distribute the three
     // silhouettes without a mutable random stream or touching the replay.
     for (uint32_t i = 0; i < units.size(); ++i) {
@@ -24,5 +21,11 @@ inline void sample_armies(const Recording& recording, double t, std::span<engine
         const unsigned uniform = rank < 2 ? 2 : rank < 100 ? 1 : 0;
         units[i].model += 2 * uniform;
     }
+}
+
+inline void sample_armies(const Recording& recording, double t, std::span<engine::Instance> units,
+                          bool dusk) {
+    recording.sample(t, units);
+    if (dusk) equip(units);
 }
 }  // namespace battlefield

@@ -13,11 +13,12 @@ layout(std430,set=0,binding=1) writeonly buffer Visible { uint indices[]; };
 layout(std430,set=2,binding=0) readonly buffer Population { Instance instances[]; };
 layout(std430,set=2,binding=1) readonly buffer Visible { uint indices[]; };
 layout(std430,set=2,binding=2) readonly buffer Skeleton { mat4 poses[]; };
-layout(location=4) in uint joint;
+layout(location=4) in uvec4 joints;
+layout(location=5) in vec4 weights;
 layout(push_constant) uniform Object {
     mat4 model;
     vec4 tint, parameters, maps;
-    uvec4 batch;  // enabled, base index, joints per pose
+    uvec4 batch;  // enabled, base index, joints per pose, shadow split
 };
 
 mat4 objectTransform() {
@@ -27,7 +28,14 @@ mat4 objectTransform() {
     mat4 placement = mat4(vec4(c,0,-s,0),vec4(0,inst.scale,0,0),
                           vec4(s,0,c,0),vec4(inst.position,1));
     mat4 m = placement * model;
-    if (batch.z > 0) m *= poses[inst.pose * batch.z + joint];
+    if (batch.z > 0) {
+        uint base = inst.pose * batch.z;
+        mat4 skin = weights.x * poses[base + joints.x];
+        if (weights.y > 0) skin += weights.y * poses[base + joints.y];
+        if (weights.z > 0) skin += weights.z * poses[base + joints.z];
+        if (weights.w > 0) skin += weights.w * poses[base + joints.w];
+        m *= skin;
+    }
     return m;
 }
 #endif

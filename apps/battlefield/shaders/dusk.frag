@@ -65,6 +65,8 @@ void main() {
         float h = (world.y-effectParams[6].y);
         lit = mix(vec3(9.,3.2,.31),vec3(3.,.37,.02),smoothstep(.09,.52,h));
     }
+    if (materialParams.z < -.5)
+        lit = materialParams.z < -1.5 ? vec3(.58,.31,.18) : vec3(6.,2.7,.42);
     // Horizontal haze keeps the overhead profiling camera clear. The lower
     // layers of the distant landscape pick up more dust than the spires.
     float distanceXZ = length(world.xz-eye.xz);

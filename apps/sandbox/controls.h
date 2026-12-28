@@ -9,6 +9,7 @@ namespace sandbox {
 struct Actions {
     engine::CameraMotion motion;
     bool quit = false, toggle_shading = false, toggle_outlines = false, toggle_pause = false;
+    bool restart = false, step = false, toggle_bounds = false;
 };
 
 // These choices belong to the demos. Each viewer can replace any binding.
@@ -18,6 +19,7 @@ struct Bindings {
     engine::MouseButton look = engine::MouseButton::Left;
     Key fast = Key::Shift, quit = Key::Escape;
     Key shading = Key::T, outlines = Key::O, pause = Key::Space;
+    Key restart = Key::R, step = Key::F, bounds = Key::B;
 
     Actions read(const engine::Input& input) const {
         const auto drag = input.drag(look);
@@ -30,7 +32,10 @@ struct Bindings {
                 .quit            = input.pressed(quit),
                 .toggle_shading  = input.pressed(shading),
                 .toggle_outlines = input.pressed(outlines),
-                .toggle_pause    = input.pressed(pause)};
+                .toggle_pause    = input.pressed(pause),
+                .restart         = input.pressed(restart),
+                .step            = input.pressed(step),
+                .toggle_bounds   = input.pressed(bounds)};
     }
 };
 

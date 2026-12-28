@@ -17,13 +17,14 @@ int main(int argc, char** argv) {
     Engine app;
     if (!app.open(
             1100, 720,
-            "Orrery    /    WASD move    •    Drag to look    •    Q/E height    •    Esc exit"))
+            "Orrery    /    WASD move    •    Drag to look    •    Q/E height    •    Esc exit",
+            {}, ASSET_DIR))
         return 1;
-    const auto block  = app.load_mesh(ASSET_DIR "block.gltf");
-    const auto ring   = app.load_mesh(ASSET_DIR "orbit.gltf");
-    const auto sphere = app.load_mesh(ASSET_DIR "sun.gltf");
-    const auto stone  = app.load_texture(ASSET_DIR "stone.png");
-    const auto tile   = app.load_texture(ASSET_DIR "tile.png");
+    const auto block  = app.load_mesh("block.gltf");
+    const auto ring   = app.load_mesh("orbit.gltf");
+    const auto sphere = app.load_mesh("sun.gltf");
+    const auto stone  = app.load_texture("stone.png");
+    const auto tile   = app.load_texture("tile.png");
     if (!block.id || !ring.id || !sphere.id || !stone.id || !tile.id) {
         std::cerr << "Unable to load observatory assets\n";
         return 1;

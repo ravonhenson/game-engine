@@ -1,31 +1,34 @@
 #include "engine/engine.h"
 
 #include <iostream>
+#include <stdexcept>
+#include <utility>
 
-#include "vulkan/state.h"
+#include "assets/mesh.h"
+#include "implementation.h"
 
 namespace engine {
-struct Engine::Impl {
-    platform::Window* window = nullptr;
-    std::unique_ptr<VulkanState> state;
-    ~Impl() {
-        state.reset();
-        if (window) platform::destroy_window(window);
-    }
-};
 Engine::Engine()  = default;
 Engine::~Engine() = default;
-bool Engine::open(int width, int height, const char* title,
-                  std::span<const EffectProgram> effects) {
+bool Engine::open(int width, int height, const char* title, std::span<const EffectProgram> effects,
+                  const char* asset_root) {
     if (impl || width <= 0 || height <= 0 || !title) return false;
     for (const auto& program : effects) {
         if (program.surface.empty() && program.resolve.empty()) return false;
         if (program.packed && (program.surface.empty() || program.resolve.empty())) return false;
     }
+    assets::Catalog catalog;
+    if (asset_root) {
+        try {
+            catalog = assets::Catalog(asset_root);
+        } catch (const std::invalid_argument&) {
+            return false;
+        }
+    }
     auto next    = std::make_unique<Impl>();
     next->window = platform::create_window(width, height, title);
     if (!next->window) return false;
-    next->state = std::make_unique<VulkanState>();
+    next->state = std::make_unique<VulkanState>(std::move(catalog));
     for (const auto& program : effects)
         next->state->pipelines.effects.push_back({program});
     const auto result = next->state->init(next->window, true);
@@ -56,6 +59,24 @@ bool Engine::poll(Input& input) {
 }
 Mesh Engine::load_mesh(const char* path) {
     return impl ? impl->state->assets.loadMesh(path) : Mesh{};
+}
+bool Engine::set_mesh(Mesh& handle, std::span<const SurfaceVertex> vertices,
+                      std::span<const uint32_t> indices) {
+    if (!impl || vertices.empty() || indices.empty() || indices.size() % 3 ||
+        vertices.size() > UINT32_MAX || indices.size() > UINT32_MAX)
+        return false;
+    for (auto i : indices)
+        if (i >= vertices.size()) return false;
+    assets::Geometry geometry;
+    geometry.vertices.reserve(vertices.size());
+    for (const auto& [p, n, u, v] : vertices) {
+        if (!is_finite(p) || !is_finite(n) || !std::isfinite(u) || !std::isfinite(v) ||
+            dot(n, n) < 1e-10f)
+            return false;
+        geometry.vertices.push_back({{p.x, p.y, p.z}, {n.x, n.y, n.z}, {u, v}, {}});
+    }
+    geometry.indices.assign(indices.begin(), indices.end());
+    return impl->state->assets.setMesh(handle, geometry);
 }
 Texture Engine::load_texture(const char* path) {
     return impl ? impl->state->assets.loadTexture(path) : Texture{};

@@ -1,12 +1,9 @@
 """Exercise independent UDP workers, clock translation and strict match accounting."""
 from contextlib import ExitStack
 from pathlib import Path
-import socket
-import struct
 import subprocess
 import sys
 import tempfile
-import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from network_study import fields, rows
@@ -83,45 +80,14 @@ def shifted_clock(build, folder):
     trace = folder / "one.trace"
     subprocess.run([build / "breach", "--players", "1", "--ticks", "1", "--seed", "37",
                     "--record", trace], check=True)
-    move, _, checksum = trace.read_text().splitlines()[1].split()
-    check(move == "8", "unexpected reference movement")
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock, ExitStack() as cleanup:
-        sock.bind(("127.0.0.1", 0))
-        sock.settimeout(3)
-        client = start(cleanup, [build / "siege_client", "--port", str(sock.getsockname()[1]),
-                                 "--server", "127.0.0.1", "--replay", trace,
-                                 "--trace", folder / "shift.csv"])
-        data, addr = sock.recvfrom(1200)
-        _, nonce, player, _, _ = struct.unpack("!4sQIII", data)
-        base = time.monotonic_ns() // 1000
-        epoch = nonce + 9_000_000_000
-
-        def now():
-            return epoch - 250_000 + time.monotonic_ns() // 1000 - base
-
-        sock.sendto(struct.pack("!4sQIQB", b"SG\x01\x02", nonce, player, epoch, 0), addr)
-        probes = 0
-        while True:
-            packet = sock.recv(1200)
-            if packet[3] == 3:
-                break
-            check(packet[3] == 6, "missing clock request")
-            probes += 1
-            # Lose the first probe. A later one must still establish the timeline.
-            if probes > 1:
-                sock.sendto(b"SG\x01\x07" + packet[4:] + struct.pack("!QQ", now(), now()), addr)
-        check(probes > 1 and struct.unpack("!QQIB", packet[4:]) == (epoch, 1, 1, 8),
-              "input was not scheduled in the negotiated session")
-        time.sleep(max(0, epoch - now()) / 1_000_000)
-        sock.sendto(struct.pack("!4sQQQIHii", b"SG\x01\x05", epoch, 1, int(checksum),
-                                1, 0, 410, -2465), addr)
-        check(sock.recv(1200) == struct.pack("!4sQQI", b"SG\x01\x04", epoch, 1, 1),
-              "ACK used the wrong session")
-        output, _ = client.communicate(timeout=3)
-        check(client.returncode == 0, output)
-        sample = next(rows(folder / "shift.csv"))
-        check(sample["cutoff_us"] == epoch <= sample["verified_us"] < epoch + 1_000_000,
-              "verification time was not translated")
+    # The real workers above use loopback. The scripted transport below gives
+    # the real replay client symmetric probes and a known 5 ms verification delay.
+    output = folder / "shift.csv"
+    subprocess.run([build / "shifted_clock_client", trace, output], check=True, timeout=3)
+    epoch = 1_000_000 + 9_000_000_000
+    check(list(rows(output)) == [dict(tick=1, player=1, cutoff_us=epoch,
+                                      verified_us=epoch + 5_000)],
+          "verification time was not translated to the server clock")
 
 
 if __name__ == "__main__":

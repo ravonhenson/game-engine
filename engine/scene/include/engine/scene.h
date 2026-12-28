@@ -6,7 +6,7 @@
 #include <span>
 #include <string>
 
-#include "engine/math.h"
+#include "engine/transform.h"
 #include "engine/visibility.h"
 
 namespace engine {
@@ -31,7 +31,9 @@ struct Lighting {
     bool shadows = true;
     EffectId effect{};
     EffectParameters parameters{};
-    float shadow_extent = 13;  // world units on each side of the shadow map center
+    float shadow_extent   = 13;     // world units on each side of the shadow map center
+    bool cascaded_shadows = false;  // Two camera-relative splits and a world-space outer split.
+    uint32_t shadow_passes() const { return shadows ? (cascaded_shadows ? 3u : 1u) : 0u; }
 };
 struct PointLight {
     Vec3 position;
@@ -63,6 +65,12 @@ struct Draw {
     Vec3 position;
     Vec3 scale{1, 1, 1};
     float yaw = 0;
+    std::optional<Quaternion> rotation{};  // Full 3D orientation, overrides yaw when supplied.
+
+    Mat4 matrix() const {
+        return rotation ? model_matrix({position, *rotation, scale})
+                        : model_matrix(position, scale, yaw);
+    }
 };
 
 // Instances reference shared mesh/material pairs and frames of one joint palette.
@@ -81,7 +89,7 @@ enum class Submission { Individual, Instanced, Indirect, GpuCull, GpuOcclusion }
 struct InstanceScene {
     std::span<const InstanceModel> models{};
     std::span<const Instance> instances{};
-    std::span<const Mat4> poses{};  // pose-major skinning matrices, rigid joint per vertex
+    std::span<const Mat4> poses{};  // Pose-major matrices in mesh palette order.
     uint32_t joints       = 0;      // zero disables skinning
     Submission submission = Submission::Instanced;
     std::span<const Occluder> occluders{};

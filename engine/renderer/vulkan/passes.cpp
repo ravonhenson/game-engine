@@ -56,13 +56,20 @@ void Passes::drawShadow(std::span<const engine::Draw> draws) {
                                .pDepthAttachment = &depth};
     vkCmdBeginRendering(commandBuffer, &info);
     vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines.shadow);
-    const VkViewport viewport{0, 0, float(size), float(size), 0, 1};
-    vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
-    vkCmdSetScissor(commandBuffer, 0, 1, &area);
-    if (lighting.shadows) {
+    // Reuse the depth allocation and unculled caster list. The atlas is cleared
+    // once and made readable only after the last tile has finished.
+    const auto passes = lighting.shadow_passes();
+    const auto tile   = passes > 1 ? size / 2 : size;
+    for (uint32_t i = 0; i < passes; ++i) {
+        const VkOffset2D origin{int32_t((i % 2) * tile), int32_t((i / 2) * tile)};
+        const VkRect2D bounds{origin, {tile, tile}};
+        const VkViewport viewport{float(origin.x), float(origin.y), float(tile), float(tile), 0, 1};
+        vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
+        vkCmdSetScissor(commandBuffer, 0, 1, &bounds);
         for (const auto& item : draws)
-            resources.draw(pipelines.layout, item);
+            resources.draw(pipelines.layout, item, {.cascade = i});
         instances.draw(true, [&](const engine::Draw& item, gpu::Batch batch) {
+            batch.cascade = i;
             resources.draw(pipelines.layout, item, batch);
         });
     }
@@ -95,6 +102,7 @@ void Passes::toneMap(uint32_t index) {
     vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
                       resolve ? resolve : pipelines.effects.front().resolve);
     vkCmdDraw(commandBuffer, 3, 1, 0, 0);
+    if (overlay) overlay(commandBuffer);
     vkCmdEndRendering(commandBuffer);
 }
 

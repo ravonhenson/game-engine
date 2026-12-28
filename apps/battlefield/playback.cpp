@@ -1,15 +1,39 @@
 #include "playback.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <numbers>
 #include <stdexcept>
 
 #include "siege/breach.h"
+#ifdef BATTLEFIELD_ANIMATION
+#include "assets/animation.h"
+#endif
 
 namespace battlefield {
 using namespace engine;
 namespace {
+#ifndef BATTLEFIELD_ANIMATION
+// Torso, helmet, shoulder/elbow pairs and hip/knee pairs, in mesh joint order.
+constexpr std::array<int, joints> parents{-1, 0, 0, 2, 0, 4, 0, 6, 0, 8};
+constexpr std::array<float, joints> pivots{0,    1.32f, 1.19f, .96f, 1.19f,
+                                           .96f, .68f,  .34f,  .68f, .34f};
+
+struct GaitKey {
+    float lift;
+    std::array<float, joints> angles;
+};
+GaitKey gait_key(bool idle, unsigned frame) {
+    const float wave = std::sin(2 * std::numbers::pi_v<float> * (frame % frames) / frames);
+    const float arm = wave * (idle ? .025f : .19f), elbow = .035f * wave;
+    const float thigh = idle ? 0 : wave * .43f;
+    return {idle ? .008f * wave : .023f * std::abs(wave),
+            {0, wave * (idle ? .045f : .06f), -arm, elbow, arm, elbow, thigh, std::max(0.f, -thigh),
+             -thigh, std::max(0.f, thigh)}};
+}
+
+// Keep the dependency-free playback build able to display the same gait.
 Mat4 product(const Mat4& a, const Mat4& b) {
     Mat4 result{};
     for (int j = 0; j < 4; ++j)
@@ -25,6 +49,7 @@ Mat4 swing(const Mat4& parent, float height, float angle) {
     return product(parent,
                    {1, 0, 0, 0, 0, c, s, 0, 0, -s, c, 0, 0, height * (1 - c), -height * s, 1});
 }
+#endif
 
 using Players = std::span<const siege::Player>;
 void writeInstances(Players a, Players b, Players from, Players to, double tick, float alpha,
@@ -66,29 +91,62 @@ void still(const siege::Snapshot& state, std::span<Instance> output) {
 }
 
 std::vector<Mat4> gait() {
-    // Each shared clip has the same hierarchy: torso, helmet, two shoulder/elbow
-    // chains and two hip/knee chains. All meshes reference this same joint order.
-    std::vector<Mat4> palette;
+    // Bake once. Each soldier selects a pose index, with no per-soldier sampling.
+    std::vector<Mat4> palette(2 * frames * joints);
+#ifdef BATTLEFIELD_ANIMATION
+    const auto rig =
+        assets::load_rig(assets::Catalog(BATTLEFIELD_CONTENT_ROOT), "battlefield/footman.gltf");
+    if (rig.skeleton.palette_size() != joints)
+        throw std::runtime_error("unexpected infantry palette size");
+#endif
     for (bool idle : {false, true}) {
+#ifdef BATTLEFIELD_ANIMATION
+        const auto& clip = rig.clip(idle ? "idle" : "walk");
+        animation::Sampler sampler(clip);
+#endif
         for (unsigned frame = 0; frame < frames; ++frame) {
-            float wave = std::sin(2 * std::numbers::pi_v<float> * frame / frames);
-            const auto root =
-                model_matrix({0, idle ? .008f * wave : .023f * std::abs(wave), 0}, {1, 1, 1}, 0);
-            palette.push_back(root);
-            palette.push_back(swing(root, 1.32f, wave * (idle ? .045f : .06f)));
-            for (float side : {-1.f, 1.f}) {
-                auto arm = swing(root, 1.19f, side * wave * (idle ? .025f : .19f));
-                palette.push_back(arm);
-                palette.push_back(swing(arm, .96f, .035f * wave));
-            }
-            for (float side : {-1.f, 1.f}) {
-                auto thigh = swing(root, .68f, idle ? 0 : -side * wave * .43f);
-                palette.push_back(thigh);
-                palette.push_back(swing(thigh, .34f, idle ? 0 : .43f * std::max(0.f, side * wave)));
-            }
+            auto pose = std::span(palette).subspan(((idle ? frames : 0) + frame) * joints, joints);
+#ifdef BATTLEFIELD_ANIMATION
+            sampler.sample(clip.duration() * float(frame) / frames, pose);
+#else
+            const auto key = gait_key(idle, frame);
+            pose[0]        = model_matrix({0, key.lift, 0}, {1, 1, 1}, 0);
+            for (unsigned i = 1; i < joints; ++i)
+                pose[i] = swing(pose[parents[i]], pivots[i], key.angles[i]);
+#endif
         }
     }
     return palette;
+}
+
+// Bake two short actions in the same bind space as the infantry rig. The sword
+// and shield inherit the shoulder pivot, including in the shadow pass.
+void add_actions(std::vector<engine::Mat4>& palette) {
+    constexpr float pi = std::numbers::pi_v<float>;
+    for (unsigned action : {0u, 1u}) {
+        for (unsigned frame = 0; frame < frames; ++frame) {
+            const float t = float(frame) / (frames - 1);
+            for (unsigned joint = 0; joint < joints; ++joint) {
+                float angle = 0, height = 0, lift = 0, offset = 0;
+                if (action == 0) {
+                    const float strike = std::pow(1 - t, 2.f);
+                    if (joint == 4 || joint == 5) angle = -1.72f * strike;
+                    if (joint == 2 || joint == 3) angle = -.57f * strike;
+                    height = 1.19f;
+                } else {
+                    // Fall backwards, keeping the center of the body over its
+                    // collision square and the armor just above the ground.
+                    const float ease = t * t * (3 - 2 * t);
+                    angle            = -pi * .5f * ease;
+                    lift             = .23f * ease;
+                    offset           = .78f * ease;
+                }
+                const float c = std::cos(angle), s = std::sin(angle);
+                palette.push_back({1, 0, 0, 0, 0, c, s, 0, 0, -s, c, 0, 0, lift + height * (1 - c),
+                                   offset - height * s, 1});
+            }
+        }
+    }
 }
 
 Recording::Recording(unsigned count, unsigned ticks, unsigned seed)

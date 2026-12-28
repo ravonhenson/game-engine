@@ -13,6 +13,15 @@ bool near(float a, float b) {
 
 bool transitions() {
     Input input;
+    input.pointer({23, 45, 800, 600, true});
+    input.set(MouseButton::Left, true);
+    input.set(MouseButton::Left, false);
+    if (!input.pressed(MouseButton::Left) || input.held(MouseButton::Left)) return false;
+    input.begin_frame();
+    if (input.pressed(MouseButton::Left) || input.pointer().x != 23) return false;
+    input.set(MouseButton::Right, true);
+    input.lose_focus();
+    if (input.held(MouseButton::Right) || input.pointer().focused) return false;
     input.set(Key::None, true);
     input.set(Key::W, true);
     input.set(Key::T, true);
@@ -38,6 +47,11 @@ bool transitions() {
 bool bindings() {
     Input input;
     const sandbox::Bindings defaults;
+    input.set(Key::R, true);
+    input.set(Key::F, true);
+    if (!defaults.read(input).restart || !defaults.read(input).step) return false;
+    input.begin_frame();
+    if (defaults.read(input).restart || defaults.read(input).step) return false;
     auto custom    = defaults;
     custom.forward = {Key::Up, Key::Down};
     custom.pause   = Key::W;

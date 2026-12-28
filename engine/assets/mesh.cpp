@@ -1,10 +1,10 @@
 #include "assets/mesh.h"
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
-#include <memory>
 #define CGLTF_IMPLEMENTATION
-#include "cgltf.h"
+#include "gltf_file.h"
 
 namespace assets {
 static bool read_material(const char* path, const cgltf_material& material, Primitive& dst) {
@@ -32,15 +32,16 @@ static bool read_material(const char* path, const cgltf_material& material, Prim
     return true;
 }
 
+static bool unsigned_channel(const cgltf_accessor& attr) {
+    return attr.component_type == cgltf_component_type_r_8u ||
+           attr.component_type == cgltf_component_type_r_16u;
+}
+
 static bool load(const char* path, Geometry* merged, std::vector<Primitive>* parts) {
-    cgltf_options options{};
-    cgltf_data* raw = nullptr;
-    if (cgltf_parse_file(&options, path, &raw) != cgltf_result_success) return false;
-    std::unique_ptr<cgltf_data, decltype(&cgltf_free)> data(raw, cgltf_free);
-    if (cgltf_load_buffers(&options, raw, path) != cgltf_result_success ||
-        cgltf_validate(raw) != cgltf_result_success || !raw->meshes_count)
-        return false;
-    const auto& mesh = raw->meshes[0];
+    const auto data = gltf::open(path);
+    if (!data) return false;
+    const auto& mesh = data->meshes[0];
+    const auto* skin = gltf::skin(*data);
 
     for (size_t i = 0; i < mesh.primitives_count; ++i) {
         const auto& part = mesh.primitives[i];
@@ -54,7 +55,19 @@ static bool load(const char* path, Geometry* merged, std::vector<Primitive>* par
         const auto* normals   = cgltf_find_accessor(&part, cgltf_attribute_type_normal, 0);
         const auto* joints    = cgltf_find_accessor(&part, cgltf_attribute_type_joints, 0);
         const auto* weights   = cgltf_find_accessor(&part, cgltf_attribute_type_weights, 0);
-        if (!!joints != !!weights || cgltf_find_accessor(&part, cgltf_attribute_type_joints, 1))
+        if (!!joints != !!weights || (skin && !joints)) return false;
+        for (size_t k = 0; k < part.attributes_count; ++k) {
+            const auto& attr = part.attributes[k];
+            if ((attr.type == cgltf_attribute_type_joints ||
+                 attr.type == cgltf_attribute_type_weights) &&
+                attr.index != 0)
+                return false;
+        }
+        if (joints &&
+            (joints->type != cgltf_type_vec4 || !unsigned_channel(*joints) || joints->normalized ||
+             weights->type != cgltf_type_vec4 ||
+             !(weights->normalized ? unsigned_channel(*weights)
+                                   : weights->component_type == cgltf_component_type_r_32f)))
             return false;
         const auto* uvs = cgltf_find_accessor(&part, cgltf_attribute_type_texcoord, 0);
         if (part.type != cgltf_primitive_type_triangles || !positions || !normals || !uvs)
@@ -70,12 +83,22 @@ static bool load(const char* path, Geometry* merged, std::vector<Primitive>* par
             if (tangents && !cgltf_accessor_read_float(tangents, j, v.tangent, 4)) return false;
             if (joints) {
                 cgltf_uint ids[4]{};
-                float w[4]{};
                 if (!cgltf_accessor_read_uint(joints, j, ids, 4) ||
-                    !cgltf_accessor_read_float(weights, j, w, 4) || w[0] != 1.f || w[1] || w[2] ||
-                    w[3])
+                    !cgltf_accessor_read_float(weights, j, v.weights.data(), 4))
                     return false;
-                v.joint = ids[0];
+                float sum = 0;
+                for (unsigned k = 0; k < 4; ++k) {
+                    const auto w = v.weights[k];
+                    if (!(w >= 0 && w <= 1)) return false;
+                    // Zero-weight padding must never index past a palette in the shader.
+                    if (w == 0) continue;
+                    if (skin && ids[k] >= skin->joints_count) return false;
+                    v.joints[k] = static_cast<uint16_t>(ids[k]);
+                    sum += w;
+                }
+                if (!std::isnormal(sum)) return false;
+                for (auto& weight : v.weights)
+                    weight /= sum;
             }
             geometry.vertices.push_back(v);
         }

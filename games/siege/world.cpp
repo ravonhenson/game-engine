@@ -30,14 +30,20 @@ Snapshot spawn_state(PlayerId count) {
     return spawn;
 }
 
-World::World(PlayerId count) : players_(spawn_state(count).players), grid_(make_collision_grid()) {
+World::World(PlayerId count) : World(spawn_state(count).players) {}
+
+World::World(std::vector<Player> formation)
+    : players_(std::move(formation)), grid_(make_collision_grid()) {
+    const auto count = players_.size();
+    if (!count || count > max_players) throw std::invalid_argument("invalid player count");
     moves_.resize(count);
     // Spawn each side together. IDs still alternate sides in the replay protocol.
     for (PlayerId side = 0; side < 2; ++side) {
         for (PlayerId i = side; i < count; i += 2) {
             const auto& player = players_[i];
+            if (player.id != i + 1 || !grid_.insert({player.x, player.z}))
+                throw std::invalid_argument("invalid spawn layout");
             (void)entities_.create(player);
-            if (!grid_.insert({player.x, player.z})) throw std::logic_error("invalid spawn layout");
         }
     }
 }

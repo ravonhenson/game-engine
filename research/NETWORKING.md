@@ -81,7 +81,7 @@ python3 tools/verify_match.py research/results/udp-bridge/server.txt \
 
 The [server](results/udp-bridge/server.txt) completed all 120 ticks with **5.119 ms dispatch p99** and 17,400 ACKs. Each snapshot needed two fragments. Nine injected losses on player 73 led to 18 repair datagrams. The [first worker](results/udp-bridge/left.txt) verified 1,244,160 remote updates and the [second](results/udp-bridge/right.txt) verified 1,261,440. Their startup uncertainty estimates were 23 µs and 9 µs. Both reached checksum `17929489914395795981`.
 
-The three containers used separate IPv4 addresses on the same Colima Linux VM. This checks routing and group accounting. The [clock test](../tests/network_groups.py) separately shifts the server's time origin by 9,000 seconds and drops the first probe. The [Milestone 7 study](RECEIVE.md) adds closing clock samples and per-namespace UDP counters. The [EC2 study](EC2.md) tested independent hosts. Sustained capacity with default socket buffers remains open.
+The three containers used separate IPv4 addresses on the same Colima Linux VM. This checks routing and group accounting. The [worker test](../tests/network_groups.py) also runs two worker processes with five player sockets over loopback UDP. Its separate [clock fixture](../tests/shifted_clock.cpp) runs the replay client with a virtual clock, shifts the server clock ahead by 9,000 seconds and drops the first probe. It checks the two-tick input lead, ACK and exact verification timestamp without depending on host scheduling. The [Milestone 7 study](RECEIVE.md) adds closing clock samples and per-namespace UDP counters. The [EC2 study](EC2.md) tested independent hosts. Sustained capacity with default socket buffers remains open.
 
 ### Local regression at 320 clients
 

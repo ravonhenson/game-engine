@@ -4,7 +4,7 @@ The [renderer](include/engine/engine.h) provides PBR, a shadow pass and a fullsc
 
 ## Frame lifecycle
 
-Applications can prepare [scene data](include/engine/scene.h) without linking Vulkan or opening a window. [Engine](engine.cpp) validates draw inputs and owns the window. The [frame loop](vulkan/vk_renderer.cpp) coordinates the following parts.
+Applications can prepare [scene data](../scene/include/engine/scene.h) without linking Vulkan or opening a window. [Engine](engine.cpp) validates draw inputs and owns the window. The [frame loop](vulkan/vk_renderer.cpp) coordinates the following parts.
 
 | Module | Responsibility |
 | --- | --- |
@@ -15,6 +15,12 @@ Applications can prepare [scene data](include/engine/scene.h) without linking Vu
 | [FrameProfiler](vulkan/profiler.cpp) | Timestamp queries and delayed counts for submitted frames |
 
 `Engine::render` returns false on failure. Once an image is acquired, an interrupted frame leaves the swapchain marked for replacement. A retry rebuilds it and its synchronization objects before waiting on a fence. This covers a rejected submission after the fence was reset. Only successful submissions advance the profiler. A lost device or surface makes subsequent draws fail immediately. Destroy the engine and open a new one to recover from either loss.
+
+## Directional shadows
+
+The default is a single 2048² depth map centered on the world. Setting `Lighting::cascaded_shadows` reuses that allocation for three 1024² tiles. Two camera-relative tiles cover the foreground. The third covers the original world extent at lower resolution. `shadows = false` disables all three.
+
+The [shadow pass](vulkan/passes.cpp) clears the atlas once and repeats the caster draws with a different viewport, scissor and split index. The [projection](shaders/frame.glsl) snaps the camera-relative centers to light-space texels. The [receiver](shaders/surface.glsl) blends across depth boundaries and clamps the 3×3 filter to the current tile. The tradeoff is more geometry work and coarser distant shadows in exchange for finer detail near the camera. [Cinder Gate](../../research/PLAYABLE.md) compares the two paths.
 
 ## Add a material
 
@@ -82,7 +88,7 @@ Pass an optional `InstanceScene` as the last argument to `Engine::render`. The s
 
 - Group compatible materials and meshes into `InstanceModel` entries. Each has a near and far draw, a sphere centered at `(0, center_y, 0)` and a distance at which the far mesh takes over. Size the sphere to contain both meshes through every pose, including draw-local transforms.
 - Each `Instance` supplies position, yaw, positive uniform scale and indices into the model and pose tables. Keep the instance array intact. The renderer builds separate index lists per model and detail level. The shadow pass uses the far mesh for every caster, including off-camera objects. Set `Lighting::shadow_extent` to the desired half-width in world units.
-- For skeletal animation, supply a flat array of skinning matrices ordered by pose then joint. Each matrix maps a bind-space vertex into the posed mesh. The loader accepts rigid glTF skin attributes with one joint of weight 1 in the first slot. The application supplies the hierarchy and clips. Leave both `joints` and the matrix span empty for rigid objects without skinning.
+- For [skeletal animation](../../docs/ANIMATION.md), supply a flat array of skinning matrices ordered by pose then mesh joint. Set `joints` to the imported palette size. Both vertex passes blend up to four normalized influences from `JOINTS_0` and `WEIGHTS_0`. The renderer checks all active indices on both LOD meshes before submission. Leave `joints` at zero and the matrix span empty to display the original geometry.
 - `Submission::Instanced` runs frustum and distance tests on the CPU. `Individual` issues one draw per surviving object and `Indirect` submits CPU-built indirect arguments. `GpuCull` compacts indices and fills indirect counts in a compute pass. `GpuOcclusion` also tests the supplied opaque XY rectangles. Each rectangle must lie entirely inside actual opaque geometry. The renderer only rejects bounds fully behind its silhouette.
 - Enable profiling before drawing. After the next submission, `stats().frame.previous_instances` reports the preceding frame's supplied, visible and near counts, draw calls and device buffer bytes. The GPU timestamp pair has the same delay. The draw count includes scene, shadows, resolve and any indirect calls whose instance count is zero.
 

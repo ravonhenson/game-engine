@@ -15,10 +15,11 @@ int main(int argc, char** argv) {
     Engine app;
     if (!app.open(
             880, 550,
-            "Gatehouse    /    WASD move    •    Drag to look    •    Q/E height    •    Esc exit"))
+            "Gatehouse    /    WASD move    •    Drag to look    •    Q/E height    •    Esc exit",
+            {}, ASSET_DIR))
         return 1;
-    auto scene        = app.load_model(ASSET_DIR "gatehouse/gate.gltf");
-    const auto sphere = app.load_mesh(ASSET_DIR "sun.gltf");
+    auto scene        = app.load_model("gatehouse/gate.gltf");
+    const auto sphere = app.load_mesh("sun.gltf");
     if (scene.size() != 7 || !sphere.id) return 1;
 
     // Porcelain, copper, brushed gold, steel and glazed blue ceramic.

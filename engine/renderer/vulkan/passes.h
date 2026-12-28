@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include "vulkan/pipelines.h"
 #include "vulkan/profiler.h"
 #include "vulkan/swapchain.h"
@@ -15,6 +16,7 @@ struct Passes {
     const FrameProfiler& profiler;
     const engine::Lighting& lighting;
     bool scene;
+    const std::function<void(VkCommandBuffer)>& overlay;
 
     VkResult record(uint32_t imageIndex, std::span<const engine::Draw> draws, VkBuffer readback);
 

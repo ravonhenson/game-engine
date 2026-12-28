@@ -101,7 +101,7 @@ VkResult Instancing::collect(VkDevice device, engine::profile::Frame& frame) {
 }
 
 VkResult Instancing::prepare(Resources& r, const engine::InstanceScene& scene,
-                             const engine::Camera& camera, float aspect, bool shadows,
+                             const engine::Camera& camera, float aspect, uint32_t shadowPasses,
                              uint32_t staticDraws) {
     using engine::Submission;
     const auto n = static_cast<uint32_t>(scene.instances.size());
@@ -148,7 +148,7 @@ VkResult Instancing::prepare(Resources& r, const engine::InstanceScene& scene,
     }
     for (uint32_t i = 0; i < n; ++i) {
         const auto& inst = scene.instances[i];
-        if (shadows) {
+        if (shadowPasses) {
             auto& cmd                                 = commands_[2 * modelCount_ + inst.model];
             ids_[cmd.base + cmd.args.instanceCount++] = i;
         }
@@ -168,7 +168,7 @@ VkResult Instancing::prepare(Resources& r, const engine::InstanceScene& scene,
     };
     VK_TRY(upload(population, scene.instances));
     VK_TRY(reserve(r, indices, ids_.size() * sizeof(uint32_t)));
-    if (!compute_ || shadows) VK_TRY(upload(indices, std::span(ids_)));
+    if (!compute_ || shadowPasses) VK_TRY(upload(indices, std::span(ids_)));
     if (indirect_) VK_TRY(upload(arguments, std::span(commands_).first(2 * modelCount_)));
     if (compute_) VK_TRY(upload(bounds, std::span(bounds_)));
     if (!std::ranges::equal(palette_, scene.poses)) {
@@ -177,12 +177,12 @@ VkResult Instancing::prepare(Resources& r, const engine::InstanceScene& scene,
         palette_.assign(scene.poses.begin(), scene.poses.end());
     }
     stats_.supplied = n;
-    stats_.draws    = staticDraws * (shadows ? 2 : 1) + 1;
+    stats_.draws    = staticDraws * (shadowPasses + 1) + 1;
     for (uint32_t i = 0; i < commands_.size(); ++i) {
         if (compute_ && i < modelCount_ * 2)
             ++stats_.draws;
         else if (const auto count = commands_[i].args.instanceCount)
-            stats_.draws += individual_ ? count : 1;
+            stats_.draws += (individual_ ? count : 1) * (i < modelCount_ * 2 ? 1 : shadowPasses);
     }
     for (auto& b : buffers_)
         stats_.buffer_bytes += b.size;

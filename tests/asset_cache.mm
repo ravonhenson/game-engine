@@ -115,6 +115,28 @@ bool reuse(Draw& previous) {
     return true;
 }
 
+bool rootedAssets() {
+    Engine app;
+    CHECK(!app.open(480, 320, "Bad asset root", {}, ASSET_DIR "missing-dir"));
+    CHECK(app.open(480, 320, "Rooted assets", {}, ASSET_DIR));
+    const auto before = app.stats();
+    CHECK(!app.load_mesh(ASSET_DIR "block.gltf").id);
+    CHECK(!app.load_texture("../CMakeLists.txt").id);
+    CHECK(sameResidency(before, app.stats()));
+    const auto gate = app.load_model("gatehouse/gate.gltf");
+    CHECK(gate.size() == 7);
+    const auto current = app.stats();
+    const auto alias   = app.load_model("gatehouse/./gate.gltf");
+    CHECK(alias.size() == gate.size() && alias.front().mesh == gate.front().mesh);
+    CHECK(app.load_texture("gatehouse/ashlar.png").id);
+    CHECK(current.assets.images == app.stats().assets.images);
+    CHECK(app.release_assets());
+    CHECK(!app.render({}, gate));
+    const auto next = app.load_model("gatehouse/gate.gltf");
+    CHECK(next.size() == gate.size() && app.render({}, next));
+    return true;
+}
+
 bool rollback(Draw foreign) {
     Engine app;
     CHECK(app.open(480, 320, "Asset rollback"));
@@ -158,6 +180,6 @@ bool rollback(Draw foreign) {
 int main() {
     @autoreleasepool {
         Draw previous{};
-        return reuse(previous) && rollback(previous) ? 0 : 1;
+        return reuse(previous) && rollback(previous) && rootedAssets() ? 0 : 1;
     }
 }

@@ -5,14 +5,16 @@
 #include <utility>
 #include <vector>
 
+#include "assets/library.h"
 #include "vulkan/resources.h"
 
 namespace gpu {
 // Lookups happen only on load. Rendering uses indices into Resources directly.
 class AssetCache {
 public:
-    explicit AssetCache(Resources& resources);
+    explicit AssetCache(Resources& resources, assets::Catalog catalog = {});
     engine::Mesh loadMesh(const char* path);
+    bool setMesh(engine::Mesh& handle, const assets::Geometry& geometry);
     engine::Texture loadTexture(const char* path);
     std::vector<engine::Draw> loadModel(const char* path);
     bool release();
@@ -24,6 +26,7 @@ public:
 
 private:
     Resources& gpu_;
+    assets::Catalog catalog_;
     uint32_t generation_;
     std::map<std::string, engine::Mesh> meshes_;
     std::map<std::string, std::vector<engine::Draw>> models_;

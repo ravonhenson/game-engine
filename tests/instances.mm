@@ -74,10 +74,19 @@ int test() {
     CHECK(checkPrevious(4, 3, prev));
     CHECK(platform::load_image(path, current));
     CHECK(current.rgba != reference.rgba);
+    light.cascaded_shadows = true;
+    CHECK(render(path));
+    CHECK(checkPrevious(4, 3, 7));
+    CHECK(platform::load_image(path, reference));
+    scene.submission = Submission::Individual;
+    CHECK(render(path));
+    CHECK(checkPrevious(4, 3, 11)); // Four GPU main batches, six shadow batches, resolve.
+    CHECK(platform::load_image(path, current));
+    CHECK(current.rgba == reference.rgba);
     light.shadows    = false;
     scene.submission = Submission::GpuOcclusion;
     CHECK(render());
-    CHECK(checkPrevious(4, 3, 7));
+    CHECK(checkPrevious(4, 3, 23)); // Four visible, six casters per split and resolve.
     CHECK(walls[0].hides(eye.position, {0, 1, -5}, 1.28f));
     for (auto& unit : units)
         unit.position.z = 20;

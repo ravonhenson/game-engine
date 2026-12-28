@@ -66,6 +66,7 @@ def build(image, folder, players, ticks):
     subprocess.run(["docker", "run", "--pull=never", "--rm", "--network", "none",
                     "-v", f"{root}:/src:ro", "-v", f"{folder}:/out", image, "sh", "-ec", """
         cmake -S /src -B /tmp/b -DENGINE_BUILD_GRAPHICS=OFF -DCMAKE_BUILD_TYPE=Release \
+              -DENGINE_BUILD_ANIMATION=OFF -DENGINE_BUILD_PHYSICS=OFF -DENGINE_BUILD_TERRAIN=OFF -DENGINE_BUILD_ASSETS=OFF \
               -DCMAKE_CXX_FLAGS="-Wall -Wextra -Wpedantic -Werror"
         cmake --build /tmp/b --parallel 4
         ctest --test-dir /tmp/b --output-on-failure --no-tests=error

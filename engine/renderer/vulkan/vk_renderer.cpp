@@ -105,7 +105,7 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
         const float aspect = float(target.extent.width) / target.extent.height;
         VK_TRY(resources.updateCamera(camera, aspect, light, lighting));
         engine::profile::Scope timer(timing, frame.instances_ms);
-        VK_TRY(instances.prepare(resources, population, camera, aspect, lighting.shadows,
+        VK_TRY(instances.prepare(resources, population, camera, aspect, lighting.shadow_passes(),
                                  uint32_t(draws.size())));
     }
     {
@@ -117,7 +117,8 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
                            instances,
                            profiler,
                            lighting,
-                           scene_};
+                           scene_,
+                           overlay};
         VK_TRY(passes.record(imageIndex, draws, readback.handle));
     }
     {

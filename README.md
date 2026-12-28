@@ -2,6 +2,10 @@
 
 A C++20 engine for real-time rendering and headless simulation. Siege is the first game and the dense multiplayer workload for the [research roadmap](ROADMAP.md). A small sawmill demo exercises the same ECS and collision code with different rules.
 
+See [Engine architecture](docs/ARCHITECTURE.md) for module ownership, the path from a simulation tick to a rendered frame, and how to add another game.
+
+Run `./build/world` after the graphics build for the [in-game tools](docs/EDITOR.md). Drag a terrain slider, sculpt a hillside, place starting spots and resources, then watch the courier find a route. Edits autosave to `island.world` in the working directory.
+
 ## Headless build
 
 Requires CMake 3.24+ and a C++20 compiler. This configuration skips Vulkan discovery, shader compilation, Objective-C++, windowing and the sandbox apps.
@@ -29,13 +33,15 @@ Use `--rewind` on a simulation or replay to compare a player's final position wi
 
 Run `./build/headless/sawmill --paced` to watch eight logs queue, get cut and leave as 24 boards. It runs at 8 Hz in the terminal. Omit `--paced` to print only the result.
 
-To check that the engine and sawmill work without Siege, build them in a separate directory.
+To check the engine and sawmill independently of Siege, Island and Impact, build them in a separate directory.
 
 ```sh
-cmake -S . -B build/standalone -DENGINE_BUILD_GRAPHICS=OFF -DBUILD_SIEGE=OFF
+cmake -S . -B build/standalone -DENGINE_BUILD_GRAPHICS=OFF -DBUILD_SIEGE=OFF -DBUILD_ISLAND=OFF -DBUILD_IMPACT=OFF
 cmake --build build/standalone -j
 ctest --test-dir build/standalone --output-on-failure
 ```
+
+Both configurations enable CPU animation, 3D physics, terrain and glTF import. Run their tests with `ctest --test-dir build/standalone -R 'animation_test|physics_test|terrain_test|asset_library_test' --output-on-failure`. For a minimal headless build add `-DENGINE_BUILD_ANIMATION=OFF -DENGINE_BUILD_PHYSICS=OFF -DENGINE_BUILD_TERRAIN=OFF -DENGINE_BUILD_ASSETS=OFF` when configuring. Each switch works independently. See the [source revisions and licenses](third_party/README.md).
 
 ## UDP networking study
 
@@ -104,7 +110,9 @@ cmake --build build -j
 ./build/battlefield
 ```
 
-**Breach** opens a 2,048-soldier replay at [Cinder Gate](research/BATTLEFIELD.md#cinder-gate-at-dusk). Fly with **WASD**, drag to look and use **Q/E** to descend or ascend. **Space** pauses the armies, fires and sky while the camera stays free. **T** switches between toon and PBR. **O** toggles outlines.
+**Play** with `./build/battlefield --play`. Move the Coral captain with **WASD**, hold **Space** to strike, press **F** to spectate and **R** to restart. Each knockdown earns one point. Most points in 30 seconds wins. Combat runs locally.
+
+**Breach** without flags opens a 2,048-soldier replay at [Cinder Gate](research/BATTLEFIELD.md#cinder-gate-at-dusk). Fly with **WASD**, drag to look and use **Q/E** to descend or ascend. **Space** pauses the armies, fires and sky while the camera stays free. **T** switches between toon and PBR. **O** toggles outlines.
 
 ![Two armies and their standards at Cinder Gate at dusk](research/results/cinder-gate/breach.png)
 
@@ -133,6 +141,12 @@ To play through a single UDP endpoint, run `python3 tools/live_battlefield.py --
 The gold diamond marks the controlled player. The mint ring tracks the latest confirmed position. Pink flashes show prediction corrections. See [live diagnostics](research/NETWORKING.md#live-battlefield) for the timing controls, loss settings and frame traces.
 
 ### Other scenes
+
+Run `./build/animation_preview` to inspect the infantry up close. **Tab** switches between walk and idle, **Space** pauses, **F** steps one tick and **B** shows the unposed mesh. Use **R** to restart, **C** to reset the camera and **T** to switch shading. See [skeletal animation](docs/ANIMATION.md) for the glTF export settings, sampler API and validation checks.
+
+Run `./build/world` for the island. **Space** pauses or resumes the courier and **F** advances one tick. Editing and camera movement still work while paused. **Tab** hides the tools, **B** toggles selection boxes, and **P** toggles the courier path. Right-drag to look, fly with WASD and Q/E, and press **C** to return to the starting view. [Controls and world files](docs/EDITOR.md) cover editing and saving. The same debug overlay draws rigid-body bounds in Impact with **B** and live network counters over the tracked Siege player with **H**.
+
+Run `./build/impact` to fire a projectile through a wall of loose blocks. **Space** starts or pauses the shot, **F** advances one tick and **R** rebuilds the world and replays the shot. Press **T** to switch between toon and PBR. Use `./build/impact --preview build/impact.png` to capture the collision at tick 43. This example builds with physics and graphics enabled, including with Siege disabled.
 
 Run `./build/windward` for a stylized low-poly castle courtyard. Press **T** to compare toon and PBR, and **O** to toggle toon outlines. See the [Windward Gate study](research/TOON.md) for matched captures and timings.
 
@@ -164,10 +178,17 @@ Start in [apps/sandbox/playground.cpp](apps/sandbox/playground.cpp). The [public
 
 ## Dependency boundaries
 
+- [engine_runtime](engine/runtime/include/engine/runtime.h) runs interactive sessions with fixed steps, pause, single-step and bounded catch-up. Island and [Impact](games/impact/include/impact/world.h) publish immutable snapshots for their views. The authoritative server and offline replay retain their own tick policies.
+- [engine_assets](engine/assets/include/assets/library.h) resolves names under an asset root and supports shared, immutable CPU imports in headless builds. Graphics builds always include it. See [asset lifetime](docs/ARCHITECTURE.md#asset-lifetime) for the difference between a source name, CPU data and a GPU handle.
+- [engine_terrain](engine/terrain/include/engine/terrain.h) generates and samples heightmaps and intersects camera rays with the triangles drawn by the renderer. [island_world](games/island/include/island/world.h) owns starting spots, resource patches and courier routing. [island_storage](games/island/storage/include/island/storage.h) reads and writes maps. All three run headlessly.
+- [engine_tools](engine/tools/include/engine/overlay.h) provides Dear ImGui panels and projected debug annotations. The [renderer backend](engine/renderer/vulkan/overlay.cpp) composites the UI after tone mapping. With `-DENGINE_BUILD_TOOLS=OFF`, `world` still loads and runs maps with camera controls and leaves files untouched.
+
 - [engine_ecs](engine/ecs/README.md) provides a single-threaded world with chunked archetypes, typed queries and deferred structural changes. Games supply the components and rules.
 - [engine_simulation](engine/simulation/README.md) provides fixed-capacity tick history and resolves collisions between equal-sized squares and static rectangles on an integer plane. Games choose the snapshot contents, units, map and order of movement.
+- [engine_animation](engine/animation/include/engine/animation.h) builds immutable skeletons and compressed clips with ozz. [engine_gltf_animation](engine/assets/animation/include/assets/animation.h) imports a skin, its inverse bind matrices and linear joint clips. The main and shadow passes blend up to four influences per vertex. [Battlefield playback](apps/battlefield/playback.cpp) bakes two shared 32-frame clips at startup.
+- [engine_physics](engine/physics/include/engine/physics.h) provides an independent Jolt world with static and dynamic boxes and spheres. Distances are meters. Call `step()` once per fixed tick (60 Hz by default). Store body handles in ECS components, remove bodies when despawning and copy the sampled pose into `Draw.position` and `Draw.rotation`. A supplied unit quaternion overrides yaw. Siege's authoritative collision and replay remain integer-based.
 - [engine_input](engine/input/README.md) exposes physical keys, button drags and signed axes. Applications map these to actions. The camera controller takes movement and look values without depending on a window.
 - [siege_simulation](games/siege/include/siege/world.h) owns the siege rules, spawn layout, commands and [snapshot publication](research/SIMULATION.md#snapshot-ownership). The [sawmill](apps/headless/sawmill.cpp) links the same ECS and collision libraries directly.
 - The playground uses the public `engine` target, which exposes input and rendering types. The renderer privately uses `engine_assets` for glTF, `engine_platform` for macOS services and Vulkan for drawing. The low-level triangle and graphics test opt into `engine_vulkan`.
-- [battlefield_playback](apps/battlefield/playback.cpp) converts Siege snapshots into instances using only `siege_simulation` and the header-only [engine_scene](engine/renderer/include/engine/scene.h) target. Both live interpolation and offline replay run headlessly. The [viewer](apps/battlefield/main.cpp) owns timing, controls and graphics handles.
+- [battlefield_playback](apps/battlefield/playback.cpp) converts Siege snapshots into [engine_scene](engine/scene/include/engine/scene.h) instances. When animation or CPU asset loading is disabled, it uses a procedural fallback. Live interpolation and offline replay both run headlessly. The [viewer](apps/battlefield/main.cpp) owns timing, controls and graphics handles.
 - [engine_udp](networking/include/engine/udp.h) provides IPv4 UDP sockets on macOS and Linux. [siege_protocol](games/siege/include/siege/protocol.h) owns the wire format and assembly rules. [battlefield_feed](apps/battlefield/live_feed.cpp) connects the [client worker](apps/network/client.cpp) to the viewer without linking Vulkan.

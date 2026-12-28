@@ -30,9 +30,11 @@ inline Mat4 model_matrix(Vec3 t, Vec3 k, float yaw) {
     return {k.x * c, 0, -k.x * s, 0, 0, k.y, 0, 0, k.z * s, 0, k.z * c, 0, t.x, t.y, t.z, 1};
 }
 
+// The renderer and in-game picking share the same perspective.
+inline constexpr float view_near = .05f, view_far = 120.f, view_focal_length = 1.55f;
 // Perspective with [0,1] depth and screen Y down. Requires aspect > 0 and 0 < nearZ < farZ.
-inline Mat4 view_projection(Vec3 eye, float yaw, float pitch, float aspect, float nearZ = .05f,
-                            float farZ = 120.f, float focalLength = 1.55f) {
+inline Mat4 view_projection(Vec3 eye, float yaw, float pitch, float aspect, float nearZ = view_near,
+                            float farZ = view_far, float focalLength = view_focal_length) {
     const auto [r, u, f] = camera_basis(yaw, pitch);
     const float x = focalLength / aspect, y = -focalLength, z = farZ / (farZ - nearZ);
     return {x * r.x,

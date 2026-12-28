@@ -6,6 +6,7 @@
 #include "field.h"
 #include "live.h"
 #include "measure.h"
+#include "play.h"
 #include "styles.h"
 #include "trace_paths.h"
 #include "viewer.h"
@@ -119,7 +120,7 @@ int run(const Options& opt) {
     if (!app.open(800, 450,
                   "Breach   /   WASD fly   •   Drag to look   •   Space pause   •   T shading   •  "
                   " O outlines   •   Esc exit",
-                  programs))
+                  programs, ASSET_DIR))
         return 1;
     battlefield::Field assets(app, dusk);
     const auto& field = assets.field;
@@ -171,6 +172,8 @@ int run(const Options& opt) {
 }  // namespace
 
 int main(int argc, char** argv) try {
+    if (argc > 1 && std::string_view(argv[1]) == "--play")
+        return battlefield::run_play(argc - 2, argv + 2);
     if (argc > 1 && std::string_view(argv[1]) == "--live")
         return battlefield::run_live(argc - 2, argv + 2);
     return run(parse(argc, argv));
@@ -178,7 +181,9 @@ int main(int argc, char** argv) try {
     std::cerr
         << "battlefield: " << e.what()
         << "\n"
-           "Usage: battlefield --live (--replay FILE | --players N --ticks N) [--player ID] "
+           "Usage: battlefield --play [--players N] [--demo] [--single-shadow]\n"
+           "           [--capture FILE.png --tick N | --frames DIR]\n"
+           "       battlefield --live (--replay FILE | --players N --ticks N) [--player ID] "
            "[--port N]\n"
            "       battlefield [--replay FILE | --players N --ticks N --seed N] [--time SECONDS] "
            "[--fps N]\n"

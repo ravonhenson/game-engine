@@ -10,13 +10,20 @@
 #include "engine/scene.h"
 
 namespace engine {
+struct SurfaceVertex {
+    Vec3 position, normal;
+    float u{}, v{};
+};
+
 // Owns the window and its GPU resources. Handles are local to this instance.
 class Engine {
 public:
     Engine();
     ~Engine();
+    // When asset_root is supplied, load_* takes root-relative asset names.
     [[nodiscard]] bool open(int width, int height, const char* title,
-                            std::span<const EffectProgram> effects = {});
+                            std::span<const EffectProgram> effects = {},
+                            const char* asset_root                 = nullptr);
     // Enable before drawing. GPU times arrive after the next frame fence.
     [[nodiscard]] bool enable_profiling();
     [[nodiscard]] profile::RendererStats stats() const;
@@ -26,6 +33,9 @@ public:
     // Opaque primitives in first-mesh local coordinates, with glTF materials.
     [[nodiscard]] std::vector<Draw> load_model(const char* path);
     [[nodiscard]] Mesh load_mesh(const char* path);
+    // Pass an empty handle to create geometry. Only generated meshes can be replaced.
+    [[nodiscard]] bool set_mesh(Mesh& handle, std::span<const SurfaceVertex> vertices,
+                                std::span<const uint32_t> indices);
     [[nodiscard]] Texture load_texture(const char* path);
     // Scene boundary. Wait for queued work, free all loaded assets and invalidate
     // their handles. The window, render targets and built-in resources stay alive.
@@ -36,6 +46,7 @@ public:
                               const InstanceScene& instances = {});
 
 private:
+    friend class OverlayRenderer;
     struct Impl;
     std::unique_ptr<Impl> impl;
 };

@@ -128,7 +128,7 @@ rm -rf {self.work}
 mkdir {self.work}
 cd {self.work}
 tar -xf -
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DENGINE_BUILD_GRAPHICS=OFF -DBUILD_TESTING=OFF
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DENGINE_BUILD_GRAPHICS=OFF -DBUILD_TESTING=OFF -DENGINE_BUILD_ANIMATION=OFF -DENGINE_BUILD_PHYSICS=OFF -DENGINE_BUILD_TERRAIN=OFF -DENGINE_BUILD_ASSETS=OFF
 cmake --build build --parallel 4 --target breach siege_server siege_client
 touch .built
 """

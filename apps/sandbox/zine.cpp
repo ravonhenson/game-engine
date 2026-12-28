@@ -21,10 +21,10 @@ int main(int argc, char** argv) {
             mode == "--preview" ? 640 : 960, mode == "--preview" ? 360 : 540,
             "Breakers • Space pause   /   WASD move   •   Drag to look   •   T shading   •   O "
             "outlines   •   Esc exit",
-            sandbox::programs))
+            sandbox::programs, ASSET_DIR))
         return 1;
-    auto scene    = app.load_model(ASSET_DIR "windward/courtyard.gltf");
-    auto soldiers = app.load_model(ASSET_DIR "windward/guard.gltf");
+    auto scene    = app.load_model("windward/courtyard.gltf");
+    auto soldiers = app.load_model("windward/guard.gltf");
     if (scene.empty() || soldiers.empty()) {
         std::cerr << "Unable to load the courtyard or guard glTF in " ASSET_DIR "windward/\n";
         return 1;
@@ -34,9 +34,9 @@ int main(int argc, char** argv) {
         scene.push_back(part);
     }
     const std::array parts{
-        app.load_model(ASSET_DIR "zine/jacket.gltf"), app.load_model(ASSET_DIR "zine/helmet.gltf"),
-        app.load_model(ASSET_DIR "zine/crest.gltf"), app.load_model(ASSET_DIR "zine/shield.gltf"),
-        app.load_model(ASSET_DIR "zine/axe.gltf")};
+        app.load_model("zine/jacket.gltf"), app.load_model("zine/helmet.gltf"),
+        app.load_model("zine/crest.gltf"), app.load_model("zine/shield.gltf"),
+        app.load_model("zine/axe.gltf")};
     for (auto& part : parts)
         if (part.empty()) return 1;
 

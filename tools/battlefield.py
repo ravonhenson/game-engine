@@ -1,6 +1,7 @@
-"""Generate the breach terrain and two rigid-skinned infantry meshes for the replay viewer."""
+"""Generate the breach terrain, infantry skins and shared movement clips."""
 from pathlib import Path
 import json
+import math
 import random
 import struct
 import zlib
@@ -12,6 +13,68 @@ root.mkdir(parents=True, exist_ok=True)
 colors = ["steel", "silver", "iron", "boot", "brass", "linen", "coat", "dark", "plume"]
 joints = ["torso", "helmet", "left arm", "shield", "right arm", "sword",
           "left thigh", "left boot", "right thigh", "right boot"]
+parents = [-1, 0, 0, 2, 0, 4, 0, 6, 0, 8]
+pivots = [(0, 0), (0, 1.32), (-.226, 1.19), (-.27, .96), (.226, 1.19),
+          (.27, .96), (-.103, .68), (-.103, .34), (.103, .68), (.103, .34)]
+
+
+def influences(key, joint, x, y):
+    """Attach cloth at the seams. The shield, weapon and armor stay rigid."""
+    if joint in (2, 4) and key == "dark":
+        if y > 1.08:
+            return joint, 0, .38
+        return joint, joint+1, .45
+    if joint in (6, 8) and y > .6:
+        return joint, 0, .35
+    if joint == 0 and key in ("coat", "dark") and y < .66:
+        return 0, 6 if x < 0 else 8, min(.42, abs(x)*2.4)
+    return joint, 0, 0
+
+
+def add_rig(scene, data, include_clips):
+    def floats(kind, values):
+        start = len(data)
+        for value in values:
+            data.extend(struct.pack(f"<{len(value)}f", *value))
+        scene["bufferViews"].append(dict(buffer=0, byteOffset=start, byteLength=len(data)-start))
+        scene["accessors"].append(dict(bufferView=len(scene["bufferViews"])-1, componentType=5126,
+                                       count=len(values), type=kind))
+        return len(scene["accessors"])-1
+
+    nodes = scene["nodes"]
+    for i, (x, y) in enumerate(pivots):
+        parent = parents[i]
+        if parent < 0:
+            continue
+        px, py = pivots[parent]
+        nodes[i+1]["translation"] = [x-px, y-py, 0]
+        nodes[parent+1].setdefault("children", []).append(i+1)
+    inverse = [(1,0,0,0, 0,1,0,0, 0,0,1,0, -x,-y,0,1) for x, y in pivots]
+    scene["skins"][0]["inverseBindMatrices"] = floats("MAT4", inverse)
+    if include_clips:
+        # One source for all three roles and both LODs. Phase repeats at t=1.
+        times = floats("SCALAR", [(i/32,) for i in range(33)])
+        scene["accessors"][times].update(min=[0], max=[1])
+        scene["animations"] = []
+        for idle in (False, True):
+            curves = [[] for _ in joints]
+            for frame in range(33):
+                wave = math.sin(math.tau*(frame%32)/32)
+                arm, elbow = wave*(.025 if idle else .19), .035*wave
+                thigh = 0 if idle else wave*.43
+                lift = .008*wave if idle else .023*abs(wave)
+                curves[0].append((0, lift, 0))
+                angles = (wave*(.045 if idle else .06), -arm, elbow, arm, elbow, thigh,
+                          max(0, -thigh), -thigh, max(0, thigh))
+                for curve, angle in zip(curves[1:], angles):
+                    curve.append((math.sin(angle/2), 0, 0, math.cos(angle/2)))
+            samplers, channels = [], []
+            for i, curve in enumerate(curves):
+                output = floats("VEC4" if i else "VEC3", curve)
+                samplers.append(dict(input=times, output=output, interpolation="LINEAR"))
+                channels.append(dict(sampler=i, target=dict(node=i+1, path="rotation" if i else "translation")))
+            scene["animations"].append(dict(name="idle" if idle else "walk", samplers=samplers, channels=channels))
+    scene["buffers"][0]["byteLength"] = len(data)
 
 
 def swatches(file, team):
@@ -123,11 +186,12 @@ def warrior(far, role="footman"):
     for (key, joint), vertices in c.groups.items():
         u = (colors.index(key)+.5)/len(colors)
         for v in vertices:
-            vertex = (*v[:6], u, .5, joint)
+            vertex = (*v[:6], u, .5, *influences(key, joint, v[0], v[1]))
             indices.append(table.setdefault(vertex, len(table)))
     data = bytearray()
     for v in table:
-        data.extend(struct.pack("<8f4B4f", *v, 0,0,0, 1,0,0,0))
+        weight = v[-1]
+        data.extend(struct.pack("<8f4B4f", *v[:-1], 0,0, 1-weight,weight,0,0))
     views = [dict(buffer=0,byteLength=len(data),byteStride=52),
              dict(buffer=0,byteOffset=len(data),byteLength=len(indices)*4)]
     data.extend(struct.pack(f"<{len(indices)}I",*indices))
@@ -138,14 +202,12 @@ def warrior(far, role="footman"):
     accessors.append(dict(bufferView=1,componentType=5125,count=len(indices),type="SCALAR"))
     name = role + ("_far" if far else "")
     nodes = [dict(mesh=0,skin=0)] + [dict(name=k) for k in joints]
-    nodes[1]["children"] = [2,3,5,7,9]
-    for parent in [3,5,7,9]:
-        nodes[parent]["children"] = [parent+1]
     attributes = dict(POSITION=0,NORMAL=1,TEXCOORD_0=2,JOINTS_0=3,WEIGHTS_0=4)
     scene = dict(asset=dict(version="2.0"),scene=0,scenes=[dict(nodes=[0,1])],nodes=nodes,
                  skins=[dict(skeleton=1,joints=list(range(1,11)))],
                  meshes=[dict(primitives=[dict(attributes=attributes,indices=5)])],
                  buffers=[dict(uri=name+".bin",byteLength=len(data))],bufferViews=views,accessors=accessors)
+    add_rig(scene, data, role == "footman" and not far)
     (root/(name+".gltf")).write_text(json.dumps(scene,indent=2)+"\n")
     (root/(name+".bin")).write_bytes(data)
     print(name, len(indices)//3, "triangles")
@@ -200,6 +262,7 @@ def field():
 if __name__ == "__main__":
     swatches("coral.png", dict(coat="db3427", dark="801c3b", plume="ff6540"))
     swatches("lagoon.png", dict(coat="067fa4", dark="163561", plume="32f3de"))
-    warrior(False)
-    warrior(True)
+    for role in ("footman", "guard", "bearer"):
+        for far in (False, True):
+            warrior(far, role)
     field()

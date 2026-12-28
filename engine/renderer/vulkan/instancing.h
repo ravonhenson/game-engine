@@ -11,7 +11,7 @@ public:
     void clear(VkDevice device);
     VkResult collect(VkDevice device, engine::profile::Frame& frame);
     VkResult prepare(Resources& resources, const engine::InstanceScene& scene,
-                     const engine::Camera& camera, float aspect, bool shadows,
+                     const engine::Camera& camera, float aspect, uint32_t shadowPasses,
                      uint32_t staticDraws);
     void dispatch(VkCommandBuffer cmd) const;
 

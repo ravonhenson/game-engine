@@ -44,6 +44,7 @@ struct Image : Allocation {
 };
 struct Mesh {
     Buffer vertices, indices;
+    bool generated = false;
     uint32_t count{}, maxJoint{};
 };
 constexpr VkFormat hdrFormat  = VK_FORMAT_R16G16B16A16_SFLOAT;
@@ -64,6 +65,7 @@ struct Batch {
     bool enabled = false, individual = false;
     VkBuffer indirect{};
     VkDeviceSize offset = 0;
+    uint32_t cascade    = 0;
 };
 struct Resources {
     engine::profile::Allocations allocations;
@@ -91,7 +93,7 @@ struct Resources {
     }
     // Only discard assets that have never been submitted or whose draws have completed.
     VkResult discardAfter(engine::profile::ResidentAssets keep);
-    VkResult upload(const assets::Geometry& geometry);
+    VkResult upload(const assets::Geometry& geometry, bool generated = false, uint32_t replace = 0);
     VkResult upload(const platform::Pixels& pixels, VkFormat format);
     VkResult bindTexture(const ImageSlots& slots);
     VkResult updateCamera(const engine::Camera& camera, float aspect, engine::PointLight light,

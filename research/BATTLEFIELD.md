@@ -50,7 +50,7 @@ The [renderer](../engine/renderer/README.md#instanced-draws) shares transforms, 
 
 ## Replay and correctness
 
-The [viewer](../apps/battlefield/playback.cpp) runs the [same replay reader](../games/siege/replay.cpp) as the headless runner, checks every tick, and stores the full 60 Hz player array before measuring. It linearly interpolates adjacent positions, estimates facing from nearby ticks and offsets each soldier's animation phase. A shared table of 64 poses covers walking and idle motion with ten joints and one rigid influence per vertex. The viewer limits snapshot storage to 512 MiB.
+The [viewer](../apps/battlefield/playback.cpp) runs the [same replay reader](../games/siege/replay.cpp) as the headless runner, checks every tick, and stores the full 60 Hz player array before measuring. It linearly interpolates adjacent positions, estimates facing from nearby ticks and offsets each soldier's animation phase. A shared table of 64 poses covers walking and idle motion with ten joints. The original benchmarks used one rigid influence per vertex. The [current renderer](../docs/ANIMATION.md) blends up to four weights, so those historical timings do not measure the current shader. The viewer limits snapshot storage to 512 MiB.
 
 - CPU and GPU frustum paths agreed on every measured visible and near count. Each submission received the complete player array. The camera only changes rendering. The 25 ms multiplayer latency question remains open.
 - Linux and macOS verified the same 8,192-player, 240-tick checksum of `11996162437181235753`. The earlier 720-tick recording still verifies as `2890438845040811698`.

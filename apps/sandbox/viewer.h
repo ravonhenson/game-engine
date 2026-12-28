@@ -18,16 +18,21 @@ public:
     engine::FlyCamera flight;
     Bindings bindings;
     Actions actions;
+    engine::Input input;
     float elapsed = 0;
 
     bool poll(engine::Engine& app, engine::Camera& eye) {
-        engine::Input input;
+        const auto now     = Clock::now();
+        const auto seconds = std::chrono::duration<float>(now - previous_).count();
+        previous_          = now;
+        return poll(app, eye, seconds);
+    }
+
+    bool poll(engine::Engine& app, engine::Camera& eye, float seconds) {
         if (!app.poll(input)) return false;
         actions = bindings.read(input);
         if (actions.quit) return false;
-        const auto now = Clock::now();
-        elapsed        = std::chrono::duration<float>(now - previous_).count();
-        previous_      = now;
+        elapsed = seconds;
         flight.move(eye, actions.motion, movement_step(elapsed));
         return true;
     }

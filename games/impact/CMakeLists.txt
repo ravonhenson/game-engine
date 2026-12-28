@@ -1,0 +1,3 @@
+add_library(impact_simulation STATIC world.cpp)
+target_include_directories(impact_simulation PUBLIC include)
+target_link_libraries(impact_simulation PUBLIC engine_physics PRIVATE engine_ecs)

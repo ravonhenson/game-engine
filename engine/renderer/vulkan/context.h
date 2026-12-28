@@ -18,6 +18,8 @@ struct Context {
     VkQueue queue{};
     VkCommandBuffer commandBuffer{};
     PFN_vkQueueSubmit2 submit = vkQueueSubmit2;
+    VkInstance vkInstance() const { return instance; }
+    uint32_t graphicsFamily() const { return queueFamily; }
 
 private:
     VkInstance instance{};

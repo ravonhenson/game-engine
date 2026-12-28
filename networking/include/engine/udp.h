@@ -83,6 +83,7 @@ private:
     std::vector<pollfd> sockets_;
     std::size_t next_ = 0;
     std::array<std::uint8_t, max_payload + 1> buffer_;
+    int wait_for_data(Time remaining);
     void close_all();
 };
 }  // namespace engine::udp

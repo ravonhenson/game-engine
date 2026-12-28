@@ -1,20 +1,60 @@
-"""One controlled comparison across the first fragmentation boundary."""
+"""Check wire formats and recovery over loopback, independently of runner scheduling."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
 
 tools = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(tools))
-from baseline import profiles, repair_totals, snapshot_layout
+from baseline import profiles, repair_totals, score, snapshot_layout
 from baseline_report import read_matrix
 
 
 def check(condition, message):
     if not condition:
         raise AssertionError(message)
+
+
+def drive_clock(listener, matches):
+    # All three processes must have drained their ready sockets before time
+    # advances. A worker that finishes its final ACK interval retires on EOF.
+    for _ in range(matches):
+        with ExitStack() as stack:
+            peers = []
+            for _ in range(3):
+                peer = stack.enter_context(listener.accept()[0])
+                peer.settimeout(5)
+                peers.append(peer)
+            while peers:
+                requests = {peer: step for peer in peers if (step := peer.recv(1))}
+                if not requests:
+                    break
+                earliest = min(requests.values())
+                peers = list(requests)
+                for peer in peers:
+                    peer.sendall(earliest)
+
+
+def run_matches(build, output, matches, *args):
+    # Use the unmodified research runners and scorer. Timings from these
+    # temporary test binaries are virtual and must never be used for capacity.
+    with socket.socket(socket.AF_UNIX) as listener, ThreadPoolExecutor(1) as pool:
+        path = str(output.with_suffix(".sock"))
+        listener.bind(path)
+        listener.listen(3)
+        listener.settimeout(5)
+        clock = pool.submit(drive_clock, listener, matches)
+        cmd = [sys.executable, "-B", *args, "--build", build, "--out", output,
+               "--workers", "2", "--warmup", "1", "--repeats", "1"]
+        result = subprocess.run(cmd, env=dict(os.environ, SNAPSHOT_TEST_CLOCK=path), timeout=15)
+        clock.result()
+        return result
 
 
 def compare(build, root):
@@ -28,9 +68,8 @@ def compare(build, root):
         if size == 2:
             check("requires Linux sendmmsg" in bad.stderr, "unsupported method silently ignored")
     path = root / "comparison.jsonl"
-    result = subprocess.run([sys.executable, "-B", tools / "baseline.py", "--compare-snapshots",
-                             "--build", build, "--out", path, "--players", "145", "--workers", "2",
-                             "--ticks", "13", "--warmup", "1", "--repeats", "1"], timeout=15)
+    result = run_matches(build, path, 3, tools / "baseline.py", "--compare-snapshots",
+                         "--players", "145", "--ticks", "13")
     head, trials = read_matrix(path)
     check(len(trials) == 3 and all(t["valid"] for t in trials), "incomplete delivery")
     check((result.returncode == 0) == all(t["passed"] for t in trials), "incorrect verdict")
@@ -124,6 +163,23 @@ def compare(build, root):
     reject(lambda t: t["server"].update(rcvbuf_bytes="4194304"))
 
 
+def scoring_boundaries(trial):
+    # With 92 measured ticks the slowest dispatch is p99. Test the budget
+    # directly instead of using the speed of the machine running this test.
+    for delay in (24_999, 25_000):
+        slow = deepcopy(trial)
+        slow["samples"]["dispatch_us"][-1] = slow["samples"]["fanout_us"][-1] = delay
+        slow["server"]["dispatch_p99_us"] = str(delay)
+        score(slow, 1)
+        check(slow["valid"] and slow["passed"] == (delay < 25_000), "incorrect dispatch budget")
+
+    missed = deepcopy(trial)
+    missed["samples"]["missing_inputs"][1] = 1
+    missed["server"]["missing_inputs"] = "1"
+    score(missed, 1)
+    check(not missed["valid"] and not missed["passed"], "missed input accepted")
+
+
 def delta(build, root):
     # A one-tick recording permits only final drain retries.
     single = dict(n=3, server=dict(repair_packets=1, repair_snapshots=1, early_repairs=0,
@@ -133,17 +189,23 @@ def delta(build, root):
     check(repair_totals(single, [snapshot_layout("delta8", 3, 1)]) == (46, [0]), "one-tick drain")
     path = root / "parallel.jsonl"
     batch = 16 if sys.platform.startswith("linux") else 1
-    subprocess.run([sys.executable, "-B", tools / "host_study.py", "local", "--out", path,
-                    "--build", build, "--players", "31", "--workers", "2",
-                    "--ticks", "92", "--warmup", "1", "--repeats", "1", "--receive-bytes", "65536",
-                    "--send-batch", str(batch), "--drain-limit", "64", "--fanout-threads", "3",
-                    "--early-repairs", "4", "--snapshot-format", "delta8"], check=True, timeout=15)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    result = run_matches(build, path, 1, tools / "host_study.py", "local", "--players", "31",
+                         "--port", str(port), "--ticks", "92", "--receive-bytes", "65536",
+                         "--send-batch", str(batch), "--drain-limit", "64", "--fanout-threads", "3",
+                         "--early-repairs", "4", "--snapshot-format", "delta8")
+    result.check_returncode()
     head, (trial,) = read_matrix(path)
     check(head["worker_hosts"] == trial["worker_hosts"] == 1, "loopback host count")
     check(trial["passed"] and trial["server"]["acked"] == "2883/2883", "incomplete delta run")
     # The seventh loss hits anchor 91. Six earlier drops affect offsets.
     check(int(trial["server"]["initial_bytes"]) == 31 * (12 * 158 + 81 * 96) - 6 * 96 - 158,
           "wrong delta wire bytes")
+    check(trial["server"]["early_injected"] == "7" and trial["server"]["delta_repairs"] == "6",
+          "expected six delta repairs and the lost anchor at tick 91")
+    scoring_boundaries(trial)
     for mutate in (lambda t: t["server"].update(fanout_threads="2"),
                    lambda t: t["server"].update(delta_repairs="999"),
                    lambda t: t["server"].update(early_injected="8"),
@@ -162,5 +224,12 @@ def delta(build, root):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
-        compare(Path(sys.argv[1]), Path(folder))
-        delta(Path(sys.argv[1]), Path(folder))
+        root = Path(folder)
+        build = Path(sys.argv[1]).resolve()
+        fixture = root / "bin"
+        fixture.mkdir()
+        (fixture / "breach").symlink_to(build / "breach")
+        for role in ("server", "client"):
+            (fixture / f"siege_{role}").symlink_to(build / f"snapshot_{role}")
+        compare(fixture, root)
+        delta(fixture, root)

@@ -120,8 +120,16 @@ if(TARGET siege_simulation)
                      "${CMAKE_CURRENT_SOURCE_DIR}/network_groups.py" $<TARGET_FILE_DIR:siege_server>)
             add_test(NAME udp_baseline COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/udp_baseline.py" $<TARGET_FILE_DIR:siege_server>)
+            # These test executables supply now() and the socket wait in place
+            # of networking/clock.cpp. All packet I/O still comes from engine_udp.
+            add_executable(snapshot_server snapshot_clock.cpp
+                           "${PROJECT_SOURCE_DIR}/apps/network/siege_server.cpp")
+            target_link_libraries(snapshot_server PRIVATE engine_udp siege_protocol Threads::Threads)
+            add_executable(snapshot_client snapshot_clock.cpp
+                           "${PROJECT_SOURCE_DIR}/apps/network/siege_client.cpp")
+            target_link_libraries(snapshot_client PRIVATE siege_clients)
             add_test(NAME udp_snapshots COMMAND Python3::Interpreter -B
-                     "${CMAKE_CURRENT_SOURCE_DIR}/udp_snapshots.py" $<TARGET_FILE_DIR:siege_server>)
+                     "${CMAKE_CURRENT_SOURCE_DIR}/udp_snapshots.py" $<TARGET_FILE_DIR:snapshot_server>)
             add_test(NAME udp_hosts COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/udp_hosts.py" $<TARGET_FILE_DIR:siege_server>)
             add_test(NAME udp_aws_study COMMAND Python3::Interpreter -B

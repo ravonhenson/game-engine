@@ -1,4 +1,6 @@
-# Castle siege research roadmap
+# Engine and castle siege roadmap
+
+The next engine work starts with the [scene editor](#scene-editor), followed by [character systems](#11-character-systems). The ten Siege research milestones below track the multiplayer study separately. Their open experiments can continue independently.
 
 **Research question** — On fixed hardware, what is the largest sustainable player count N at a castle breach with server dispatch p99 strictly below 25 ms?
 
@@ -191,6 +193,69 @@ The local game and the network workload share movement. The EC2 chart measures f
 - [ ] Compare latency, throughput, correctness, hardware cost and failure behavior at matched workloads.
 
 **Exit check:** Show where distribution helps or hurts, including the overhead of coordination at the breach.
+
+## Engine development
+
+Use the island as the next playable test world. Keep the editor optional and the simulation runnable without graphics. The engine owns reusable mechanisms. Games decide what a resource is, who can harvest it, what a building costs and how a settlement grows.
+
+### Scene editor
+
+The first pass in 8.5 added Island terrain tools, a site inspector and debug overlays. The next pass should shorten the time between changing a scene and seeing the result.
+
+- [ ] Adjust scene properties with sliders and see changes in the running viewport, including while simulation time is paused.
+- [ ] Save and hot reload scene settings. Keep the last working scene on an invalid edit and show the problem in the editor.
+- [ ] Keep camera position and simulation state across visual edits. Keep authored values separate from transient game state.
+
+**Exit check** — Tune a scene, save it, edit it externally and see the change without restarting. Break the file, fix it and confirm the scene recovers. Reopen it and verify the saved values.
+
+### 11. Character systems
+
+- [ ] Build a fixed-step character controller with terrain contact, slopes, steps and obstacle collision. Test movement without a renderer.
+- [ ] Spawn a controllable character at an authored starting spot. Add a third-person camera with obstruction handling.
+- [ ] Blend idle, walk and run clips using movement state. Keep visual poses independent of simulation collision.
+
+**Exit check** — Walk an animated character across edited terrain, climb a valid slope, stop at a wall and return to editing with the map intact.
+
+### 12. World interaction
+
+- [ ] Add ray and overlap queries with filters for the player, scenery and interactive objects.
+- [ ] Support selection, placement previews, validation, creation and removal through simulation commands.
+
+**Exit check** — Target a resource, place an object on clear ground, reject an overlap and remove the object. Run the same commands headlessly.
+
+### 13. Persistent worlds
+
+- [ ] Give each game control of persistent identities and references across saves. Keep ECS handles local to a running world.
+- [ ] Version save data, preserve the previous save on failure and test loading, migration and invalid input.
+
+**Exit check** — Save a changed world, start a new process and resume with the same entities, relationships and game progress.
+
+### 14. Large worlds
+
+- [ ] Partition terrain into chunks and stream nearby terrain, vegetation and collision data within measured memory and frame budgets.
+- [ ] Add levels of detail, stable placement and persistent edits across chunk boundaries.
+
+**Exit check** — Cross a boundary, leave the area and return. Check seams, collision, retained edits, frame time and resident memory.
+
+### 15. Gameplay infrastructure
+
+- [ ] Map devices to actions and route commands to fixed ticks. Add simulation events and tick-based timers.
+- [ ] Extract reusable navigation where game requirements overlap. Keep movement costs and agent decisions game-specific.
+
+**Exit check** — Rebind an action and replay a timed interaction headlessly. Reroute an agent when its path is blocked.
+
+### 16. Audio
+
+- [ ] Add a listener, spatial emitters, attenuation and ambient layers. Trigger sounds from gameplay and animation events.
+
+**Exit check** — Move past an emitter, hear footsteps in sync with movement and verify pause, resume and replay avoid duplicate sounds.
+
+### 17. Multiplayer integration
+
+- [ ] Replicate gameplay state and validate interactions on the authoritative server. Add prediction, reconciliation and tick-indexed history for lag compensation.
+- [ ] Test loss, reordering, late commands and reconnects against a headless reference. Preserve the original Siege movement workload for comparisons.
+
+**Exit check** — Two clients contest the same resource under simulated latency. The server resolves the action once and both clients converge on its result.
 
 ## Repository direction
 

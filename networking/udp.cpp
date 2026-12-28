@@ -5,10 +5,8 @@
 
 #include <arpa/inet.h>
 #include <sys/socket.h>
-#include <time.h>
 #include <unistd.h>
 
-#include <algorithm>
 #include <cerrno>
 #include <stdexcept>
 #include <string>
@@ -45,12 +43,6 @@ IPv4 parse_ipv4(std::string_view address) {
         inet_pton(AF_INET, std::string(address).c_str(), &parsed) != 1)
         throw std::invalid_argument("expected an IPv4 address");
     return ntohl(parsed.s_addr);
-}
-
-Time now() {
-    timespec value{};
-    if (clock_gettime(CLOCK_MONOTONIC, &value)) fail("clock_gettime");
-    return Time(value.tv_sec) * 1'000'000 + value.tv_nsec / 1000;
 }
 
 SocketSet::SocketSet(std::size_t count, Endpoint bind_to) {
@@ -183,8 +175,7 @@ std::optional<Datagram> SocketSet::receive_until(Time deadline) {
         if (start >= deadline) return {};
         if (next_ == sockets_.size()) next_ = 0;
         if (next_ == 0) {
-            const int timeout = int(std::min<Time>(60'000, (deadline - start + 999) / 1000));
-            const auto ready  = poll(sockets_.data(), sockets_.size(), timeout);
+            const auto ready = wait_for_data(deadline - start);
             if (ready < 0 && errno != EINTR) fail("UDP poll");
             if (ready <= 0) continue;
         }

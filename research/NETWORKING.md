@@ -83,6 +83,12 @@ The [server](results/udp-bridge/server.txt) completed all 120 ticks with **5.119
 
 The three containers used separate IPv4 addresses on the same Colima Linux VM. This checks routing and group accounting. The [worker test](../tests/network_groups.py) also runs two worker processes with five player sockets over loopback UDP. Its separate [clock fixture](../tests/shifted_clock.cpp) runs the replay client with a virtual clock, shifts the server clock ahead by 9,000 seconds and drops the first probe. It checks the two-tick input lead, ACK and exact verification timestamp without depending on host scheduling. The [Milestone 7 study](RECEIVE.md) adds closing clock samples and per-namespace UDP counters. The [EC2 study](EC2.md) tested independent hosts. Sustained capacity with default socket buffers remains open.
 
+### Snapshot regression in CI
+
+The [snapshot test](../tests/udp_snapshots.py) checks fragmentation, delta baselines, parallel fanout and loss recovery over real loopback UDP. The test binaries link a [shared test clock](../tests/snapshot_clock.cpp). Each process drains ready datagrams before requesting a time step. Once the server and both active workers are waiting, the test advances them together by at most 250 µs and never past the earliest requested deadline. A scheduler pause during dispatch therefore cannot consume the next input window.
+
+The temporary traces measure protocol behavior in virtual time. Ignore their dispatch timings for capacity estimates. The test checks the score at 24,999 and 25,000 µs separately and verifies that a single missing input invalidates a run. The regular server, clients and benchmark tools still use the [monotonic host clock](../networking/clock.cpp).
+
 ### Local regression at 320 clients
 
 The updated Release binaries also replayed the 320-player workload twice on the M5, once with [one worker](results/udp-workers/split-1-1.txt) and once split between [IDs 1–160](results/udp-workers/split-2-1.txt) and [IDs 161–320](results/udp-workers/split-2-2.txt). Both ran 660 ticks with seed 2026, two-tick input lead, 3–7 ms downstream delay, strict recovery and a drop on player 12 every 13 ticks. Both used `--server 127.0.0.1` to exercise clock sampling.

@@ -1,0 +1,5 @@
+add_library(editor_workspace STATIC workspace.cpp ui.cpp panels.cpp viewport.cpp)
+target_include_directories(editor_workspace PUBLIC .)
+target_link_libraries(editor_workspace PUBLIC engine_tools engine_runtime project_view)
+add_executable(editor main.cpp)
+target_link_libraries(editor PRIVATE editor_workspace project_module engine_dialog)

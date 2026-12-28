@@ -66,6 +66,7 @@ struct Draw {
     Vec3 scale{1, 1, 1};
     float yaw = 0;
     std::optional<Quaternion> rotation{};  // Full 3D orientation, overrides yaw when supplied.
+    bool cast_shadows = true;
 
     Mat4 matrix() const {
         return rotation ? model_matrix({position, *rotation, scale})

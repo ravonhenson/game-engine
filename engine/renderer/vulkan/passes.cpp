@@ -67,10 +67,10 @@ void Passes::drawShadow(std::span<const engine::Draw> draws) {
         vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
         vkCmdSetScissor(commandBuffer, 0, 1, &bounds);
         for (const auto& item : draws)
-            resources.draw(pipelines.layout, item, {.cascade = i});
+            if (item.cast_shadows) resources.draw(pipelines.layout, item, {.cascade = i});
         instances.draw(true, [&](const engine::Draw& item, gpu::Batch batch) {
             batch.cascade = i;
-            resources.draw(pipelines.layout, item, batch);
+            if (item.cast_shadows) resources.draw(pipelines.layout, item, batch);
         });
     }
     vkCmdEndRendering(commandBuffer);

@@ -19,6 +19,12 @@ add_library(engine_scene INTERFACE)
 target_include_directories(engine_scene INTERFACE scene/include)
 target_link_libraries(engine_scene INTERFACE engine_math)
 
+if(ENGINE_BUILD_PROJECTS)
+    add_library(engine_project STATIC project/project.cpp project/files.cpp project/document.cpp)
+    target_include_directories(engine_project PUBLIC project/include)
+    target_link_libraries(engine_project PUBLIC engine_math engine_input engine_ecs)
+endif()
+
 if(ENGINE_BUILD_ANIMATION)
     add_library(engine_animation STATIC animation/animation.cpp)
     target_include_directories(engine_animation PUBLIC animation/include)
@@ -62,6 +68,11 @@ target_link_libraries(engine_platform
 
 add_subdirectory(renderer)
 if(TARGET engine_overlay_renderer)
+    add_library(engine_dialog STATIC platform/macos/dialog.mm)
+    target_include_directories(engine_dialog PUBLIC platform/include)
+    target_compile_options(engine_dialog PRIVATE -fobjc-arc)
+    target_link_libraries(engine_dialog PRIVATE "-framework Cocoa")
+
     add_library(engine_tools STATIC tools/overlay.cpp)
     target_include_directories(engine_tools PUBLIC tools/include)
     target_link_libraries(engine_tools PUBLIC engine imgui PRIVATE engine_overlay_renderer)

@@ -109,6 +109,8 @@ static engine::Key physicalKey(unsigned short code) {
         keys[kVK_Tab]        = Key::Tab;
         keys[kVK_Escape]     = Key::Escape;
         keys[kVK_Return]     = Key::Enter;
+        keys[kVK_Delete]     = Key::Backspace;
+        keys[kVK_ForwardDelete] = Key::Delete;
         return keys;
     }();
     return code < table.size() ? table[code] : Key::None;
@@ -133,6 +135,9 @@ void poll_events(Window* window, engine::Input* input) {
                                                      dequeue:YES]) {
             if (window->window.keyWindow && event.window == window->window) {
                 using engine::MouseButton;
+                if (event.type == NSEventTypeScrollWheel)
+                    devices.scroll(float(event.scrollingDeltaY) *
+                                   (event.hasPreciseScrollingDeltas ? .08f : 1.f));
                 if (event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeLeftMouseUp)
                     devices.set(MouseButton::Left, event.type == NSEventTypeLeftMouseDown);
                 if (event.type == NSEventTypeRightMouseDown || event.type == NSEventTypeRightMouseUp)
@@ -156,8 +161,17 @@ void poll_events(Window* window, engine::Input* input) {
                 if (!down) devices.set(key, false);
                 if (!(event.modifierFlags & NSEventModifierFlagCommand)) {
                     if (down && !event.isARepeat) devices.set(key, true);
+                    if (down && !(event.modifierFlags & NSEventModifierFlagControl)) {
+                        NSString* chars = event.characters;
+                        if (chars.length && [chars characterAtIndex:0] >= 32 &&
+                            [chars characterAtIndex:0] != 127 &&
+                            !([chars characterAtIndex:0] >= 0xf700 && [chars characterAtIndex:0] <= 0xf8ff))
+                            devices.enter_text(chars.UTF8String);
+                    }
                     continue;
                 }
+                if (down && !event.isARepeat)
+                    devices.shortcut(key, (event.modifierFlags & NSEventModifierFlagShift) != 0);
             }
             [NSApp sendEvent:event];
             checkFocus();
@@ -177,6 +191,10 @@ void poll_events(Window* window, engine::Input* input) {
 }
 
 bool should_close(const Window* window) { return window->delegate.closeRequested; }
+void cancel_close(Window* window) { window->delegate.closeRequested = false; }
+void minimum_size(Window* window, int width, int height) {
+    window->window.contentMinSize = NSMakeSize(width, height);
+}
 
 void framebuffer_size(const Window* window, int& width, int& height) {
     if (window->window.miniaturized) {

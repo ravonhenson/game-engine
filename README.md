@@ -6,7 +6,9 @@ A C++20 engine for real-time rendering and headless simulation. Siege is the fir
 
 See [Engine architecture](docs/ARCHITECTURE.md) for module ownership, the path from a simulation tick to a rendered frame, and how to add another game.
 
-Run `./build/world` after the graphics build for the [in-game tools](docs/EDITOR.md). Drag a terrain slider, sculpt a hillside, place starting spots and resources, then watch the courier find a route. Edits autosave to `island.world` in the working directory.
+Run `./build/editor` after the [macOS graphics build](#macos-graphics-build). Choose an empty folder for a new game or open an existing project. The [scene editor guide](docs/EDITOR.md) covers live editing, hot reload, Play mode and adding your own C++ components.
+
+Run `./build/world` for the [Island terrain tools](docs/EDITOR.md#try-the-island). Drag a terrain slider, sculpt a hillside, place starting spots and resources, then watch the courier find a route. Edits autosave to `island.world` in the working directory.
 
 ## Headless build
 
@@ -116,8 +118,12 @@ A C++20 renderer for macOS using Vulkan 1.3 through MoltenVK. Install CMake 3.24
 ```sh
 cmake -S . -B build -DENGINE_BUILD_GRAPHICS=ON
 cmake --build build -j
-./build/battlefield
+./build/editor
 ```
+
+Run `./build/player "$HOME/Games/My Game"` to play a saved project directly. The editor and player share a scene format and 60 Hz runtime. The player also builds with `-DENGINE_BUILD_TOOLS=OFF`.
+
+### Siege
 
 **Play** with `./build/battlefield --play`. Move the Coral captain with **WASD**, hold **Space** to strike, press **F** to spectate and **R** to restart. Each knockdown earns one point. Most points in 30 seconds wins. Combat runs locally. Run `python3 -B tools/cinder_demo.py` for a camera tour and the archived EC2 comparison, or `python3 -B tools/live_battlefield.py` for the live UDP movement test.
 

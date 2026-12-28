@@ -25,6 +25,8 @@ struct Pixels {
 bool load_image(const char* path, Pixels& pixels, bool data = false);
 bool save_bgra(const char* path, uint32_t width, uint32_t height, void* pixels);
 bool should_close(const Window* window);
+void cancel_close(Window* window);
+void minimum_size(Window* window, int width, int height);
 
 // Size in pixels (accounts for Retina scaling)
 void framebuffer_size(const Window* window, int& width, int& height);

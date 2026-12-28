@@ -44,6 +44,32 @@ bool transitions() {
     return !input.released(Key::W) && !input.held(Key::Space);
 }
 
+bool buffered() {
+    Input tick, poll;
+    poll.set(Key::Space, true);
+    poll.set(MouseButton::Left, true);
+    poll.shortcut(Key::Z, true);
+    poll.enter_text("a");
+    poll.scroll(1);
+    poll.add_drag(MouseButton::Left, 2, 3);
+    tick.accumulate(poll);
+    poll.begin_frame();
+    poll.set(Key::Space, false);
+    poll.set(MouseButton::Left, false);
+    poll.enter_text("b");
+    poll.scroll(-3);
+    poll.add_drag(MouseButton::Left, 4, 5);
+    tick.accumulate(poll);
+    if (!tick.pressed(Key::Space) || !tick.released(Key::Space) || tick.held(Key::Space) ||
+        !tick.pressed(MouseButton::Left) || tick.held(MouseButton::Left) ||
+        !tick.shifted_shortcut(Key::Z) || tick.text() != "ab" || tick.scroll() != -2 ||
+        tick.drag(MouseButton::Left).x != 6 || tick.drag(MouseButton::Left).y != 8)
+        return false;
+    tick.begin_frame();
+    return !tick.pressed(Key::Space) && !tick.shifted_shortcut(Key::Z) && tick.text().empty() &&
+           !tick.scroll() && !tick.drag(MouseButton::Left).x;
+}
+
 bool bindings() {
     Input input;
     const sandbox::Bindings defaults;
@@ -111,6 +137,8 @@ bool flight() {
 int main() {
     if (!transitions())
         std::cerr << "Key transitions or focus reset failed\n";
+    else if (!buffered())
+        std::cerr << "Fixed tick input buffering failed\n";
     else if (!bindings())
         std::cerr << "Sandbox action bindings failed\n";
     else if (!flight())

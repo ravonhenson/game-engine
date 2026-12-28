@@ -6,6 +6,7 @@
 namespace engine {
 struct Vec3 {
     float x = 0, y = 0, z = 0;
+    constexpr bool operator==(const Vec3&) const = default;
     constexpr Vec3 operator+(Vec3 v) const { return {x + v.x, y + v.y, z + v.z}; }
     constexpr Vec3 operator*(float scale) const { return {x * scale, y * scale, z * scale}; }
 };

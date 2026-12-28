@@ -1,6 +1,6 @@
 # Engine and castle siege roadmap
 
-The next engine work starts with the [scene editor](#scene-editor), followed by [character systems](#11-character-systems). The ten Siege research milestones below track the multiplayer study separately. Their open experiments can continue independently.
+Engine development starts with the [scene editor](#scene-editor), followed by [character systems](#11-character-systems). The ten Siege research milestones below track the multiplayer study separately. Their open experiments can continue independently.
 
 **Research question** — On fixed hardware, what is the largest sustainable player count N at a castle breach with server dispatch p99 strictly below 25 ms?
 
@@ -196,17 +196,27 @@ The local game and the network workload share movement. The EC2 chart measures f
 
 ## Engine development
 
-Use the island as the next playable test world. Keep the editor optional and the simulation runnable without graphics. The engine owns reusable mechanisms. Games decide what a resource is, who can harvest it, what a building costs and how a settlement grows.
+Make it possible to build a new game in its own project directory. Keep the editor optional and the simulation runnable without graphics. Use Island to test survival mechanics. Games decide what a resource is, who can harvest it, what a building costs and how a settlement grows.
 
 ### Scene editor
 
-The first pass in 8.5 added Island terrain tools, a site inspector and debug overlays. The next pass should shorten the time between changing a scene and seeing the result.
+The [scene editor](docs/EDITOR.md) uses a project folder, a versioned start scene and a game module. The Island terrain tools and Siege research applications remain independent.
 
-- [ ] Adjust scene properties with sliders and see changes in the running viewport, including while simulation time is paused.
-- [ ] Save and hot reload scene settings. Keep the last working scene on an invalid edit and show the problem in the editor.
-- [ ] Keep camera position and simulation state across visual edits. Keep authored values separate from transient game state.
+- [x] Create and reopen projects outside the engine repository. Load the same scene in the editor, player and headless runner.
+- [x] Register game-defined ECS components, properties and systems from a project's C++ source. Use the same metadata for the inspector and scene files.
+- [x] Select, create, rename, duplicate and remove entities. Move, rotate and scale with handles. Add components and tune their values with live controls.
+- [x] Save, undo and redo edits. Hot reload a valid scene and project assets. Keep the last working scene on invalid input and warn on conflicting edits.
+- [x] Run, pause, step and stop an independent play session. Preserve the editor camera and simulation state across visual edits.
+- [x] Run the saved game in a standalone player and test the simulation without graphics.
 
-**Exit check** — Tune a scene, save it, edit it externally and see the change without restarting. Break the file, fix it and confirm the scene recovers. Reopen it and verify the saved values.
+**First workflow check** — [Headless tests](tests/project.cpp) exercise game registration, scene files, live updates and ECS lifecycle. The [desktop test](tests/editor.cpp) edits with the mouse and keyboard, saves, plays, changes the file externally, recovers from a broken edit and verifies the reopened scene.
+
+**Further authoring tools**
+
+- [ ] Add parent and child transforms, snapping and geometry-aware picking for imported meshes.
+- [ ] Create and switch scenes within one project and choose its start scene in the editor.
+- [ ] Reload shaders with diagnostics and retain the last working pipeline if compilation fails.
+- [ ] Package a standalone game with its assets and shaders for use outside the build tree.
 
 ### 11. Character systems
 
@@ -264,6 +274,7 @@ The first pass in 8.5 added Island terrain tools, a site inspector and debug ove
 | `engine/` | Portable core, ECS, math, memory, jobs, assets, platform, input, renderer and profiling as needed |
 | `engine/simulation/` | Reusable simulation primitives and collision detection |
 | `engine/runtime/`, `engine/assets/` | Interactive frame scheduling, asset identity and CPU imports |
+| `engine/project/`, `apps/editor/`, `apps/project/` | Project loading, game registration, scene authoring, play sessions and standalone playback |
 | `engine/animation/`, `engine/physics/` | CPU skeletal animation and fixed-step rigid bodies |
 | `engine/terrain/`, `engine/scene/` | Heightmap operations and portable scene descriptions |
 | `engine/tools/`, `engine/renderer/` | In-game UI and debug drawing, rendering and Vulkan integration |

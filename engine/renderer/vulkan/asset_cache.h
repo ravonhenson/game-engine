@@ -16,6 +16,7 @@ public:
     engine::Mesh loadMesh(const char* path);
     bool setMesh(engine::Mesh& handle, const assets::Geometry& geometry);
     engine::Texture loadTexture(const char* path);
+    engine::Texture whiteTexture() { return bind({}); }
     std::vector<engine::Draw> loadModel(const char* path);
     bool release();
     bool owns(engine::Mesh mesh, engine::Texture texture) const {

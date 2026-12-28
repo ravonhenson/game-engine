@@ -57,6 +57,12 @@ bool Engine::poll(Input& input) {
     platform::poll_events(impl->window, &input);
     return !platform::should_close(impl->window);
 }
+void Engine::cancel_close() {
+    if (impl) platform::cancel_close(impl->window);
+}
+void Engine::minimum_size(int width, int height) {
+    if (impl) platform::minimum_size(impl->window, width, height);
+}
 Mesh Engine::load_mesh(const char* path) {
     return impl ? impl->state->assets.loadMesh(path) : Mesh{};
 }
@@ -80,6 +86,9 @@ bool Engine::set_mesh(Mesh& handle, std::span<const SurfaceVertex> vertices,
 }
 Texture Engine::load_texture(const char* path) {
     return impl ? impl->state->assets.loadTexture(path) : Texture{};
+}
+Texture Engine::white_texture() {
+    return impl ? impl->state->assets.whiteTexture() : Texture{};
 }
 std::vector<Draw> Engine::load_model(const char* path) {
     if (!impl) return {};

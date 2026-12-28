@@ -29,6 +29,8 @@ public:
     [[nodiscard]] profile::RendererStats stats() const;
     // Returns false on window close. The application chooses its keyboard shortcuts.
     [[nodiscard]] bool poll(Input& input);
+    void cancel_close();
+    void minimum_size(int width, int height);
     // Each call returns independent draws backed by shared GPU resources.
     // Opaque primitives in first-mesh local coordinates, with glTF materials.
     [[nodiscard]] std::vector<Draw> load_model(const char* path);
@@ -37,6 +39,8 @@ public:
     [[nodiscard]] bool set_mesh(Mesh& handle, std::span<const SurfaceVertex> vertices,
                                 std::span<const uint32_t> indices);
     [[nodiscard]] Texture load_texture(const char* path);
+    // Neutral texture for procedural geometry. Released with all other scene assets.
+    [[nodiscard]] Texture white_texture();
     // Scene boundary. Wait for queued work, free all loaded assets and invalidate
     // their handles. The window, render targets and built-in resources stay alive.
     [[nodiscard]] bool release_assets();

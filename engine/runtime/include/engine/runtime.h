@@ -32,6 +32,8 @@ public:
             throw std::invalid_argument("Invalid fixed-step settings");
     }
 
+    bool paused() const { return settings_.paused; }
+
     [[nodiscard]] Batch advance(Elapsed elapsed, Command command = Command::advance) {
         if (command == Command::restart || command == Command::single_step) {
             phase_           = 0;

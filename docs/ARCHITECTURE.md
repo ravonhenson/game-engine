@@ -8,6 +8,8 @@ A game must be able to advance a tick in a test, on a server or in a window. The
 | --- | --- | --- |
 | Reusable data structures and algorithms | `engine/` | [ECS](../engine/ecs), collision, skeletal sampling, rigid bodies, heightmap generation |
 | Interactive session and fixed-step scheduling | `engine/runtime/` | [Clock and frame loop](../engine/runtime/include/engine/runtime.h) |
+| Project files, component metadata and play sessions | `engine/project/` | [Schema and ECS bridge](../engine/project/include/engine/project.h), [document history and conflict handling](../engine/project/document.cpp) |
+| Scene authoring and playback | `apps/editor/`, `apps/project/` | Hierarchy, transform tools, inspector, asset binding and the [shared view](../apps/project/scene_view.cpp) |
 | Source names and CPU imports | `engine/assets/` | [Asset catalog and library](../engine/assets/include/assets/library.h) |
 | Reusable network transport | `networking/` | [UDP sockets](../networking/include/engine/udp.h) |
 | Game rules and identity | `games/<game>/` | [Siege commands and snapshots](../games/siege/include/siege/world.h), [Island sites and routes](../games/island/include/island/world.h) |
@@ -17,6 +19,14 @@ A game must be able to advance a tick in a test, on a server or in a window. The
 | Drawing and UI integration | `engine/scene/`, `engine/renderer/`, `engine/tools/` | Scene data, GPU resources, panels and projected debug annotations |
 
 Dependencies point from applications to games and reusable libraries. An engine library never imports a game or an application. Link the smallest CMake target that supplies the feature. The target named `engine` is the window and graphics API. Headless code can use `engine_ecs`, `engine_simulation`, `engine_terrain`, `engine_animation` or `engine_physics` independently.
+
+## Project lifetime
+
+The [scene editor](EDITOR.md), player and headless runner all register the same game module against `engine_project`. The library depends on the ECS, math and input. The game supplies component types, field metadata and fixed-step systems. A registered field drives validation, text I/O, live reload and its inspector widget.
+
+`Document` owns the editable scene, file baseline and undo history. Each Play session copies its systems and materializes a fresh ECS world. Authored IDs persist in the scene file. ECS handles stay local to one run. The bridge assigns temporary IDs to game-created objects with a `Pose`, then mirrors registered values into a view of the running world. The editor and player render this view. A game can keep internal ECS components private by leaving them unregistered.
+
+The editor compares a valid external scene with the previous authored values before updating the running world. Only changed fields cross that boundary. Adding or removing entities or components on disk takes effect after Stop. Runtime inspector writes and spawned objects disappear when the session ends.
 
 ## Interactive lifetime
 
@@ -56,7 +66,7 @@ The optional [glTF animation importer](ANIMATION.md) joins `engine_assets` and `
 
 ## Adding another game
 
-Start with a headless library and a tick test in `tests/`. For example, a survival game would own harvesting, inventory and settlement rules. It can reuse terrain sampling and the ECS while choosing its own save IDs and network protocol. Put the executable, camera, asset bindings and optional inspector in `apps/`. Extract a shared engine feature when another game needs the same behavior.
+Start with an [external project](EDITOR.md#add-game-code). Its `src/game.cpp` registers gameplay without changing the engine. Keep the rules testable without the editor. For example, a survival game would own harvesting, inventory and settlement rules. It can reuse terrain sampling and the ECS while choosing its own save IDs and network protocol. For a dedicated application like Siege, put its headless library in `games/` and its executable and custom presentation in `apps/`.
 
 ## Check the boundaries
 

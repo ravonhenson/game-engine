@@ -4,6 +4,8 @@
 #include <bitset>
 #include <cstddef>
 #include <cstdint>
+#include <string>
+#include <string_view>
 
 namespace engine {
 // Physical positions, named after the US layout. None leaves a binding unused.
@@ -44,6 +46,8 @@ enum class Key : std::uint8_t {
     Escape,
     Enter,
     Tab,
+    Backspace,
+    Delete,
     Count
 };
 
@@ -62,10 +66,18 @@ struct Pointer {
 class Input {
 public:
     bool held(Key key) const { return held_.test(index(key)); }
+    // Command-key presses are separate so editing shortcuts never produce movement.
+    void shortcut(Key key, bool shift) { (shift ? shifted_ : shortcuts_).set(index(key)); }
+    bool shortcut(Key key) const { return shortcuts_.test(index(key)); }
+    bool shifted_shortcut(Key key) const { return shifted_.test(index(key)); }
     bool pressed(Key key) const { return pressed_.test(index(key)); }
     bool released(Key key) const { return released_.test(index(key)); }
     Drag drag(MouseButton button) const { return drag_.at(static_cast<std::size_t>(button)); }
     Pointer pointer() const { return pointer_; }
+    const std::string& text() const { return text_; }
+    void enter_text(std::string_view text) { text_.append(text); }
+    float scroll() const { return scroll_; }
+    void scroll(float delta) { scroll_ += delta; }
     void pointer(Pointer p) { pointer_ = p; }
     bool held(MouseButton button) const { return buttons_.test(static_cast<std::size_t>(button)); }
     bool pressed(MouseButton button) const {
@@ -77,7 +89,29 @@ public:
         buttons_.set(i, down);
     }
 
+    // Keep edges and deltas from every render frame until the next simulation tick.
+    void accumulate(const Input& frame) {
+        pointer_ = frame.pointer_;
+        buttons_ = frame.buttons_;
+        held_ = frame.held_;
+        pressed_ |= frame.pressed_;
+        released_ |= frame.released_;
+        clicks_ |= frame.clicks_;
+        shortcuts_ |= frame.shortcuts_;
+        shifted_ |= frame.shifted_;
+        text_ += frame.text_;
+        scroll_ += frame.scroll_;
+        for (std::size_t i = 0; i < drag_.size(); ++i) {
+            drag_[i].x += frame.drag_[i].x;
+            drag_[i].y += frame.drag_[i].y;
+        }
+    }
+
     void begin_frame() {
+        shortcuts_.reset();
+        shifted_.reset();
+        text_.clear();
+        scroll_ = 0;
         clicks_.reset();
         pressed_.reset();
         released_.reset();
@@ -93,21 +127,31 @@ public:
         d.x += x;
         d.y += y;
     }
-    void lose_focus() {
-        pointer_.focused = false;
+    void clear_mouse() {
         buttons_.reset();
         clicks_.reset();
+        drag_ = {};
+        scroll_ = 0;
+    }
+    void lose_focus() {
+        shortcuts_.reset();
+        shifted_.reset();
+        text_.clear();
+        pointer_.focused = false;
+        clear_mouse();
         released_ |= held_;
         held_.reset();
         pressed_.reset();
-        drag_ = {};
     }
 
 private:
+    std::string text_;
+    float scroll_{};
     Pointer pointer_;
     std::bitset<3> buttons_, clicks_;
     static constexpr std::size_t index(Key key) { return static_cast<std::size_t>(key); }
     std::bitset<static_cast<std::size_t>(Key::Count)> held_, pressed_, released_;
+    std::bitset<static_cast<std::size_t>(Key::Count)> shortcuts_, shifted_;
     std::array<Drag, 3> drag_{};
 };
 

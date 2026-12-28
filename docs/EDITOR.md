@@ -1,6 +1,80 @@
-# In-game tools
+# Scene editor
 
-The editor lives inside the running game. Its scope is a live inspector, world-space debug overlays and terrain generation controls. Asset browsing, drag-and-drop scene building and visual scripting are out of scope.
+Use the [macOS graphics setup](../README.md#macos-graphics-build), then run `./build/editor`. Choose a project folder or use **New Folder** in the picker to start a game anywhere on disk. **Project…** switches projects. A new game starts with a camera, sun, ground and spinning cube.
+
+You can also start from the terminal in the engine repository.
+
+```sh
+cmake -S . -B build -DENGINE_BUILD_GRAPHICS=ON -DENGINE_BUILD_PROJECTS=ON -DENGINE_BUILD_TOOLS=ON
+cmake --build build --target editor player game_project --parallel 6
+game="$HOME/Games/My Game"
+./build/editor --new "$game"
+```
+
+Use `./build/editor "$game"` to reopen it. Creation requires a new or empty folder.
+
+## Edit and play
+
+1. Choose **Add entity → Sphere**, then drag its green Y handle. Change **Color**, **Metallic** and **Roughness** in the inspector. Select **Sun** and drag **Intensity** to see how it affects both objects.
+2. Select the cube and press **Play**. Drag **Spin → Speed**, press **Pause**, change the material, then press **Step** to advance one tick. **Scene view** lets you fly around the running game. **Game** returns to its camera.
+3. Press **Stop** to return to the authored scene. Runtime changes are temporary. Make the edits you want to keep in edit mode and press **⌘S**.
+4. Open `scenes/main.scene` in Zed. Change the cube's `Speed = 45` to `Speed = -90` and save. Watch it reverse during Play. Try an out-of-range speed and fix it. The status bar reports the error and the last valid scene stays visible.
+
+| Control | Action |
+| --- | --- |
+| Left click | Pick an object in the viewport or hierarchy |
+| G, R, T | Move, rotate or scale by dragging a colored axis |
+| Right drag, WASD, Q/E, Shift, wheel | Look, fly, descend or ascend, move faster, zoom |
+| F, C | Frame the selected object or reset the editor camera |
+| ⌘D, Delete | Duplicate or delete the selection |
+| ⌘Z, ⇧⌘Z, ⌘S | Undo one edit, redo, save |
+| Tab, Esc | Toggle panels, cancel a drag, stop Play or clear selection |
+
+Set the game camera by selecting **Main Camera → Align to current view**. Use **Guides** to toggle the grid and light and camera markers. Each scene supports one camera, one sun and one point light. The hierarchy is a flat list. Picking uses a sphere for sphere primitives and a transformed unit box for other meshes.
+
+## Saved files and hot reload
+
+The project folder contains a small `project.toml` manifest, `scenes/main.scene`, `assets/` and `src/game.cpp`. The manifest uses three keys, one per line.
+
+```toml
+version = 1
+name = "My Game"
+start_scene = "scenes/main.scene"
+```
+
+The editor opens the start scene. Keep the final `end` line in the scene file. The loader uses that line to reject partial writes. Every entity has a numeric ID, a quoted name and a Transform. Omitted fields take their registered defaults. Saves rewrite the scene in a consistent order and replace the previous file atomically. Keep custom comments in a separate file.
+
+The editor checks the scene and assets about four times a second. A valid external edit to a clean scene clears undo history. If both copies changed, saving is blocked. Undo local changes to accept the disk version, or choose **Reload → Discard**. During Play, changed fields apply to the running world. Structural file edits such as new entities or components take effect on Stop.
+
+Put glTF or GLB geometry and PNG or JPEG textures under `assets/`. Select an object with a **Mesh** component and choose **Model** or **Texture**. The model supplies geometry and the inspector sets the material. Missing or invalid assets show a warning and fall back to the selected primitive or a white texture. Shader and C++ changes require a rebuild.
+
+## Add game code
+
+Each project starts with an example in `src/game.cpp`. Opening the folder only reads data. To use a project's C++ code, build the tools and player against that project explicitly.
+
+```sh
+cmake -S . -B build/my-game -DENGINE_GAME_PROJECT="$game" -DENGINE_BUILD_GRAPHICS=ON
+cmake --build build/my-game --target editor player game_project --parallel 6
+./build/my-game/editor "$game"
+```
+
+Select the cube, choose **Add component → Mover**, set **Speed** and save. Press **Play** and use the left and right arrow keys. The generated `register_game` function supplies the component, slider range and movement system. Change that file to define your own rules. Rebuild and reopen after C++ edits. Use the same build for every command that loads a scene containing custom components.
+
+The [registration API](../engine/project/include/engine/project.h) supports floats, integers, choices, booleans, vectors, colors and asset paths. Systems run at 60 Hz. A system can spawn an object with `world.create(Pose{}, MeshRenderer{})`. The editor assigns a temporary ID, displays registered components and removes the row when the game destroys that object.
+
+## Run outside the editor
+
+```sh
+./build/my-game/player "$game"
+./build/my-game/game_project check "$game"
+./build/my-game/game_project run "$game" 120
+```
+
+The player runs the saved scene in a window. Escape exits. The headless runner can also create a project with `game_project create DIR`. It builds with `-DENGINE_BUILD_GRAPHICS=OFF` on Linux and macOS. The player builds with `-DENGINE_BUILD_TOOLS=OFF`. For a screenshot, append `--preview path.png` to the editor or player command and choose a new filename.
+
+## Game-specific tools
+
+Island, Impact and Siege retain their own tools and file formats. Island terrain editing is available through `./build/world`.
 
 ## Try the island
 

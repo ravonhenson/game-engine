@@ -28,6 +28,26 @@ void Overlay::begin(const Input& input, float seconds) {
     io.DisplaySize   = {std::max(1.f, mouse.width), std::max(1.f, mouse.height)};
     io.DeltaTime     = std::clamp(seconds, .0001f, .1f);
     io.AddFocusEvent(mouse.focused);
+    if (!input.text().empty()) io.AddInputCharactersUTF8(input.text().c_str());
+    if (input.scroll()) io.AddMouseWheelEvent(0, input.scroll());
+    io.AddKeyEvent(ImGuiMod_Shift, input.held(Key::Shift));
+    const bool select_all = io.WantTextInput && input.shortcut(Key::A);
+    const bool undo = io.WantTextInput && (input.shortcut(Key::Z) || input.shifted_shortcut(Key::Z));
+    io.AddKeyEvent(io.ConfigMacOSXBehaviors ? ImGuiMod_Super : ImGuiMod_Ctrl, select_all || undo);
+    io.AddKeyEvent(ImGuiKey_A, select_all);
+    io.AddKeyEvent(ImGuiKey_Z, undo);
+    auto key = [&](Key from, ImGuiKey to) {
+        if (input.pressed(from)) io.AddKeyEvent(to, true);
+        io.AddKeyEvent(to, input.held(from));
+    };
+    key(Key::Backspace, ImGuiKey_Backspace);
+    key(Key::Delete, ImGuiKey_Delete);
+    key(Key::Enter, ImGuiKey_Enter);
+    key(Key::Escape, ImGuiKey_Escape);
+    key(Key::Left, ImGuiKey_LeftArrow);
+    key(Key::Right, ImGuiKey_RightArrow);
+    key(Key::Up, ImGuiKey_UpArrow);
+    key(Key::Down, ImGuiKey_DownArrow);
     io.AddMousePosEvent(mouse.focused ? mouse.x : -FLT_MAX, mouse.focused ? mouse.y : -FLT_MAX);
     for (auto button : {MouseButton::Left, MouseButton::Right}) {
         if (input.pressed(button)) io.AddMouseButtonEvent(int(button), true);

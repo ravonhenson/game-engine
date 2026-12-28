@@ -5,12 +5,14 @@
 #include <ozz/animation/offline/raw_skeleton.h>
 #include <ozz/animation/offline/skeleton_builder.h>
 #include <ozz/animation/runtime/animation.h>
+#include <ozz/animation/runtime/blending_job.h>
 #include <ozz/animation/runtime/local_to_model_job.h>
 #include <ozz/animation/runtime/sampling_job.h>
 #include <ozz/animation/runtime/skeleton.h>
 #include <ozz/base/maths/soa_transform.h>
 
 #include <algorithm>
+#include <optional>
 #include <stdexcept>
 
 namespace engine::animation {
@@ -71,6 +73,18 @@ struct Skeleton::Data {
     std::vector<std::size_t> order;
     std::vector<std::size_t> palette_to_model;
     std::vector<Matrix> inverse_bind;
+
+    void write_palette(ozz::span<const ozz::math::SoaTransform> locals, std::vector<Matrix>& models,
+                       std::span<Mat4> palette) const {
+        if (palette.size() != inverse_bind.size())
+            throw std::invalid_argument("invalid palette size");
+        model_matrices(*rig, locals, models);
+        for (std::size_t i = 0; i < palette.size(); ++i) {
+            const auto skin = models[palette_to_model[i]] * inverse_bind[i];
+            for (unsigned col = 0; col < 4; ++col)
+                ozz::math::StorePtrU(skin.cols[col], palette[i].data() + 4 * col);
+        }
+    }
 };
 
 Skeleton::Skeleton(std::span<const Joint> joints, std::span<const SkinJoint> skin) {
@@ -182,36 +196,96 @@ std::size_t Clip::palette_size() const {
     return data_->skeleton->inverse_bind.size();
 }
 
-struct Sampler::State {
-    explicit State(const Clip& source)
+struct Clip::Player {
+    explicit Player(const Clip& source)
         : clip(source.data_),
           context(static_cast<int>(source.joint_count())),
-          locals(clip->skeleton->rig->num_soa_joints()),
-          models(source.joint_count()) {}
+          locals(clip->skeleton->rig->num_soa_joints()) {}
     std::shared_ptr<const Clip::Data> clip;
     runtime::SamplingJob::Context context;
     std::vector<ozz::math::SoaTransform> locals;
+
+    ozz::span<const ozz::math::SoaTransform> sample(float seconds) {
+        runtime::SamplingJob job;
+        job.animation = clip->animation.get();
+        job.context   = &context;
+        job.ratio     = std::clamp(seconds / job.animation->duration(), 0.f, 1.f);
+        job.output    = ozz::make_span(locals);
+        if (!job.Run()) throw std::runtime_error("animation sampling failed");
+        return job.output;
+    }
+
+    ozz::span<const ozz::math::SoaTransform> loop(double seconds) {
+        return sample(static_cast<float>(std::fmod(seconds, clip->animation->duration())));
+    }
+};
+
+struct Sampler::State {
+    explicit State(const Clip& source) : player(source), models(source.joint_count()) {}
+    Clip::Player player;
     std::vector<Matrix> models;
 };
 Sampler::Sampler(const Clip& clip) : state_(std::make_unique<State>(clip)) {}
 Sampler::~Sampler() = default;
 void Sampler::sample(float seconds, std::span<Mat4> palette) {
-    auto& state = *state_;
-    if (!std::isfinite(seconds) || palette.size() != state.clip->skeleton->inverse_bind.size())
-        throw std::invalid_argument("invalid sample time or palette size");
-    runtime::SamplingJob job;
-    job.animation = state.clip->animation.get();
-    job.context   = &state.context;
-    job.ratio     = std::clamp(seconds / job.animation->duration(), 0.f, 1.f);
-    job.output    = ozz::make_span(state.locals);
-    if (!job.Run()) throw std::runtime_error("animation sampling failed");
-    const auto& skeleton = *state.clip->skeleton;
-    model_matrices(*skeleton.rig, job.output, state.models);
-    for (std::size_t i = 0; i < palette.size(); ++i) {
-        const auto skin = state.models[skeleton.palette_to_model[i]] * skeleton.inverse_bind[i];
-        auto& out       = palette[i];
-        for (unsigned col = 0; col < 4; ++col)
-            ozz::math::StorePtrU(skin.cols[col], out.data() + 4 * col);
+    if (!std::isfinite(seconds)) throw std::invalid_argument("invalid sample time");
+    auto& player = state_->player;
+    player.clip->skeleton->write_palette(player.sample(seconds), state_->models, palette);
+}
+
+struct LocomotionSampler::State {
+    State(const Clip& idle, const Clip& walk, float walk_mps)
+        : idle(idle),
+          walk(walk),
+          walk_mps(walk_mps),
+          blended(this->idle.locals.size()),
+          models(idle.joint_count()) {}
+    Clip::Player idle, walk;
+    std::optional<Clip::Player> run;
+    float walk_mps, run_mps{};
+    std::vector<ozz::math::SoaTransform> blended;
+    std::vector<Matrix> models;
+
+    ozz::span<const ozz::math::SoaTransform> blend(Clip::Player& a, Clip::Player& b, float weight,
+                                                   double seconds) {
+        if (weight <= 0) return a.loop(seconds);
+        if (weight >= 1) return b.loop(seconds);
+        const runtime::BlendingJob::Layer layers[] = {{1 - weight, a.loop(seconds), {}},
+                                                      {weight, b.loop(seconds), {}}};
+        runtime::BlendingJob job;
+        job.layers    = layers;
+        job.rest_pose = idle.clip->skeleton->rig->joint_rest_poses();
+        job.output    = ozz::make_span(blended);
+        if (!job.Run()) throw std::runtime_error("locomotion blending failed");
+        return job.output;
     }
+};
+
+LocomotionSampler::LocomotionSampler(const Clip& idle, const Clip& walk, float walk_mps) {
+    if (idle.data_->skeleton != walk.data_->skeleton || !std::isfinite(walk_mps) || walk_mps <= 0)
+        throw std::invalid_argument("invalid locomotion skeleton or walk speed");
+    state_ = std::make_unique<State>(idle, walk, walk_mps);
+}
+LocomotionSampler::LocomotionSampler(const Clip& idle, const Clip& walk, float walk_mps,
+                                     const Clip& run, float run_mps)
+    : LocomotionSampler(idle, walk, walk_mps) {
+    if (idle.data_->skeleton != run.data_->skeleton || !std::isfinite(run_mps) ||
+        run_mps <= walk_mps)
+        throw std::invalid_argument("invalid locomotion skeleton or run speed");
+    state_->run.emplace(run);
+    state_->run_mps = run_mps;
+}
+LocomotionSampler::~LocomotionSampler() = default;
+void LocomotionSampler::sample(float speed_mps, double elapsed_seconds, std::span<Mat4> palette) {
+    if (!std::isfinite(speed_mps) || speed_mps < 0 || !std::isfinite(elapsed_seconds) ||
+        elapsed_seconds < 0)
+        throw std::invalid_argument("invalid locomotion speed or time");
+    auto& s = *state_;
+    const auto locals =
+        s.run && speed_mps > s.walk_mps
+            ? s.blend(s.walk, *s.run, (speed_mps - s.walk_mps) / (s.run_mps - s.walk_mps),
+                      elapsed_seconds)
+            : s.blend(s.idle, s.walk, speed_mps / s.walk_mps, elapsed_seconds);
+    s.idle.clip->skeleton->write_palette(locals, s.models, palette);
 }
 }  // namespace engine::animation

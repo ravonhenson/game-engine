@@ -1,29 +1,32 @@
 #include "vulkan/pipelines.h"
 
 #include <array>
+#include <utility>
 
 #include "assets/mesh.h"
 #include "vulkan/check.h"
 #include "vulkan/shader.h"
 
 namespace gpu {
-VkResult Pipelines::init(VkDevice device, VkFormat swapchainFormat, bool scene,
-                         const Resources& resources, const Instancing& instances,
-                         engine::profile::RendererStats& stats) {
-    Shader vertShader{device};
-    VK_TRY(vertShader.load(scene ? "scene.vert.spv" : "triangle.vert.spv"));
+namespace {
+enum class Pass { triangle, surface, shadow, resolve };
 
+VkResult build(VkDevice device, VkPipelineLayout layout, VkFormat swapchainFormat, Pass pass,
+               VkShaderModule vertex, VkShaderModule fragment, VkPipeline& target) {
+    const bool mesh   = pass == Pass::surface || pass == Pass::shadow;
+    const bool shadow = pass == Pass::shadow;
     std::array stages = {
         VkPipelineShaderStageCreateInfo{
             .sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
             .stage  = VK_SHADER_STAGE_VERTEX_BIT,
-            .module = vertShader.module,
+            .module = vertex,
             .pName  = "main",
         },
         VkPipelineShaderStageCreateInfo{
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-            .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-            .pName = "main",
+            .sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage  = VK_SHADER_STAGE_FRAGMENT_BIT,
+            .module = fragment,
+            .pName  = "main",
         },
     };
 
@@ -43,9 +46,11 @@ VkResult Pipelines::init(VkDevice device, VkFormat swapchainFormat, bool scene,
         .depthCompareOp   = VK_COMPARE_OP_LESS};
     VkPipelineVertexInputStateCreateInfo vertexInput{
         .sType                         = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-        .vertexBindingDescriptionCount = scene ? 1u : 0u,
+        .vertexBindingDescriptionCount = mesh ? 1u : 0u,
         .pVertexBindingDescriptions    = &binding,
-        .vertexAttributeDescriptionCount = scene ? 6u : 0u,
+        .vertexAttributeDescriptionCount = shadow ? 3u
+                                           : mesh ? 6u
+                                                  : 0u,
         .pVertexAttributeDescriptions    = attributes,
     };
 
@@ -80,7 +85,7 @@ VkResult Pipelines::init(VkDevice device, VkFormat swapchainFormat, bool scene,
     };
     VkPipelineColorBlendStateCreateInfo colorBlending{
         .sType           = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-        .attachmentCount = 1,
+        .attachmentCount = shadow ? 0u : 1u,
         .pAttachments    = &blendAttachment,
     };
 
@@ -91,6 +96,36 @@ VkResult Pipelines::init(VkDevice device, VkFormat swapchainFormat, bool scene,
         .pDynamicStates    = dynamicStates.data(),
     };
 
+    // Dynamic rendering: instead of a render pass, tell the pipeline the attachment formats
+    VkPipelineRenderingCreateInfo renderingInfo{
+        .sType                   = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+        .colorAttachmentCount    = shadow ? 0u : 1u,
+        .pColorAttachmentFormats = mesh ? &gpu::hdrFormat : &swapchainFormat,
+        .depthAttachmentFormat   = mesh ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_UNDEFINED,
+    };
+
+    VkGraphicsPipelineCreateInfo createInfo{
+        .sType               = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        .pNext               = &renderingInfo,
+        .stageCount          = shadow ? 1u : 2u,
+        .pStages             = stages.data(),
+        .pVertexInputState   = &vertexInput,
+        .pInputAssemblyState = &inputAssembly,
+        .pViewportState      = &viewportState,
+        .pRasterizationState = &rasterizer,
+        .pMultisampleState   = &multisampling,
+        .pDepthStencilState  = mesh ? &depth : nullptr,
+        .pColorBlendState    = &colorBlending,
+        .pDynamicState       = &dynamicState,
+        .layout              = layout,
+    };
+    return vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &createInfo, nullptr, &target);
+}
+}  // namespace
+
+VkResult Pipelines::init(VkDevice device, VkFormat swapchainFormat, bool scene,
+                         const Resources& resources, const Instancing& instances,
+                         engine::profile::RendererStats& stats) {
     const VkPushConstantRange object{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(gpu::Object)};
     const VkDescriptorSetLayout layouts[] = {resources.frameLayout, resources.layout,
                                              instances.layout};
@@ -103,77 +138,54 @@ VkResult Pipelines::init(VkDevice device, VkFormat swapchainFormat, bool scene,
     };
     VK_TRY(vkCreatePipelineLayout(device, &layoutInfo, nullptr, &layout));
 
-    // Dynamic rendering: instead of a render pass, tell the pipeline the attachment formats
-    VkPipelineRenderingCreateInfo renderingInfo{
-        .sType                   = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
-        .colorAttachmentCount    = 1,
-        .pColorAttachmentFormats = scene ? &gpu::hdrFormat : &swapchainFormat,
-        .depthAttachmentFormat   = scene ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_UNDEFINED,
-    };
-
-    VkGraphicsPipelineCreateInfo createInfo{
-        .sType               = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-        .pNext               = &renderingInfo,
-        .stageCount          = static_cast<uint32_t>(stages.size()),
-        .pStages             = stages.data(),
-        .pVertexInputState   = &vertexInput,
-        .pInputAssemblyState = &inputAssembly,
-        .pViewportState      = &viewportState,
-        .pRasterizationState = &rasterizer,
-        .pMultisampleState   = &multisampling,
-        .pDepthStencilState  = scene ? &depth : nullptr,
-        .pColorBlendState    = &colorBlending,
-        .pDynamicState       = &dynamicState,
-        .layout              = layout,
-    };
-    // App fragment programs share the mesh inputs, push constants and frame
-    // descriptors. Build all variants here, outside command recording.
-    auto buildVariants = [&](bool resolve, const char* builtin) -> VkResult {
+    auto buildVariants = [&](Pass pass, const char* vert, const char* builtin) -> VkResult {
+        Shader vertex{device};
+        VK_TRY(vertex.load(vert));
+        const bool resolve = pass == Pass::resolve;
         for (auto& effect : effects) {
+            const auto& path = resolve ? effect.program.resolve : effect.program.surface;
+            if (path.empty() && &effect != &effects.front()) continue;
             Shader fragment{device};
-            if (&effect == &effects.front()) {
-                VK_TRY(fragment.load(builtin));
-            } else {
-                const auto& path = resolve ? effect.program.resolve : effect.program.surface;
-                if (path.empty()) continue;
-                VK_TRY(fragment.loadFile(path));
-            }
-            stages[1].module = fragment.module;
-            auto& target     = resolve ? effect.resolve : effect.surface;
-            VK_TRY(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &createInfo, nullptr,
-                                             &target));
+            VK_TRY(path.empty() ? fragment.load(builtin) : fragment.loadFile(path));
+            auto& target = resolve ? effect.resolve : effect.surface;
+            VK_TRY(build(device, layout, swapchainFormat, pass, vertex.module, fragment.module,
+                         target));
             ++stats.pipelines_created;
         }
         return VK_SUCCESS;
     };
-    VK_TRY(buildVariants(false, scene ? "scene.frag.spv" : "triangle.frag.spv"));
-    if (!scene) {
-        format = swapchainFormat;
-        return VK_SUCCESS;
+    if (scene) {
+        VK_TRY(buildVariants(Pass::surface, "scene.vert.spv", "scene.frag.spv"));
+        Shader vertex{device};
+        VK_TRY(vertex.load("shadow.vert.spv"));
+        VK_TRY(build(device, layout, swapchainFormat, Pass::shadow, vertex.module, {}, shadow));
+        ++stats.pipelines_created;
+        VK_TRY(buildVariants(Pass::resolve, "fullscreen.vert.spv", "tone.frag.spv"));
+    } else {
+        VK_TRY(buildVariants(Pass::triangle, "triangle.vert.spv", "triangle.frag.spv"));
     }
-
-    // All three passes share the frame descriptor and push-constant layout.
-    Shader shadowShader{device}, quad{device};
-    VK_TRY(shadowShader.load("shadow.vert.spv"));
-    stages[0].module                            = shadowShader.module;
-    vertexInput.vertexAttributeDescriptionCount = 3;  // Position, joint indices and weights.
-    createInfo.stageCount                       = 1;
-    colorBlending.attachmentCount = renderingInfo.colorAttachmentCount = 0;
-    VK_TRY(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &createInfo, nullptr, &shadow));
-    ++stats.pipelines_created;
-
-    VK_TRY(quad.load("fullscreen.vert.spv"));
-    stages[0].module                          = quad.module;
-    createInfo.stageCount                     = 2;
-    vertexInput.vertexBindingDescriptionCount = vertexInput.vertexAttributeDescriptionCount = 0;
-    colorBlending.attachmentCount = renderingInfo.colorAttachmentCount = 1;
-    renderingInfo.pColorAttachmentFormats                              = &swapchainFormat;
-    renderingInfo.depthAttachmentFormat                                = VK_FORMAT_UNDEFINED;
-    createInfo.pDepthStencilState                                      = nullptr;
-    VK_TRY(buildVariants(true, "tone.frag.spv"));
     format = swapchainFormat;
     return VK_SUCCESS;
 }
+
+VkResult Pipelines::reloadSurface(VkDevice device, std::string path) {
+    Shader vertex{device}, fragment{device};
+    VK_TRY(vertex.load("scene.vert.spv"));
+    VK_TRY(path.empty() ? fragment.load("scene.frag.spv") : fragment.loadFile(path));
+    VkPipeline candidate{};
+    VK_TRY(build(device, layout, format, Pass::surface, vertex.module, fragment.module, candidate));
+    // Submitted frames can still reference the old pipeline. Also retain the
+    // successful path for rebuilds when the swapchain format changes.
+    const auto result = vkDeviceWaitIdle(device);
+    if (result == VK_SUCCESS) {
+        auto& active           = effects.front();
+        active.program.surface = std::move(path);
+        std::swap(active.surface, candidate);
+    }
+    vkDestroyPipeline(device, candidate, nullptr);
+    return result;
+}
+
 void Pipelines::clear(VkDevice device) {
     format = VK_FORMAT_UNDEFINED;
     vkDestroyPipeline(device, shadow, nullptr);

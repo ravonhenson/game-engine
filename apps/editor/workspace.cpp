@@ -14,13 +14,14 @@ using namespace ui;
 Workspace::Workspace(Engine& app, const Schema& schema, Document& doc)
     : schema_(schema),
       doc_(doc),
+      surface_(app, doc.project().root),
       view_(app),
       overlay_(app),
       viewport_(doc.project().root / "assets") {
     theme();
     viewport_.eye = project_view::scene_camera(scene(), Hierarchy(scene()));
     if (!scene().objects.empty()) viewport_.selected = scene().objects.back().id;
-    notice_ = "Watching scene and assets";
+    notice_ = "Watching scene, assets and shader";
 }
 
 void Workspace::select(Id id) {
@@ -112,6 +113,16 @@ void Workspace::start() {
     paused_ = single_ = false;
     viewport_.cancel();
 }
+
+void Workspace::play_preview(const char* capture) {
+    start();
+    surface_.poll();
+    if (!shader_error().empty()) throw std::runtime_error("Cannot preview an invalid shader");
+    for (int i = 0; i < 60; ++i)
+        play_->step();
+    if (!view_.play(scene(), capture)) throw std::runtime_error("Cannot render Play preview");
+}
+
 void Workspace::stop() {
     play_.reset();
     play_source_ = {};
@@ -213,6 +224,7 @@ Next Workspace::frame(const Input& input, runtime::Elapsed elapsed, bool close_r
     }
     if ((check_files_ -= dt) <= 0) {
         check_files_ = .25f;
+        if (surface_.poll()) notice_ = "Updated scene shader";
         try {
             scan();
         } catch (const std::exception& e) {

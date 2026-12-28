@@ -73,14 +73,16 @@ while (app.poll(input) && !input.pressed(engine::Key::Escape)) {
 | --- | --- |
 | `EffectProgram::surface` | Path to a fragment shader using [surface.glsl](shaders/surface.glsl). Write linear color to `pixel.rgb` and 1 to alpha for the default tone mapper. The cleared background has zero alpha. |
 | `EffectProgram::resolve` | Path to a fullscreen fragment shader using [resolve.glsl](shaders/resolve.glsl). Read `hdr` and output linear display color. The swapchain converts to sRGB. The helper exposes `toneMap` and `skyDirection`. |
-| `Lighting::effect` | Selects the frame's default surface and its single fullscreen pass. An empty shader path inherits the corresponding built-in stage. |
+| `Lighting::effect` | Selects the frame's default surface and its single fullscreen pass. An empty shader path inherits the corresponding stage from slot zero. |
 | `Material::effect` | Overrides just that draw's surface. Reset the optional to inherit the frame selection. Draw order is preserved. |
 | `Material::parameters` | Three floats, exposed to the surface shader as `materialParams`. |
 | `Lighting::parameters` | Eight four-float vectors, shared by all draws and the fullscreen pass as `effectParams[0..7]`. The remaining lighting inputs are in [frame.glsl](shaders/frame.glsl). |
 
 For non-color data, set `EffectProgram::packed` to true and supply both stages. The [Breakers surface](../../apps/sandbox/shaders/zine.frag) stores tone, ink, layer and signed depth for its [matching fullscreen pass](../../apps/sandbox/shaders/zine_resolve.frag). The engine rejects per-draw overrides in a packed frame and rejects packed effects on individual materials.
 
-Use trusted SPIR-V built for these interfaces. Pipelines are created at startup and reused across ordinary resizes and `release_assets()`. Keep the compiled files available for display format changes. Rebuild and restart after editing shaders. The API supports opaque materials and one fullscreen pass per frame. It has no runtime compiler or shader hot reload.
+Use trusted SPIR-V built for these interfaces. Pipelines are created at startup and reused across ordinary resizes and `release_assets()`. Keep the compiled files available for display format changes. The API supports opaque materials and one fullscreen pass per frame.
+
+Call `Engine::reload_surface(path)` between frames to replace the default surface with a compiled fragment shader. Use a fresh path for each candidate and retain the active file until replacement succeeds. A failed load or pipeline creation returns false and leaves the previous pipeline in use. Pass an empty path to restore the built-in surface. The renderer waits for submitted work before retiring the old pipeline. The [editor](../../docs/EDITOR.md#edit-a-surface-shader-during-play) handles file watching and GLSL compilation.
 
 ## Instanced draws
 

@@ -6,6 +6,7 @@
 #include "engine/document.h"
 #include "engine/runtime.h"
 #include "scene_view.h"
+#include "surface.h"
 #include "viewport.h"
 
 namespace editor {
@@ -23,10 +24,13 @@ public:
     bool paused() const { return paused_; }
     Id selection() const { return viewport_.selected; }
     Camera camera() const { return viewport_.eye; }
+    const std::string& shader_error() const { return surface_.error(); }
+    void play_preview(const char* capture);
 
 private:
     const Schema& schema_;
     Document& doc_;
+    Surface surface_;
     project_view::View view_;
     Overlay overlay_;
     Viewport viewport_;

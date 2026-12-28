@@ -34,6 +34,8 @@ Camera and sun entities retain the angle convention of the original scene format
 
 The editor compares a valid external scene with the previous authored values before updating the running world. Only changed fields cross that boundary. Changing parent links or adding or removing entities or components on disk takes effect after Stop. Runtime inspector writes and spawned objects disappear when the session ends.
 
+The editor and [exporter](PACKAGING.md) share the [project shader compiler](../apps/project/surface_compiler.cpp). The editor keeps the previous pipeline active until a replacement succeeds. Export compiles the saved source into the package. The player reads compiled shaders beside its executable and has no compiler dependency.
+
 ## Interactive lifetime
 
 [Island](../apps/world/main.cpp) and [Impact](../apps/sandbox/impact.cpp) call `engine::runtime::run` with a session factory. The application opens its window first. The runtime constructs the session, then starts the clock so asset loading consumes no simulation time. Every frame follows the same order.
@@ -69,6 +71,8 @@ The renderer composites any pending UI after tone mapping. The [Vulkan adapter](
 The renderer and CPU library share path resolution. The renderer imports on demand without keeping a second CPU cache. Restarting a simulation leaves GPU residency intact. See [asset sharing and release](../research/ASSETS.md) for the detailed rules.
 
 The optional [glTF animation importer](ANIMATION.md) joins `engine_assets` and `engine_animation`. A sampler writes matrices in mesh palette order. The viewer passes these to the renderer. Game snapshots and UDP messages stay independent of skeletons, clip files and GPU state.
+
+The [character controller](CHARACTER.md) reports velocity after resolving collisions. A game can pass its horizontal magnitude to the [locomotion sampler](ANIMATION.md#blend-locomotion). Neither library links the other. The [headless integration test](../tests/character_motion.cpp) drives an imported rig into a wall and then along it to check both transitions.
 
 ## Adding another game
 

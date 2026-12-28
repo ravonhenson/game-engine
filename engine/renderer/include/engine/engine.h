@@ -2,6 +2,7 @@
 
 #include <memory>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "engine/camera.h"
@@ -44,6 +45,10 @@ public:
     // Scene boundary. Wait for queued work, free all loaded assets and invalidate
     // their handles. The window, render targets and built-in resources stay alive.
     [[nodiscard]] bool release_assets();
+    // Replace the default surface between frames. Supply trusted SPIR-V for
+    // surface.glsl, or an empty path to restore the built-in shader. Keep
+    // successful files available for format changes. Failure keeps the old pass.
+    [[nodiscard]] bool reload_surface(const std::string& path);
     [[nodiscard]] bool render(const Camera& camera, std::span<const Draw> objects,
                               PointLight light = {}, Lighting lighting = {},
                               const char* capture_png        = nullptr,

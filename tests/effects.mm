@@ -51,6 +51,22 @@ bool checkEffects() {
     frame.parameters[7]      = {1, 0, 0, 0};
     if (!app.render({}, draws, {}, frame, capture) || !checkColors(1, 0)) return false;
 
+    // The resolve-only slot inherits the new default surface. A failed
+    // replacement must keep that pipeline and all existing draw handles.
+    cube.material.effect.reset();
+    cube.material.parameters = {1, 0, 0};
+    if (!app.reload_surface(EFFECT_DIR "flat.frag.spv") || app.stats().pipelines_created != 7 ||
+        !app.render({}, draws, {}, frame, capture) || !checkColors(2, 0))
+        return false;
+    if (app.reload_surface(EFFECT_DIR "missing.spv") || app.stats().pipelines_created != 7 ||
+        !app.render({}, draws, {}, frame, capture) || !checkColors(2, 0))
+        return false;
+    if (!app.reload_surface({}) || app.stats().pipelines_created != 8 ||
+        !app.render({}, draws, {}, frame, capture) || checkColors(2, 0))
+        return false;
+    cube.material.effect = flat;
+    if (!app.render({}, draws, {}, frame, capture) || !checkColors(2, 0)) return false;
+
     // Invalid choices fail before submission, leaving the next frame usable.
     const auto submitted = app.stats().submitted;
     cube.material.effect = EffectId{3};

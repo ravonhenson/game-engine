@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <map>
 #include <stdexcept>
 #include <vector>
 
@@ -13,6 +14,7 @@
 #include <Jolt/Core/JobSystemSingleThreaded.h>
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
+#include <Jolt/Physics/Character/CharacterVirtual.h>
 #include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayerInterfaceTable.h>
 #include <Jolt/Physics/Collision/BroadPhase/ObjectVsBroadPhaseLayerFilterTable.h>
 #include <Jolt/Physics/Collision/ObjectLayerPairFilterTable.h>
@@ -40,6 +42,39 @@ constexpr JPH::ObjectLayer fixed_layer = 0, moving_layer = 1;
 JPH::Vec3 vector(Vec3 v) {
     return {v.x, v.y, v.z};
 }
+
+struct Controller {
+    JPH::CharacterVirtual character;
+    JPH::CharacterVirtual::ExtendedUpdateSettings movement;
+    Vec3 desired{};
+    CharacterState state;
+
+    Controller(const JPH::CharacterVirtualSettings& desc, CharacterSettings settings,
+               JPH::PhysicsSystem& system)
+        : character(&desc, vector(settings.position), JPH::Quat::sIdentity(), &system),
+          state{settings.position} {
+        movement.mWalkStairsStepUp     = JPH::Vec3::sAxisY() * settings.step_height;
+        movement.mStickToFloorStepDown = -movement.mWalkStairsStepUp;
+    }
+
+    void step(float dt, JPH::PhysicsSystem& system, JPH::TempAllocator& scratch) {
+        const auto before  = character.GetPosition();
+        const auto gravity = system.GetGravity();
+        // Integrate falling speed separately from the displacement of a stair climb.
+        const auto vertical = JPH::Vec3::sAxisY() * character.GetLinearVelocity().GetY();
+        const auto base = state.grounded ? character.GetGroundVelocity() : vertical + gravity * dt;
+        character.SetLinearVelocity(vector(desired) + base);
+        character.ExtendedUpdate(dt, gravity, movement,
+                                 system.GetDefaultBroadPhaseLayerFilter(moving_layer),
+                                 system.GetDefaultLayerFilter(moving_layer), {}, {}, scratch);
+        // ExtendedUpdate can slide, step or stop while retaining the requested velocity.
+        const auto p   = character.GetPosition();
+        const auto v   = (p - before) / dt;
+        state.position = {p.GetX(), p.GetY(), p.GetZ()};
+        state.velocity = {v.GetX(), v.GetY(), v.GetZ()};
+        state.grounded = character.GetGroundState() == JPH::CharacterBase::EGroundState::OnGround;
+    }
+};
 }  // namespace
 
 struct World::Impl {
@@ -55,6 +90,8 @@ struct World::Impl {
     JPH::TempAllocatorImplWithMallocFallback scratch{4u << 20};
     JPH::JobSystemSingleThreaded jobs{JPH::cMaxPhysicsJobs};
     JPH::PhysicsSystem system;
+    // Ticket order keeps character updates in creation order across replays.
+    std::map<std::uint64_t, Controller> characters;
 
     explicit Impl(Settings config) : slots(config.max_bodies), dt(1.f / config.tick_rate) {
         layers.MapObjectToBroadPhaseLayer(fixed_layer, JPH::BroadPhaseLayer(0));
@@ -145,8 +182,51 @@ bool World::remove(Body body) {
     impl_->destroy(impl_->slots[body.index_]);
     return true;
 }
+
+Character World::create_character(CharacterSettings settings) {
+    const auto [position, height, half_width, step, slope] = settings;
+    // Jolt disables slope rejection for angles very close to zero.
+    if (!is_finite(position) || !std::isfinite(height) || !std::isfinite(half_width) ||
+        half_width <= 0 || height <= 0 || !std::isfinite(step) || step < 0 ||
+        !std::isfinite(slope) || slope < 1 || slope >= 90)
+        throw std::invalid_argument("invalid character settings");
+
+    JPH::CharacterVirtualSettings desc;
+    // A rounded foot can roll up corners substantially higher than the stair limit.
+    desc.mCharacterPadding = .01f;
+    desc.mShape            = new JPH::BoxShape({half_width, height * .5f, half_width}, 0.f);
+    desc.mShapeOffset      = JPH::Vec3::sAxisY() * (height * .5f);
+    desc.mSupportingVolume = JPH::Plane(JPH::Vec3::sAxisY(), -half_width);
+    desc.mMaxSlopeAngle    = JPH::DegreesToRadians(slope);
+    static std::atomic<std::uint64_t> next{1};
+    const auto ticket = next.fetch_add(1, std::memory_order_relaxed);
+    impl_->characters.try_emplace(ticket, desc, settings, impl_->system);
+    return Character(ticket);
+}
+
+bool World::set_desired_velocity(Character character, Vec3 velocity) {
+    auto it = impl_->characters.find(character.ticket_);
+    if (it == impl_->characters.end()) return false;
+    if (!is_finite(velocity) || velocity.y != 0)
+        throw std::invalid_argument("expected finite horizontal velocity");
+    it->second.desired = velocity;
+    return true;
+}
+
+std::optional<CharacterState> World::character_state(Character character) const {
+    auto it = impl_->characters.find(character.ticket_);
+    if (it == impl_->characters.end()) return std::nullopt;
+    return it->second.state;
+}
+
+bool World::remove_character(Character character) {
+    return impl_->characters.erase(character.ticket_) != 0;
+}
+
 void World::step() {
     auto& w = *impl_;
+    for (auto& [ticket, controller] : w.characters)
+        controller.step(w.dt, w.system, w.scratch);
     if (w.system.Update(w.dt, 1, &w.scratch, &w.jobs) != JPH::EPhysicsUpdateError::None)
         throw std::runtime_error("physics update exceeded contact capacity");
 }

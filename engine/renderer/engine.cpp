@@ -97,6 +97,17 @@ std::vector<Draw> Engine::load_model(const char* path) {
 bool Engine::release_assets() {
     return impl && impl->state->assets.release();
 }
+bool Engine::reload_surface(const std::string& path) {
+    if (!impl) return false;
+    auto& state       = *impl->state;
+    const auto result = state.pipelines.reloadSurface(state.context.device, path);
+    if (result != VK_SUCCESS) {
+        std::cerr << "Cannot replace surface shader " << path << " (" << result << ")\n";
+        return false;
+    }
+    ++state.profiler.stats.pipelines_created;
+    return true;
+}
 bool Engine::render(const Camera& camera, std::span<const Draw> objects, PointLight light,
                     Lighting lighting, const char* capture, const InstanceScene& instances) {
     if (!impl) return false;

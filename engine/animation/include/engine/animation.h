@@ -53,8 +53,10 @@ public:
 
 private:
     struct Data;
+    struct Player;
     std::shared_ptr<const Data> data_;
     friend class Sampler;
+    friend class LocomotionSampler;
 };
 
 // One mutable sampling context per independent playhead.
@@ -64,6 +66,22 @@ public:
     ~Sampler();
     // Supply clip.palette_size() matrices. Clamps to the clip endpoints.
     void sample(float seconds, std::span<Mat4> palette);
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
+
+// Clips share one skeleton. Speeds in m/s must satisfy 0 < walk < run.
+class LocomotionSampler {
+public:
+    LocomotionSampler(const Clip& idle, const Clip& walk, float walk_mps);
+    LocomotionSampler(const Clip& idle, const Clip& walk, float walk_mps, const Clip& run,
+                      float run_mps);
+    ~LocomotionSampler();
+    // Supply actual horizontal speed after collision and absolute elapsed time.
+    // Loop each clip independently. Speeds above the last clip hold its full weight.
+    void sample(float speed_mps, double elapsed_seconds, std::span<Mat4> palette);
 
 private:
     struct State;

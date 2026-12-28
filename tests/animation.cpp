@@ -42,9 +42,82 @@ Clip make_clip() {
     tracks[1]    = {{0, joints[1].rest}, {2, {.translation = {0, 1, 0}, .rotation = {0, 0, s, s}}}};
     return Clip(skeleton, 2, tracks);
 }
+
+int locomotion_test() {
+    std::array<Joint, 2> joints{};
+    joints[1].parent = 0;
+    Skeleton skeleton(joints);
+    // The parent rotates and travels. The child translates and scales in that rotating frame.
+    auto gait = [&](float duration, Quaternion rotation, float reach, float scale) {
+        std::array<Track, 2> tracks;
+        tracks[0] = {{0, {.rotation = rotation}},
+                     {duration / 2, {.translation = {scale, 0, 0}, .rotation = rotation}},
+                     {duration, {.rotation = rotation}}};
+        tracks[1] = {{0, {.translation = {reach, 0, 0}, .scale = {scale, 1, 1}}}};
+        return Clip(skeleton, duration, tracks);
+    };
+    const float s   = std::sqrt(.5f);
+    const auto idle = gait(2, {}, 1, 1);
+    const auto walk = gait(1, {0, 0, s, s}, 3, 2);
+    const auto run  = gait(.5f, {0, 0, 1, 0}, 5, 4);
+    LocomotionSampler motion(idle, walk, 2, run, 5);
+    using Pose  = std::array<Mat4, 2>;
+    auto sample = [&](float speed, double time = .375) {
+        Pose pose;
+        motion.sample(speed, time, pose);
+        return pose;
+    };
+    auto near = [](const Pose& a, const Pose& b) {
+        for (unsigned i = 0; i < a.size(); ++i)
+            for (unsigned j = 0; j < 16; ++j)
+                if (!close(a[i][j], b[i][j])) return false;
+        return true;
+    };
+    Pose expected;
+    Sampler(idle).sample(.375f, expected);
+    CHECK(near(sample(0), expected));
+    CHECK(near(sample(.0001f), expected));
+    CHECK(!near(sample(0, 0), expected));
+    Sampler(walk).sample(.375f, expected);
+    for (float speed : {1.9999f, 2.f, 2.0001f})
+        CHECK(near(sample(speed), expected));
+    Sampler(run).sample(.375f, expected);
+    for (float speed : {4.9999f, 5.f, 5.0001f, 15.f})
+        CHECK(near(sample(speed), expected));
+
+    // Halfway between clips the child lies on the 45 or 135 degree ray.
+    // Interpolating matrices or accumulated transforms would shorten the reach.
+    const auto slow = sample(1);
+    CHECK(close(slow[1][0], 1.5f * s) && close(slow[1][1], 1.5f * s));
+    CHECK(close(slow[1][12], .9375f + 2 * s) && close(slow[1][13], 2 * s));
+    const auto fast = sample(3.5f);
+    CHECK(close(fast[1][0], -3 * s) && close(fast[1][1], 3 * s));
+    CHECK(close(fast[1][12], 1.75f - 4 * s) && close(fast[1][13], 4 * s));
+    CHECK(near(sample(3.5f), fast));
+    CHECK(near(sample(3.5f, 1.375), fast));
+    CHECK(near(sample(1, 2.375), slow));
+    CHECK(near(sample(1), slow));
+    CHECK(near(sample(0, 2), sample(0, 0)));
+
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    for (float bad : {-1.f, nan, std::numeric_limits<float>::infinity()}) {
+        CHECK(invalid([&] { (void)sample(bad); }));
+        CHECK(invalid([&] { (void)sample(0, bad); }));
+        CHECK(invalid([&] { LocomotionSampler(idle, walk, bad); }));
+        CHECK(invalid([&] { LocomotionSampler(idle, walk, 2, run, bad); }));
+    }
+    CHECK(invalid([&] { motion.sample(1, 0, std::span(expected).first(1)); }));
+    CHECK(invalid([&] { LocomotionSampler(idle, walk, 0); }));
+    CHECK(invalid([&] { LocomotionSampler(idle, walk, 2, run, 2); }));
+    const Clip other(Skeleton(joints), 1, std::array<Track, 2>{});
+    CHECK(invalid([&] { LocomotionSampler(idle, other, 2); }));
+    CHECK(invalid([&] { LocomotionSampler(idle, walk, 2, other, 5); }));
+    return 0;
+}
 }  // namespace
 
 int main() {
+    CHECK(locomotion_test() == 0);
     auto clip = make_clip();
     CHECK(clip.duration() == 2 && clip.joint_count() == 4);
     Sampler player(clip), preview(clip);

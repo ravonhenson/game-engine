@@ -23,7 +23,8 @@ std::unique_ptr<Document> choose(const Schema& schema, bool fresh = false) {
     return {};
 }
 
-std::unique_ptr<Document> edit(const Schema& schema, Document& document, const char* preview) {
+std::unique_ptr<Document> edit(const Schema& schema, Document& document, const char* preview,
+                               bool play) {
     const auto& p = document.project();
     Engine app;
     auto title = p.name + "   /   Scene Editor";
@@ -31,6 +32,10 @@ std::unique_ptr<Document> edit(const Schema& schema, Document& document, const c
         throw std::runtime_error("Unable to open editor");
     app.minimum_size(900, 560);
     editor::Workspace workspace(app, schema, document);
+    if (play) {
+        workspace.play_preview(preview);
+        return {};
+    }
     using Clock = std::chrono::steady_clock;
     auto prev   = Clock::now();
     Input keys;
@@ -58,18 +63,21 @@ std::unique_ptr<Document> edit(const Schema& schema, Document& document, const c
 
 int main(int argc, char** argv) try {
     bool fresh          = false;
+    bool play           = false;
     const char* capture = nullptr;
     std::optional<std::string> folder;
     for (int i = 1; i < argc; ++i) {
         std::string_view arg = argv[i];
         if (arg == "--new")
             fresh = true;
-        else if (arg == "--preview" && i + 1 < argc)
+        else if ((arg == "--preview" || arg == "--play-preview") && i + 1 < argc && !capture) {
+            play    = arg == "--play-preview";
             capture = argv[++i];
-        else if (!folder && !arg.starts_with("--"))
+        } else if (!folder && !arg.starts_with("--"))
             folder = argv[i];
         else
-            throw std::invalid_argument("Usage: editor [--new] [PROJECT] [--preview FILE.png]");
+            throw std::invalid_argument(
+                "Usage: editor [--new] [PROJECT] [--preview FILE.png | --play-preview FILE.png]");
     }
     if (capture && (!folder || fs::path(capture).extension() != ".png" || fs::exists(capture)))
         throw std::invalid_argument("Preview needs a project and a new .png path");
@@ -79,7 +87,7 @@ int main(int argc, char** argv) try {
                                  schema, fresh ? create(*folder) : engine::project::open(*folder))
                            : choose(schema, fresh);
     while (document)
-        document = edit(schema, *document, capture);
+        document = edit(schema, *document, capture, play);
 } catch (const std::exception& e) {
     std::cerr << "editor: " << e.what() << '\n';
     return 1;

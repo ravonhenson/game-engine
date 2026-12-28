@@ -15,7 +15,7 @@ void require(bool value, const char* message) {
 
 struct Scratch {
     fs::path root = fs::temp_directory_path() /
-                    ("workspace-" +
+                    ("workspace test's-" +
                      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     Scratch() { require(fs::create_directory(root), "scratch project"); }
     ~Scratch() {
@@ -222,6 +222,79 @@ int main() try {
     require(doc.path() == project.scene && editor.selection() == 4 &&
                 editor.camera().position == moved && app.stats().assets.images == images + 1,
             "return to scene camera and selection");
+
+    // Change the project surface during Play with unsaved authored edits.
+    doc.edit().find(4)->name = "Local edit";
+    doc.commit();
+    click(558, 27);
+    const auto shader = project.root / "shaders/scene.frag";
+    const auto tint   = shader.parent_path() / "styles/my tint.glsl";
+    fs::create_directories(tint.parent_path());
+    save_file(shader, R"(#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "surface.glsl"
+#include "styles/style.glsl"
+void main() { pixel = vec4(tint, 1.); }
+)");
+    save_file(tint.parent_path() / "style.glsl", "#include \"my tint.glsl\"\n");
+    save_file(tint, "const vec3 tint = vec3(1, 0, 0);\n");
+    const auto count   = app.stats().pipelines_created;
+    const auto initial = editor.scene().find(4)->pose().rotation.y;
+    poll_files();
+    require(editor.playing() && editor.scene().find(4)->pose().rotation.y > initial &&
+                editor.shader_error().empty() && app.stats().pipelines_created == count + 1,
+            "load shader without restarting Play");
+    click(558, 27);
+    const auto frozen = editor.scene().find(4)->pose().rotation.y;
+    press(Key::Tab);
+    // Freeze time and hide the overlay so only the shader can change the PNG.
+    auto capture = [&] {
+        auto path = project.root / "frame.png";
+        require(editor.frame(input, 17ms, false, path.c_str()) == editor::Next::frame,
+                "capture game camera");
+        input.begin_frame();
+        return read_file(path);
+    };
+    const auto red = capture();
+    save_file(tint, "const vec3 tint = vec3(0, 1, 0);\n");
+    poll_files();
+    const auto green = capture();
+    require(green != red && editor.shader_error().empty(), "include edit changed image");
+    press(Key::Tab);
+    const auto good_source = read_file(shader);
+    save_file(shader, good_source + "invalid syntax\n");
+    poll_files();
+    require(editor.shader_error().find("scene.frag:6:") != std::string::npos,
+            "source diagnostic while panels visible");
+    press(Key::Tab);
+    require(capture() == green, "invalid source changed image");
+    save_file(shader, good_source);
+    save_file(tint, "const vec3 tint = broken;\n");
+    poll_files();
+    require(editor.shader_error().find("my tint.glsl:1:") != std::string::npos &&
+                editor.shader_error().find("broken") != std::string::npos && capture() == green,
+            "broken shader diagnostic and last good frame");
+    fs::remove(tint);
+    poll_files();
+    require(!editor.shader_error().empty() && capture() == green, "missing include");
+    save_file(tint, "const vec3 tint = vec3(1, 0, 0);\n");
+    poll_files();
+    require(editor.shader_error().empty() && capture() == red, "recover shader on include fix");
+    fs::remove(shader);
+    poll_files();
+    require(editor.shader_error().empty() && capture() != red &&
+                app.stats().pipelines_created == count + 4,
+            "removal restores built-in shader");
+    require(editor.playing() && editor.paused() && editor.camera().position == moved &&
+                editor.scene().find(4)->pose().rotation.y == frozen && doc.dirty() &&
+                doc.scene().find(4)->name == "Local edit" &&
+                read_file(project.scene) == encode(changed, schema),
+            "shader reload changed scene or Play state");
+    press(Key::Tab);
+    click(712, 27);
+    shortcut(Key::Z);
+    require(!doc.dirty(), "shader reload changed history");
+
     click(201, 642);
     require(engine::project::open(project.root).scene == arena && doc.path() == project.scene,
             "set startup independently");

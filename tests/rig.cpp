@@ -89,6 +89,21 @@ int main() {
     const assets::Catalog infantry(ASSET_DIR);
     auto primary = assets::load_rig(infantry, "battlefield/footman.gltf");
     CHECK(primary.joint_names.size() == 10 && primary.clips.size() == 2);
+    const auto& idle = primary.clip("idle");
+    const auto& walk = primary.clip("walk");
+    animation::LocomotionSampler motion(idle, walk, 1.5f);
+    std::vector<Mat4> pose(primary.skeleton.palette_size()), reference(pose.size());
+    animation::Sampler(walk).sample(.25f, reference);
+    motion.sample(3, 1.25, pose);
+    CHECK(pose == reference);  // Without a run clip, hold full walk above walking speed.
+    motion.sample(.75f, 1.25, pose);
+    // At peak stride the left thigh rotates halfway from 0 to .43 radians about its hip.
+    CHECK(primary.joint_names[6] == "left thigh");
+    CHECK(close(pose[6][5], std::cos(.215f)) && close(pose[6][6], std::sin(.215f)));
+    CHECK(close(pose[6][14], -.68f * std::sin(.215f)));
+    animation::Sampler(idle).sample(.25f, reference);
+    motion.sample(0, 1.25, pose);
+    CHECK(pose == reference);
     for (auto name : {"footman_far", "guard", "guard_far", "bearer", "bearer_far"}) {
         auto other = assets::load_rig(infantry, std::string("battlefield/") + name + ".gltf");
         CHECK(other.joint_names == primary.joint_names && other.clips.empty());

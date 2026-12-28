@@ -1,15 +1,16 @@
 #pragma once
 #include <vulkan/vulkan.h>
 
-#include <format>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "engine/package.h"
+
 namespace gpu {
-constexpr std::string_view kShaderDir = SHADER_DIR;  // set by CMake
 struct Shader {
     explicit Shader(VkDevice device) : device(device) {}
     Shader(const Shader&)            = delete;
@@ -19,7 +20,9 @@ struct Shader {
     ~Shader() { vkDestroyShaderModule(device, module, nullptr); }
 
     VkResult load(std::string_view filename) {
-        return loadFile(std::format("{}/{}", kShaderDir, filename));
+        const auto& root = engine::package_root();
+        const auto dir   = root.empty() ? std::filesystem::path(SHADER_DIR) : root / "shaders";
+        return loadFile((dir / filename).string());
     }
 
     VkResult loadFile(const std::string& path) {

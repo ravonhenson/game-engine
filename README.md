@@ -121,7 +121,7 @@ cmake --build build -j
 ./build/editor
 ```
 
-Run `./build/player "$HOME/Games/My Game"` to play a saved project directly. The editor and player share a scene format and 60 Hz runtime. The player also builds with `-DENGINE_BUILD_TOOLS=OFF`.
+Run `./build/player "$HOME/Games/My Game"` to play a saved project directly. The editor and player share a scene format and 60 Hz runtime. The player also builds with `-DENGINE_BUILD_TOOLS=OFF`. You can [edit a surface shader during Play](docs/EDITOR.md#edit-a-surface-shader-during-play) and [export a relocatable macOS game](docs/PACKAGING.md) with the shader compiled into the package.
 
 ### Siege
 

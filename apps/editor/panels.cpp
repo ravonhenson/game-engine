@@ -437,7 +437,17 @@ void Workspace::footer() {
     const auto& message = !doc_.error().empty() ? doc_.error()
                           : !problem_.empty()   ? problem_
                                                 : view_.warning();
-    if (!message.empty())
+    if (!shader_error().empty()) {
+        const auto first = shader_error().substr(0, shader_error().find('\n'));
+        ImGui::TextColored(warning, "Shader   /   %s", first.c_str());
+        if (ImGui::IsItemHovered()) {
+            ImGui::BeginTooltip();
+            ImGui::PushTextWrapPos(720);
+            ImGui::TextUnformatted(shader_error().c_str());
+            ImGui::PopTextWrapPos();
+            ImGui::EndTooltip();
+        }
+    } else if (!message.empty())
         label(message.c_str(), warning);
     else {
         if (play_)

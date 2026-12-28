@@ -71,11 +71,33 @@ Flat files keep the `scene 1` header. Saving a hierarchy writes `scene 2`. For e
 
 The editor checks the scene and assets about four times a second. A valid external edit to a clean scene clears undo history. If both copies changed, saving is blocked. Undo local changes to accept the disk version, or choose **Reload → Discard**. During Play, changed fields apply to the running world. Structural file edits such as new entities or components take effect on Stop.
 
-Put glTF or GLB geometry and PNG or JPEG textures under `assets/`. Select an object with a **Mesh** component and choose **Model** or **Texture**. The model supplies geometry and the inspector sets the material. Missing or invalid assets show a warning and fall back to the selected primitive or a white texture. Shader and C++ changes require a rebuild.
+Put glTF or GLB geometry and PNG or JPEG textures under `assets/`. Select an object with a **Mesh** component and choose **Model** or **Texture**. The model supplies geometry and the inspector sets the material. Missing or invalid assets show a warning and fall back to the selected primitive or a white texture.
+
+## Edit a surface shader during Play
+
+Create `shaders/scene.frag` beside your project's `assets/` and `scenes/` folders. This optional shader replaces the default opaque surface across the project. Use the existing [surface inputs and bindings](../engine/renderer/shaders/surface.glsl). For a starting point, copy the [built-in PBR shader](../engine/renderer/shaders/scene.frag) or try this unlit tint.
+
+```glsl
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "surface.glsl"
+#include "tint.glsl"
+
+void main() {
+    vec3 base = texture(albedo, texCoord).rgb * color.rgb;
+    pixel = vec4(base * tint, 1.);
+}
+```
+
+Save `const vec3 tint = vec3(1., .3, .3);` in `shaders/tint.glsl`. Press **Play** and change the tint to `vec3(.3, 1., .3)`. Replace `tint` in the fragment shader with an undefined name. The previous shader stays active. Hover over the status bar error for the full compiler output. Fix the name and save again. Reloading preserves the running world, camera and unsaved scene. Delete `shaders/scene.frag` to return to built-in shading.
+
+The editor checks the source and nested literal includes about four times a second. Quoted includes resolve relative to their including file first. The editor passes the engine shader directory to `glslc` with `-I`. Use trusted projects. Opening a project can compile and run its shader. Compilation and the pipeline swap can briefly pause drawing. The compiled files live in a private temporary folder. The editor leaves the build's SPIR-V files untouched.
+
+To check the saved startup scene, use `./build/editor "$game" --play-preview play.png` with a fresh output path. This captures the game camera without panels after 60 ticks, matching the player's `--preview` timing. The command fails if the project shader fails to compile or load. The regular editor stays open on shader errors.
 
 ## Add game code
 
-Each project starts with an example in `src/game.cpp`. Opening the folder only reads data. To use a project's C++ code, build the tools and player against that project explicitly.
+Each project starts with an example in `src/game.cpp`. To use a project's C++ code, build the tools and player against that project explicitly.
 
 ```sh
 cmake -S . -B build/my-game -DENGINE_GAME_PROJECT="$game" -DENGINE_BUILD_GRAPHICS=ON
@@ -96,6 +118,8 @@ The [registration API](../engine/project/include/engine/project.h) supports floa
 ```
 
 The player runs the saved startup scene in a window. Escape exits. The headless runner can also create a project with `game_project create DIR`. It builds with `-DENGINE_BUILD_GRAPHICS=OFF` on Linux and macOS. The player builds with `-DENGINE_BUILD_TOOLS=OFF`. For a screenshot, append `--preview path.png` to the editor or player command and choose a new filename.
+
+To move a game outside the build tree, [export a macOS game](PACKAGING.md). Export compiles the saved project surface shader. An ordinary `player PROJECT` launch uses the built-in shader.
 
 ## Game-specific tools
 

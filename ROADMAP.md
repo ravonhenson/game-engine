@@ -213,16 +213,20 @@ The [scene editor](docs/EDITOR.md) uses a project folder, a versioned start scen
 
 **Further authoring tools**
 
+The [parallel work plan](docs/PARALLEL_WORK.md) records how the editor, export, physics and animation changes were split and tested together.
+
 - [x] Add [parent and child transforms](docs/EDITOR.md#assemble-objects), configurable snapping and triangle picking for imported meshes. Verify the [hierarchy](tests/hierarchy.cpp), [ray hits](tests/picking.cpp) and [desktop controls](tests/editor.cpp).
 - [x] [Create, copy and switch scenes](docs/EDITOR.md#work-with-scenes) within one project and choose its startup scene. Verify [file handling](tests/scenes.cpp) and [editor interactions](tests/editor.cpp).
-- [ ] Reload shaders with diagnostics and retain the last working pipeline if compilation fails.
-- [ ] Package a standalone game with its assets and shaders for use outside the build tree.
+- [x] [Hot reload the project surface shader](docs/EDITOR.md#edit-a-surface-shader-during-play) and its includes. Report compile errors and keep the last working pipeline.
+- [x] [Export a macOS game](docs/PACKAGING.md) with its game module, scenes, assets and compiled shaders. Verify it can move outside the build tree on a Mac with the Vulkan runtime.
 
 ### 11. Character systems
 
-- [ ] Build a fixed-step character controller with terrain contact, slopes, steps and obstacle collision. Test movement without a renderer.
+- [x] Build a [fixed-step character controller](docs/CHARACTER.md) with ground contact, slopes, steps and obstacle collision. [Test movement](tests/physics.cpp) without a renderer.
+- [x] [Blend idle, walk and run clips](docs/ANIMATION.md) using resolved movement speed. [Verify](tests/character_motion.cpp) that the pose returns to idle when a wall blocks movement.
+- [ ] Use the edited terrain heightmap for collision and verify contact across sculpted slopes.
 - [ ] Spawn a controllable character at an authored starting spot. Add a third-person camera with obstruction handling.
-- [ ] Blend idle, walk and run clips using movement state. Keep visual poses independent of simulation collision.
+- [ ] Bind the character to the game rig and add a production run clip. Keep the visual pose independent of simulation collision.
 
 **Exit check** — Walk an animated character across edited terrain, climb a valid slope, stop at a wall and return to editing with the map intact.
 

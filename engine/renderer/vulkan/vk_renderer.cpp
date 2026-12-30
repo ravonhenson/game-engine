@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <thread>
 
 #include "vulkan/check.h"
@@ -92,6 +93,7 @@ VkResult VulkanState::rebuild() {
 bool VulkanState::releaseAssets() {
     if (context.wait(stats.submitted) != VK_SUCCESS || !assets.release()) return false;
     graph.clear();
+    motion = {};
     for (auto& slot : frames) {
         slot.data.targets = {};
         slot.data.resetStaging();
@@ -119,9 +121,9 @@ VkResult VulkanState::drainProfiles(std::vector<engine::profile::Frame>& complet
 VkResult VulkanState::drawFrame(const engine::Camera& camera, std::span<const engine::Draw> draws,
                                 engine::PointLight light, const engine::Lighting& lighting,
                                 const char* capture, const engine::InstanceScene& population,
-                                engine::HdrImage* hdr) {
+                                engine::HdrImage* hdr, engine::TemporalImage* temporal) {
     if (terminal_ != VK_SUCCESS) return terminal_;
-    auto result = render(camera, draws, light, lighting, capture, population, hdr);
+    auto result = render(camera, draws, light, lighting, capture, population, hdr, temporal);
     profiler.finish();
     if (result == VK_ERROR_DEVICE_LOST || result == VK_ERROR_SURFACE_LOST_KHR) terminal_ = result;
     return result;
@@ -130,7 +132,7 @@ VkResult VulkanState::drawFrame(const engine::Camera& camera, std::span<const en
 VkResult VulkanState::render(const engine::Camera& camera, std::span<const engine::Draw> draws,
                              engine::PointLight light, const engine::Lighting& lighting,
                              const char* capture, const engine::InstanceScene& population,
-                             engine::HdrImage* hdr) {
+                             engine::HdrImage* hdr, engine::TemporalImage* temporal) {
     auto& frame       = stats.frame;
     frame             = {};
     const bool timing = profiler.enabled();
@@ -138,23 +140,40 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
     int width, height;
     platform::framebuffer_size(context.window, width, height);
     if (width <= 0 || height <= 0) {
-        if (capture || hdr) return VK_ERROR_OUT_OF_DATE_KHR;
+        if (capture || hdr || temporal) return VK_ERROR_OUT_OF_DATE_KHR;
         std::this_thread::sleep_for(std::chrono::milliseconds(30));
         return VK_SUCCESS;
     }
     if (target.stale || width != int(target.extent.width) || height != int(target.extent.height))
         VK_TRY(rebuild());
 
-    gpu::Buffer readback, linear;
+    const bool taa = scene_ && lighting.antialiasing && lighting.temporal_aa;
+    if (temporal && !taa) return VK_ERROR_FEATURE_NOT_PRESENT;
+    const auto scale = [&](uint32_t n) {
+        return std::max(1u, uint32_t(std::round(n * lighting.render_scale)));
+    };
+    const VkExtent2D renderSize{scale(target.extent.width), scale(target.extent.height)};
+    const VkDeviceSize internalBytes = VkDeviceSize(renderSize.width) * renderSize.height * 8;
+    gpu::Buffer readback, linear, diagnostics;
+    if (temporal) {
+        VK_TRY(resources.makeReadback(
+            diagnostics,
+            internalBytes + VkDeviceSize(target.extent.width) * target.extent.height * 8));
+    }
     if (hdr) {
         if (!scene_) return VK_ERROR_FEATURE_NOT_PRESENT;
-        VK_TRY(resources.makeReadback(
-            linear, VkDeviceSize(target.extent.width) * target.extent.height * 8));
+        VK_TRY(resources.makeReadback(linear, internalBytes));
     }
     if (capture) {
         if (!target.canCapture) return VK_ERROR_FEATURE_NOT_PRESENT;
         VK_TRY(resources.makeReadback(
             readback, VkDeviceSize(target.extent.width) * target.extent.height * 4));
+    }
+    if (scene_) {
+        // Assemble CPU history while the GPU may still own the next writable slot.
+        engine::profile::Scope timer(timing, frame.instances_ms);
+        VK_TRY(motion.prepare(resources, camera, lighting, target.extent, renderSize, draws,
+                              population, graph.temporalPrevious(lighting.effect)));
     }
     // Slot selection follows successful submissions, independent of swapchain image order.
     const uint32_t slot                         = nextSlot();
@@ -171,7 +190,8 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
         engine::profile::Scope timer(timing, frame.acquire_ms);
         acquired = target.acquire(device, slot, imageIndex);
     }
-    if (acquired == VK_ERROR_OUT_OF_DATE_KHR) return capture || hdr ? acquired : rebuild();
+    if (acquired == VK_ERROR_OUT_OF_DATE_KHR)
+        return capture || hdr || temporal ? acquired : rebuild();
     if (acquired != VK_SUBOPTIMAL_KHR) VK_TRY(acquired);
 
     if (timing) {
@@ -186,7 +206,10 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
     if (scene_) {
         const float aspect = float(target.extent.width) / target.extent.height;
         engine::profile::Scope timer(timing, frame.instances_ms);
-        VK_TRY(instances.prepare(resources, population, camera, aspect, lighting.shadow_passes()));
+        const float guard = taa ? 1.f + 1.f / std::min(renderSize.width, renderSize.height) : 1.f;
+        VK_TRY(instances.prepare(resources, population, camera, aspect, lighting.shadow_passes(),
+                                 guard));
+        if (taa) VK_TRY(instances.prepareMotion(resources, motion.words));
     }
     {
         engine::profile::Scope timer(timing, frame.record_ms);
@@ -196,7 +219,7 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
                 return draw.material.alpha.mode == engine::AlphaMode::blend ||
                        pipelines.standardCoverage(draw, lighting);
             };
-            const bool known = (lighting.points.empty() && lighting.spots.empty() &&
+            const bool known = (!taa && lighting.points.empty() && lighting.spots.empty() &&
                                 lighting.light_mode == engine::LightMode::automatic) ||
                                (pipelines.effects.size() == 1 &&
                                 pipelines.effects.front().program.surface.empty()) ||
@@ -205,16 +228,17 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
                                  std::ranges::all_of(population.models, [&](const auto& m) {
                                      return standard(m.near_mesh) && standard(m.far_mesh);
                                  })));
-            VK_TRY(clusters.prepare(resources, target.extent, camera, lighting, known,
+            VK_TRY(clusters.prepare(resources, renderSize, camera, lighting, known,
                                     profiler.timesPasses()));
         }
         VK_TRY(graph.prepare(resources, data, instances, target, slot, imageIndex, readback, linear,
-                             clusters, lighting, scene_, history));
+                             diagnostics, clusters, motion.uniforms, lighting, scene_, history));
         VK_TRY(profiler.preparePasses(device, slot, graph.steps().size()));
         if (scene_) {
             const float aspect = float(target.extent.width) / target.extent.height;
             VK_TRY(resources.updateCamera(data.camera, camera, aspect, light, lighting,
-                                          data.targets.previous != nullptr, clusters.uniforms));
+                                          data.targets.previous != nullptr, clusters.uniforms,
+                                          motion.uniforms));
             clusters.bind(resources, data, clusterPipelines, slot);
         }
     }
@@ -233,7 +257,7 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
         gpu::Passes passes{
             commands.graphics, target,   pipelines, resources, data,   instances, clusterPipelines,
             clusters,          profiler, lighting,  camera,    scene_, overlay};
-        passes.record(graph, imageIndex, draws, readback.handle, linear.handle);
+        passes.record(graph, imageIndex, draws, readback.handle, linear.handle, diagnostics.handle);
         profiler.end(commands.graphics);
         VK_TRY(vkEndCommandBuffer(commands.graphics));
         if (timing) instances.setDrawCount(passes.drawCount);
@@ -250,6 +274,7 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
     const auto priorBytes = resources.uploads.bytes;
     resources.submitted(submission);
     graph.submitted(submission, slot);
+    if (scene_) motion.submitted(submission);
     profiler.submitted(submission, resources.uploads.bytes - priorBytes);
 
     VkResult presented;
@@ -259,16 +284,26 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
     }
     profiler.presented();
     bool saved = true;
-    if (capture || hdr) VK_TRY(context.wait(submission));
+    if (capture || hdr || temporal) VK_TRY(context.wait(submission));
+    auto decode = [](engine::HdrImage& out, VkExtent2D extent, const uint16_t* data) {
+        out.width  = extent.width;
+        out.height = extent.height;
+        out.rgba.resize(size_t(extent.width) * extent.height * 4);
+        std::transform(data, data + out.rgba.size(), out.rgba.begin(), fromHalf);
+    };
     if (hdr) {
-        hdr->width  = target.extent.width;
-        hdr->height = target.extent.height;
-        hdr->rgba.resize(size_t(hdr->width) * hdr->height * 4);
         void* mapped = nullptr;
         VK_TRY(vkMapMemory(device, linear.memory, 0, VK_WHOLE_SIZE, 0, &mapped));
-        const auto* data16 = static_cast<const uint16_t*>(mapped);
-        std::transform(data16, data16 + hdr->rgba.size(), hdr->rgba.begin(), fromHalf);
+        decode(*hdr, renderSize, static_cast<const uint16_t*>(mapped));
         vkUnmapMemory(device, linear.memory);
+    }
+    if (temporal) {
+        void* mapped = nullptr;
+        VK_TRY(vkMapMemory(device, diagnostics.memory, 0, VK_WHOLE_SIZE, 0, &mapped));
+        const auto* data = static_cast<const uint16_t*>(mapped);
+        decode(temporal->motion, renderSize, data);
+        decode(temporal->result, target.extent, data + temporal->motion.rgba.size());
+        vkUnmapMemory(device, diagnostics.memory);
     }
     if (capture) {
         void* pixels = nullptr;

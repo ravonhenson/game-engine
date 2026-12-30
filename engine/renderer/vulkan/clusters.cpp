@@ -147,10 +147,13 @@ VkResult ClusterFrame::prepare(Resources& r, VkExtent2D size, const engine::Came
     VK_TRY(upload(r, lighting));
     stats_.lights = uint32_t(lighting.points.size() + lighting.spots.size());
     using enum engine::LightMode;
-    // Preserve the single forward pass for scenes with little to cull.
-    if (lighting.light_mode == single_pass ||
-        (lighting.light_mode == automatic && stats_.lights - stats_.unbounded < 32))
+    if (lighting.light_mode == single_pass) return VK_SUCCESS;
+    // Temporal AA can produce depth alongside velocity for standard coverage,
+    // including frames which do not need any local light assignment.
+    if (lighting.light_mode == automatic && stats_.lights - stats_.unbounded < 32) {
+        reuseDepth = standardCoverage && lighting.antialiasing && lighting.temporal_aa;
         return VK_SUCCESS;
+    }
     reuseDepth = standardCoverage;
     if (lighting.light_mode == all) return VK_SUCCESS;
 

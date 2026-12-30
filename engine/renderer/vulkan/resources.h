@@ -54,11 +54,14 @@ struct Mesh {
     VkDeviceSize indexOffset{};
     std::vector<std::byte> pending;
     bool generated = false;
-    uint32_t count{}, maxJoint{};
+    uint32_t count{}, vertexCount{}, maxJoint{};
+    uint64_t revision{};
     engine::Vec3 center{}, extent{};
 };
-constexpr VkFormat hdrFormat  = VK_FORMAT_R16G16B16A16_SFLOAT;
-constexpr uint32_t shadowSize = 2048;
+constexpr VkFormat confidenceFormat = VK_FORMAT_R8_UNORM;
+constexpr VkFormat metadataFormat   = VK_FORMAT_R32G32_UINT;
+constexpr VkFormat hdrFormat        = VK_FORMAT_R16G16B16A16_SFLOAT;
+constexpr uint32_t shadowSize       = 2048;
 struct Texture {
     VkDescriptorSet set{};
     bool hasNormal{}, normalXY{};
@@ -82,19 +85,37 @@ struct Batch {
 // Views into the graph pool remain valid until resize or a scene boundary.
 struct FrameTargets {
     const Image *prepass{}, *depth{}, *hdr{}, *resolved{}, *shadow{}, *previous{};
+    const Image *motion{}, *tags{}, *previousColor{}, *previousMetadata{}, *filtered{}, *metadata{};
+    const Image* confidence{};
     bool operator==(const FrameTargets&) const = default;
 };
 struct ClusterUniforms {
     uint32_t grid[4]{}, storage[4]{};
     float depth[4]{};
 };
+struct TemporalUniforms {
+    // Shared with shaders/frame.glsl.
+    enum Flag : uint32_t {
+        hasHistory        = 1u,
+        antialiasing      = 2u,
+        reactiveSky       = 4u,
+        resolveConfidence = 8u,
+        transparentLayers = 16u,
+    };
+    bool has(Flag bit) const { return (frame[3] & bit) != 0; }
+    void set(Flag bit) { frame[3] |= bit; }
+    engine::Mat4 previousViewProjection{};
+    float jitter[4]{};    // jitter in render pixels, render width/height
+    uint32_t frame[4]{};  // output width/height, debug view, flags
+};
+using MotionWord = std::array<uint32_t, 4>;
 // Everything writable by the host or renderer for a specific frame slot.
 struct FrameResources {
     Buffer camera, staging;
     VkDeviceSize stagingCapacity{};
     bool transientStaging{};
     FrameTargets targets;
-    VkDescriptorSet frameSet{};
+    VkDescriptorSet frameSet{}, confidenceSet{};
     void resetStaging() {
         staging.reset();
         stagingCapacity  = 0;
@@ -151,7 +172,8 @@ struct Resources {
     VkResult bindTexture(const ImageSlots& slots);
     VkResult updateCamera(Buffer& camera, const engine::Camera& eye, float aspect,
                           engine::PointLight light, const engine::Lighting& lighting,
-                          bool historyValid, const ClusterUniforms& clusters);
+                          bool historyValid, const ClusterUniforms& clusters,
+                          const TemporalUniforms& temporal);
     const Mesh& mesh(engine::Mesh handle) const { return *meshes[handle.id - 1]; }
     VkResult makeStream(Buffer& buffer, VkDeviceSize bytes, VkBufferUsageFlags extra) {
         return makeBuffer(buffer, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | extra, true);

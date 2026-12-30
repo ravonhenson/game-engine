@@ -297,5 +297,7 @@ void main() {
         float shade=(1.-visibility(n,l))*(1.-smoothstep(72.,100.,dist));
         lit*=mix(vec3(1.),vec3(.37,.53,.74),shade);
     }
-    pixel=vec4(lit,1.);
+    // Moving highlights and foam have no stable surface velocity.
+    float trust=frameFlag(temporalResolveConfidence) && texCoord.x>500. ? mix(.38,1.,smoothstep(40.,4000.,dist)) : 1.;
+    pixel=vec4(lit,trust);
 }

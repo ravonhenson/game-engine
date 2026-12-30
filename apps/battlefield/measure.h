@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <string_view>
 
+#include "../../tools/aa_options.h"
 #include "engine/engine.h"
 #include "infantry.h"
 
@@ -14,6 +15,7 @@ struct Workload {
     std::string_view mode = "instanced", camera, scene = "dusk";
     unsigned warmup = 20, frames = 120, fps = 120;
     double start = 0;
+    render_tools::AntiAliasing aa;
 
     bool dusk() const { return scene == "dusk"; }
 };
@@ -97,17 +99,21 @@ void measure(engine::Engine& app, const Recording& recording, const Workload& ru
     const auto& mem  = stats.device_memory;
     std::cout
         << std::format(
-               R"({{"event":"run","mode":"{}","camera":"{}","scene":"{}","build":"{}","compiler":"{}","width":{},"height":{},"players":{},"seed":{},"ticks":{},"checksum":"{:016x}","start":{},"fps":{},"warmup":{},"frames":{},"snapshot_bytes":{},"device_bytes":{},"instance_bytes":{},"loop_allocations":{},"frames_in_flight":{},"timestamp_bits":{},"period_ns":{}}})",
+               R"({{"event":"run","mode":"{}","camera":"{}","scene":"{}","build":"{}","compiler":"{}","width":{},"height":{},"players":{},"seed":{},"ticks":{},"checksum":"{:016x}","start":{},"fps":{},"warmup":{},"frames":{},"snapshot_bytes":{},"device_bytes":{},"instance_bytes":{},"loop_allocations":{},"frames_in_flight":{},"timestamp_bits":{},"period_ns":{},"aa":"{}","scale":{}}})",
                run.mode, run.camera, run.scene, BUILD_CONFIG, BUILD_COMPILER, stats.width,
                stats.height, recording.players(), recording.seed(), recording.ticks(),
                recording.checksum(), run.start, run.fps, run.warmup, run.frames, recording.bytes(),
                mem.bytes, samples.front().frame.previous_instances->buffer_bytes,
                mem.count - allocated, stats.frames_in_flight, stats.timestamp_bits,
-               stats.timestamp_period_ns)
+               stats.timestamp_period_ns, run.aa.name(), run.aa.scale)
         << '\n';
     // Keep reference work out of all timed frames and avoid changing the caller's scene.
+    const auto graph = app.inspect_graph();
+    const float guard =
+        run.aa.temporal() ? 1.f + 1.f / std::min(graph.render_width, graph.render_height) : 1.f;
     const Frustum frustum(view_projection(camera.position, camera.yaw, camera.pitch,
-                                          float(stats.width) / stats.height));
+                                          float(stats.width) / stats.height, camera.nearest,
+                                          camera.farthest, camera.focal_length / guard));
     std::vector<Instance> reference(recording.players());
     scene.instances = reference;
     for (unsigned i = 0; i < samples.size(); ++i) {

@@ -9,7 +9,7 @@ Run these from the repository root in PowerShell. The three scenes and six mater
 .\build\win\render_bench.exe helmet
 ```
 
-Right-drag to look around, use WASD to move and Q/E to go down or up. Hold Shift for speed. C cycles the asset's cameras, R resets the current view, L compares clustered and all-lights shading, and Esc exits. Sponza has six cameras. The Bistro scenes each have one.
+Right-drag to look around, use WASD to move and Q/E to go down or up. Hold Shift for speed. C cycles the asset's cameras, R resets the current view, L compares clustered and all-lights shading, T switches between spatial and temporal AA, V cycles the [temporal diagnostics](#temporal-rendering-measurements) and Esc exits. Sponza has six cameras. The Bistro scenes each have one.
 
 ## Compare builds
 
@@ -28,13 +28,120 @@ Use a fresh PNG filename. The default drawable is 1280×720. Use `--size 1920x10
 
 The [runner](../tools/render_bench.cpp) freezes the view, submits 30 warmup frames and reports nearest-rank percentiles from 120 Vulkan GPU timestamps. It matches completed timestamps to their submission IDs, then drains any outstanding results after the measured loop. Any PNG readback happens after the timed frames. CPU model loading, first-frame recording and the first GPU submission with transfers are reported separately. The GPU interval can include device-side waits and overlap with another submission. The host presentation call is timed separately. Use the same GPU, driver, build configuration, camera, resolution and switches for comparisons.
 
-Each timing run also reports CPU command recording for the same 120 frames. That work excludes model loading, waiting to reuse a frame slot, acquiring the swapchain image, queue submission and presentation. CPU and GPU percentiles do not add up to a frame rate.
+Each timing run also reports CPU preparation and command recording for the same 120 frames. That work excludes model loading, waiting to reuse a frame slot, acquiring the swapchain image, queue submission and presentation. CPU and GPU percentiles do not add up to a frame rate.
 
 - `--frames-in-flight 1` serializes frame slot reuse. The default is `--frames-in-flight 2`. Both use timeline synchronization. A timestamp taken before event polling and another when the presentation call returns measure application latency. Frame intervals measure the time between successive returns from rendering.
 - `--no-validation` omits the application's request for the Khronos API validation layer and debug messenger for this launch. Use it for performance measurements. Keep the default for correctness checks. Always compare runs with the same validation setting.
 - `--no-shadow-culling` restores all eligible caster draws to every tile, preserving lighting, filtering and shadow resolution. `--no-shadows` disables shadow rendering and sampling.
 - `--profile-shadows` implies `--benchmark`. It adds GPU timestamps before the first tile and after each tile, and reports the submitted geometry, including the alpha-masked subset. The total comes from the outermost timestamps on each frame. It excludes shadow lookups in the main lighting pass. The per-tile readings are intervals between completion markers, so GPU overlap can affect attribution. Use ordinary `--benchmark` for whole-frame comparisons.
 - `--profile-graph` implies `--benchmark`. It reports the first upload, timing before the first pass, per-pass GPU and CPU times, generated barrier counts, removed passes, resource lifetimes and physical attachment memory. Choose one of the two detailed profiling modes per run.
+
+## Temporal rendering measurements
+
+On Windows, start a moving view or the replay from the repository root.
+
+```powershell
+.\build\win\render_bench.exe sponza --lights 256 --animate-lights --aa temporal --no-validation
+.\build\win\render_bench.exe bistro --taa-view rejection
+.\build\win\globe.exe --aa temporal --no-validation
+.\build\win\battlefield.exe --players 8192 --ticks 240 --seed 2026 --time 2 --fps 120 --scene dusk --camera breach --mode occlusion --aa temporal
+```
+
+- `--aa temporal` enables jitter, reprojection and history rejection. `--aa spatial` uses the original single-frame filter. `--aa off` and `--no-aa` disable both. `--scale 0.75` renders at three quarters of each output dimension and presents at native resolution. The supported range is 0.5 to 1.
+- `--taa-view motion` shows displacement from the last accepted submission. `rejection` shows where the filter uses current samples alone. `weight` shows how much history survives clipping. `color` is the normal display. See the [diagnostic key](../engine/renderer/README.md#inspecting-reprojection).
+- Interactive `render_bench`, `globe` and offline `battlefield` replay start in temporal mode. In the benchmark viewer and globe press **T** to compare spatial and temporal AA and **V** to cycle the four views. The offline replay keeps its shading shortcuts. The engine API, ordinary timing runs, previews and single captures keep spatial AA by default. A diagnostic view enables temporal AA unless a conflicting mode is specified.
+- `--motion-study NEW_DIR` uses temporal AA by default. It saves 17 PNGs over 109 submissions with a repeatable camera and reports average motion in output pixels and the fraction of rejected history. These readbacks force waits. Keep them separate from timings and choose a fresh directory for each run.
+
+### Repeat the image comparison
+
+```powershell
+$run = ".\build\benchmarks\temporal\$(Get-Date -Format yyyyMMdd-HHmmss)"
+foreach ($aa in 'spatial','temporal') {
+    .\build\win\render_bench.exe bistro --aa $aa --motion-study "$run\bistro-$aa"
+    .\build\win\render_bench.exe sponza --lights 64 --aa $aa --motion-study "$run\sponza-$aa"
+}
+.\build\win\render_bench.exe sponza --lights 64 --taa-view motion --motion-study "$run\motion"
+.\build\win\render_bench.exe sponza --lights 64 --taa-view rejection --motion-study "$run\rejection"
+ctest --test-dir build\win -R 'temporal_' -V
+```
+
+The camera holds still through frame 31. Frames 32–79 turn by about a quarter pixel per frame at the center. Frames 80–91 turn by 0.04 radians per frame. At frame 92 the camera cuts back to the start and calls `reset_history()`. Frames 93–108 hold still again. Use the window grilles, Bistro sign brackets and Sponza arch edges to judge shimmer and detail. Watch the newly exposed edges after the fast turn and the first image after the cut. Adding `--animate-lights` also moves the lights in fixed increments of 1/60 second.
+
+Stage 4 measurements used the Windows Release working tree based on `006d6da`, MSVC 19.44, an RTX 4070 SUPER and NVIDIA 596.49. The scene comparisons use view 1 at 1280×720, full render scale, regular shadows, Bistro's original lights and 64 stationary local lights in Sponza. The [coverage test](../tests/temporal_quality.cpp) provides a separate reference with known geometry.
+
+| 320×200 slanted fence | RMS coverage error | RMS change in error | Contrast / reference |
+| --- | ---: | ---: | ---: |
+| Static, spatial | 0.1043 | 0 | 0.988 |
+| Static, temporal | 0.0456 | 0.0137 | 0.987 |
+| Pan, spatial | 0.1043 | 0.1399 | 0.988 |
+| Pan, temporal | 0.0865 | 0.0872 | 0.916 |
+
+Slats are 1.15 pixels wide with a 4.75-pixel pitch and a slope of 0.38. The reference integrates the horizontal intersection at 16 vertical midpoints per pixel. The test decodes captured sRGB into linear display values and excludes the outer border. After 16 warmup frames it measures eight static frames and 16 frames moving 0.25 pixels at a time. The second metric compares consecutive signed errors to remove the expected change in coverage. Contrast is RMS around the reference mean divided by the same measure on the reference. Temporal filtering reduced moving coverage error by 17% and changes in that error by 38%. Jitter still introduces some variation with a stationary camera.
+
+| Scene | AA | Static change | Pan change | Pan variation | Pan edge contrast |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Sponza | Spatial | 0 | 4.586 | 3.100 | 5.392 |
+| Sponza | Temporal | 1.436 | 3.890 | 2.090 | 4.940 |
+| Bistro | Spatial | 0 | 7.038 | 5.104 | 5.132 |
+| Bistro | Temporal | 1.736 | 5.493 | 3.111 | 4.543 |
+
+For these scenes the units are 8-bit luma values, weighted 0.2126 R + 0.7152 G + 0.0722 B on the PNG channels. Change is the RMS interframe difference at 23–24 or 37–38. Variation averages the two RMS differences of the middle frame from its two neighbors' mean using frames 37–40. Edge contrast uses absolute horizontal and vertical neighbor differences at frame 38, summed over pixels with both neighbors and divided by twice the pixel count. Real movement also contributes to these image differences. The variation fell by 33% in Sponza and 39% in Bistro, retaining 92% and 89% of the respective spatial edge contrast.
+
+Sponza rejected 1.22% of history on frame 38 and 6.09% on frame 80. Bistro rejected 0.33% and 5.51%. Both rejected 100% on the cut. Frame 92 matched the spatial capture byte for byte in each scene. All 34 temporal PNGs matched between two slots without validation and one slot with synchronization validation. All 15 default spatial previews also matched the Stage 2 controls.
+
+The [reprojection test](../tests/temporal_rendering.cpp) measures velocities after shuffling the actor, model and joint-palette tables through five submission modes. It verifies the actual color uncovered by a moving foreground, self-occlusion, LOD changes, explicit teleports, procedural vertex positions, independent transparency, a moving camera, custom HDR history, changing internal resolution and retry after failed submission. It also compares clustered, all-lights and single-pass HDR at all eight jitter positions with 96 local lights at 0.615 render scale. [Transient storage checks](../tests/graph_storage.cpp) keep a fixed-size depth image alive as other attachments change size.
+
+### Frame cost
+
+```powershell
+foreach ($aa in 'spatial','temporal') {
+    .\build\win\render_bench.exe bistro --aa $aa --benchmark --frames-in-flight 2 --no-validation
+    .\build\win\render_bench.exe sponza --lights 256 --animate-lights --aa $aa --benchmark --frames-in-flight 2 --no-validation
+    .\build\win\battlefield.exe --players 8192 --ticks 240 --seed 2026 --time 2 --fps 120 --scene dusk --camera breach --mode occlusion --benchmark --frames 180 --warmup 24 --frames-in-flight 2 --no-validation --aa $aa
+    .\build\win\globe.exe --zoom-bench --gpu-timing --frames-in-flight 2 --no-validation --aa $aa
+}
+```
+
+Each pair ran three times, reversing the order on the second pair. These are medians of per-launch percentiles in milliseconds, with the maximum across all launches in the last column. Validation was disabled. Both fixed scenes used 30 warmup and 120 measured frames. Sponza's timing run used **256 animated lights**. The 800×450 battlefield replay used 24 warmup and 180 measured frames, with samples 1/120 second apart.
+
+| Scene | AA | GPU p50 | GPU p95 | GPU p99 | CPU prep p50 | CPU record p50 | Frame p50 | Frame p95 | Frame p99 | Worst frame |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Bistro | Spatial | 1.994 | 4.112 | 4.132 | 0.001 | 1.201 | 13.30 | 13.66 | 13.90 | 15.59 |
+| Bistro | Temporal | 2.682 | 5.062 | 5.078 | 0.057 | 1.438 | 13.32 | 13.71 | 13.96 | 15.88 |
+| Sponza | Spatial | 4.458 | 4.928 | 4.941 | 0.001 | 0.424 | 13.34 | 13.80 | 13.96 | 15.55 |
+| Sponza | Temporal | 4.639 | 5.130 | 5.147 | 0.018 | 0.441 | 13.34 | 13.77 | 13.92 | 15.54 |
+| Battlefield | Spatial | 0.737 | 2.083 | 2.193 | 0.061 | 0.062 | 13.34 | 13.66 | 15.86 | 27.48 |
+| Battlefield | Temporal | 1.310 | 2.289 | 2.393 | 0.278 | 0.072 | 13.34 | 13.55 | 13.96 | 14.46 |
+
+The fixed views measure time between successive render returns. Battlefield measures from poll through render return. One spatial battlefield launch had a median of 2.15 ms and a maximum of 27.48 ms. Presentation pacing varied. The CPU preparation timer includes motion records, completed profiling data and instance setup. The extra live Vulkan buffer and image allocations with temporal AA were 60.3 MiB in Bistro, 61.9 MiB in Sponza and 26.0 MiB in Battlefield. This excludes driver internals and the swapchain. The replay's visible and detailed instance counts agreed with the CPU reference on all 1,080 measured frames. The renderer made zero additional Vulkan memory allocations during the measured loops.
+
+### Pass costs and render scale
+
+Replace `--benchmark` with `--profile-graph` in the fixed views. These are separate single-launch GPU medians in milliseconds, with pass markers and counters enabled. A dash indicates an absent pass. Presentation here is the fullscreen temporal presentation shader.
+
+| Scene | AA | Scale | Depth | Depth and motion | Scene pass | Spatial AA | Temporal AA | Presentation | GPU total |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Bistro | Spatial | 1 | — | — | 1.000 | 0.027 | — | — | 1.994 |
+| Bistro | Temporal | 1 | — | 0.809 | 0.814 | — | 0.070 | 0.009 | 2.686 |
+| Bistro | Temporal | 0.75 | — | 0.788 | 0.781 | — | 0.070 | 0.009 | 2.627 |
+| Sponza | Spatial | 1 | 0.895 | — | 1.497 | 0.043 | — | — | 4.462 |
+| Sponza | Temporal | 1 | — | 0.937 | 1.451 | — | 0.100 | 0.011 | 4.600 |
+| Sponza | Temporal | 0.75 | — | 1.129 | 1.301 | — | 0.104 | 0.012 | 4.835 |
+
+Sponza already needed camera depth for the light grid. Writing velocity in the same pass added little cost there. Bistro had no camera prepass with spatial AA and took a larger hit. At 0.75 scale the internal size was 960×540. The output history, temporal shader and 2048×2048 shadow atlas stayed at their original dimensions. The lower scale saved memory but gave no consistent improvement in total time. The table omits other work including shadows, lighting, transparency and resolve. Pass percentiles do not sum to a total.
+
+### Zoom route with temporal AA
+
+The 1280×800 globe route used seed 37 and 510 samples after 30 warmup frames per launch. All six ordinary GPU-timed runs reached 5.47 m with no stalled descent frames or frame intervals over 33 ms.
+
+| AA | Frame p50 | p95 | p99 | Worst frame | GPU p50 | Peak renderer allocations |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Spatial | 13.34 ms | 14.00 ms | 14.63 ms | 16.70 ms | 4.93 ms | 479.2 MiB |
+| Temporal | 13.33 ms | 14.02 ms | 14.43 ms | 15.10 ms | 4.93 ms | 543.3 MiB |
+
+A separate temporal run with `--profile-graph` reached 25.86 ms on its worst frame. The longest GPU interval was 25.18 ms, including 23.36 ms after uploads and before the first pass. This instrumented run had different pacing. The measurements cannot rule out the earlier [intermittent slot waits and terrain streaming spikes](#pass-timing-and-image-storage). A further temporal zoom at 0.75 scale with synchronization validation completed without a reported validation issue.
+
+The captures and logs stay local under `build/benchmarks/temporal/`. Use `ordinary-*` and `army_perf_final*` for timing, `*_final.log` for pass profiles, `zoom_*` for streaming and `*_quality4`, `*_spatial` and `*_one4` for the image studies. These results describe one Windows system. Check image quality and cost again on other hardware.
 
 ## Clustered forward measurements
 
@@ -52,7 +159,7 @@ ctest --test-dir build\win -R "cluster_|graph_history|material_pixels|project_ma
 - **L** toggles clustered and all-lights shading during flight. The generated lights stay anchored to the selected asset camera as you move. Use a fixed camera and stationary lights to compare images.
 - `--lights N` replaces authored local lights with a deterministic [test distribution](../tools/bench_lights.h). Every fourth source is a spotlight. Positions follow repeatable sequences distributed through the view. `--overlap` gathers the lights near the center and expands their ranges. `--animate-lights` moves sources and rotates beams with elapsed time in flight or a fixed 1/60 second step in a benchmark. Without `--lights`, a model supplied by file path uses its own active point lights and spotlights unless `--studio` is set.
 - `--light-mode auto` is the default. It uses clustered shading from 32 finite local lights. `clustered` forces GPU assignment. `all` evaluates every light with the same built-in depth prepass. `single` evaluates every light in a single depth-writing scene pass. See [depth and overflow behavior](../engine/renderer/README.md#clustered-forward-rendering).
-- `--compare-lights` renders a clustered and an all-lights frame with identical inputs. It reads the RGBA16F targets before tone mapping, spatial AA or UI and fails for nonfinite values or absolute error above **0.001 in any channel**. Without timing it runs just the comparison unless a PNG was also requested. With timing the pair follows the measured samples, using the final light positions. With a preview the comparison follows the PNG. The comparison does not contribute to timing.
+- `--compare-lights` renders a clustered and an all-lights frame with identical inputs. It reads the RGBA16F targets before tone mapping, AA or UI and fails for nonfinite values or absolute error above **0.001 in any channel**. Without timing it runs just the comparison unless a PNG was also requested. With timing the pair follows the measured samples, using the final light positions. With a preview the comparison follows the PNG. The comparison does not contribute to timing. The comparison pair uses the same unjittered projection even after a temporal timing run.
 - `--profile-graph` measures the prepass, reduction, assignment, counter copy and scene separately. The scene includes geometry, materials, lighting and transparency. Counts arrive with their completed submission. Use ordinary `--benchmark` to omit the diagnostic copy and extra pass markers.
 
 ### Results with 1,024 lights

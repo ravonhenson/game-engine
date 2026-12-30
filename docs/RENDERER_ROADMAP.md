@@ -2,11 +2,12 @@
 
 This is the plan for the shared renderer. Each stage has an observable result and a way to check it. Use the [benchmark scenes](RENDER_BENCHMARKS.md), the globe's streaming route and the animated battlefield as different workloads. Keep one working comparison path while introducing each change.
 
-**Status** — Stages 1 through 3 are implemented. Stage 3 is ready for review. Temporal rendering and anti-aliasing come next. Stages 4 through 6 remain planned.
+**Status** — Stages 1 through 4 are implemented. Stage 4 is ready for review. GPU-driven geometry and the reference path tracer remain planned.
 
 - Stage 1 has [scheduling measurements](RENDER_BENCHMARKS.md#frame-scheduling-comparison), [frame lifecycle notes](../engine/renderer/README.md#frame-lifecycle), an [animation comparison](../tests/frame_slots.cpp) and [recovery tests](../tests/frame_recovery.mm).
 - Stage 2 has [graph measurements](RENDER_BENCHMARKS.md#render-graph-measurements), [resource and history rules](../engine/renderer/README.md#render-graph) and [scene ID conventions](../engine/renderer/README.md#scene-identities).
 - Stage 3 has [clustered lighting measurements](RENDER_BENCHMARKS.md#clustered-forward-measurements), [shader and depth rules](../engine/renderer/README.md#clustered-forward-rendering) and [linear image checks](../tests/cluster_lights.cpp).
+- Stage 4 includes [motion and history rules](../engine/renderer/README.md#temporal-anti-aliasing), [reprojection tests](../tests/temporal_rendering.cpp), [coverage tests](../tests/temporal_quality.cpp) and [moving comparisons](RENDER_BENCHMARKS.md#temporal-rendering-measurements).
 
 ## 1. Frame scheduling and synchronization
 
@@ -27,7 +28,7 @@ Define stable object, geometry, material and light identities here. They must su
 
 **Review** — Run today's passes through the graph with matching output. Check unused-pass elimination, dependency errors, resizing, history validity and peak memory. An animated test must read the last successfully rendered frame.
 
-**Implementation** — The [compiler](../engine/renderer/render_graph.cpp) validates dependencies, prunes unused work, assigns transient images and generates transitions. The [Vulkan implementation](../engine/renderer/vulkan/frame_graph.cpp) caches the plans, prepares per-slot bindings and tracks history by successful queue submission. History is an opt-in resolve input. Temporal filtering belongs to Stage 4.
+**Implementation** — The [compiler](../engine/renderer/render_graph.cpp) validates dependencies, prunes unused work, assigns transient images and generates transitions. The [Vulkan implementation](../engine/renderer/vulkan/frame_graph.cpp) caches the plans, prepares per-slot bindings and tracks history by successful queue submission. Custom resolves can request prior HDR input independently of [temporal filtering](#4-temporal-rendering-and-anti-aliasing).
 
 The [compiler test](../tests/render_graph.cpp) checks ordering and errors. The [storage test](../tests/graph_storage.cpp) reads back three logical images sharing two Vulkan allocations. The [history test](../tests/graph_history.cpp) compares animated pixels with the preceding pose and exercises invalidation, skipped frames and rejected submissions. The [ID test](../tests/scene_ids.cpp) shuffles draws, instances, models and lights across five submission paths.
 
@@ -48,6 +49,8 @@ The [pyramid test](../tests/cluster_depth.cpp) checks every level against an ana
 Generate motion vectors from current and previous camera transforms, object transforms and skinning poses. Preserve the prior pose of each animated soldier through instance reordering. Handle procedural motion, camera cuts, teleports, new objects, disocclusion, LOD changes, resizing and dynamic resolution. Add jitter, history reprojection, rejection and a spatial fallback.
 
 **Review** — Compare repeatable moving views and animation sequences for shimmer, ghosting and edge stability. Include a static camera, moving actors, fast turns and an abrupt cut. Inspect motion and rejection buffers.
+
+**Implementation** — [Motion history](../engine/renderer/vulkan/temporal.cpp) matches previous transforms and skinning poses by stable ID after queue acceptance. Standard surfaces share depth and motion work. The [temporal filter](../engine/renderer/shaders/temporal.frag) verifies each history tap against surface identity and depth, clips color and uses the spatial filter on rejection. An independent output-resolution history survives changes of internal render scale. The overlay and debug views stay outside feedback.
 
 ## 5. GPU-driven geometry
 

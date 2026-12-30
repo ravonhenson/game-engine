@@ -10,7 +10,15 @@ layout(set=0,binding=0) uniform Frame {
     uvec4 clusterGrid; // tile counts XY, slice count (zero for all lights), tile side
     uvec4 clusterStorage; // mask groups per cell, pyramid tile offset, framebuffer width and height
     vec4 clusterDepth; // near, far, log2(near), log2 step
+    mat4 previousViewProjection; // unjittered
+    vec4 temporalJitter; // render-pixel jitter, render dimensions
+    uvec4 temporalFrame; // output dimensions, debug view, flags
 };
+
+// Shared with TemporalUniforms::Flag.
+const uint temporalHasHistory=1u, frameAntialiasing=2u, temporalReactiveSky=4u,
+           temporalResolveConfidence=8u, temporalTransparentLayers=16u;
+bool frameFlag(uint flag) { return (temporalFrame.w&flag)!=0u; }
 
 // Two vec4s per light preserve pointLights[2*i] and pointLights[2*i+1].rgb.
 // The second half of the buffer stores direction and cone data in the same order.

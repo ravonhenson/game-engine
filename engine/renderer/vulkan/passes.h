@@ -26,13 +26,14 @@ struct Passes {
     uint32_t drawCount = 0;
 
     void record(const FrameGraph& graph, uint32_t imageIndex, std::span<const engine::Draw> draws,
-                VkBuffer readback, VkBuffer linear);
+                VkBuffer readback, VkBuffer linear, VkBuffer diagnostics);
 
 private:
-    void sceneViewport();
+    void viewport(VkExtent2D size, float minDepth = 0);
+    void drawMotion(std::span<const engine::Draw> draws, bool blend);
     void drawDepth(std::span<const engine::Draw> draws);
     void drawShadow(std::span<const engine::Draw> draws);
-    void fullscreen(uint32_t index, bool antialias);
+    void fullscreen(uint32_t index, FrameGraph::Operation operation);
     void drawScene(uint32_t imageIndex, std::span<const engine::Draw> draws);
 };
 

@@ -18,6 +18,16 @@ constexpr Description back{Format::surface, 64, 32};
 constexpr Description buffer{Format::buffer};
 
 int main() {
+    Graph temporal;
+    auto velocity   = temporal.resource("velocity", transient, rgba);
+    auto identity   = temporal.resource("identity", transient, {Format::metadata, 64, 32});
+    auto confidence = temporal.resource("confidence", transient, {Format::mask, 64, 32});
+    temporal.pass("vectors", {{velocity, colorWrite}, {identity, colorWrite}});
+    temporal.pass("confidence", {{velocity, sample}, {identity, sample}, {confidence, colorWrite}});
+    temporal.pass("temporal", {{velocity, sample}, {identity, sample}, {confidence, sample}}, true);
+    const auto temporalPlan = temporal.compile();
+    CHECK(temporalPlan && temporalPlan.transients.size() == 3);
+    CHECK(temporalPlan.transient_bytes == 64 * 32 * (8 + 8 + 1));
     Graph g;
     auto a           = g.resource("a", transient, rgba);
     auto b           = g.resource("b", transient, rgba);

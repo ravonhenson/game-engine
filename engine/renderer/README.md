@@ -8,7 +8,7 @@ Generated geometry, imported meshes and material mip chains share the current sl
 
 The optional `environment` argument to `Engine::open` loads a Radiance HDR panorama into the environment atlas. [Clustered forward rendering](#clustered-forward-rendering) assigns point lights and spotlights to regions of the camera frustum. Use [the benchmark scenes](../../docs/RENDER_BENCHMARKS.md) to inspect these paths.
 
-`Lighting::antialiasing` defaults to true. The [edge shader](shaders/antialias.frag) filters the resolved scene before drawing the overlay. Set it to false for exact pixel output or to skip the additional fullscreen pass. This spatial filter does not use motion vectors or frame history.
+`Lighting::antialiasing` defaults to true with [spatial filtering](shaders/spatial.glsl). Set `Lighting::temporal_aa` to true for [motion-compensated temporal AA](#temporal-anti-aliasing). Set `antialiasing` to false for unfiltered native output at full resolution.
 
 The last argument of `Engine::open` is a `RendererOptions` value. Two frames in flight are enabled by default. Set `{.frames_in_flight = 1}` for serial slot reuse. The engine rejects other counts. The default requests Vulkan API validation even for Release builds. For timing a specific renderer instance, pass `{.validation = false}` to omit the layer and debug messenger. This leaves asset and draw input checks in place. Applications and tests keep their defaults.
 
@@ -26,16 +26,17 @@ Applications can prepare [scene data](../scene/include/engine/scene.h) without l
 | [Resources](vulkan/resources.cpp) | Device allocations, staged copies, shared mesh and texture storage and deferred mesh destruction |
 | [Pipelines](vulkan/pipelines.cpp) | Shader programs and graphics pipelines for the target format |
 | [ClusterFrame](vulkan/clusters.cpp) | Per-slot light table, depth reduction, assignment and diagnostic readback |
+| [MotionHistory](vulkan/temporal.cpp) | Previous camera, transform and pose snapshots matched by stable IDs |
 | [Passes](vulkan/passes.cpp) | Record culling, shadows, camera depth, lighting, scene, resolve and readback commands |
 | [FrameProfiler](vulkan/profiler.cpp) | Timestamp queries and delayed counts for submitted frames |
 
 The renderer requests Vulkan 1.3 with timeline semaphores, synchronization2 and dynamic rendering. One graphics queue handles uploads, compute, drawing and presentation.
 
-1. Select the next slot by the number of successful submissions modulo `frames_in_flight`. Wait for that slot's previous timeline value. A never-used slot has no wait. Release completed temporary staging and spend up to roughly 1 ms freeing eligible old meshes.
+1. For temporal rendering, prepare the CPU motion records while the GPU can still use the preceding slot. Select the next slot by the number of successful submissions modulo `frames_in_flight`. Wait for that slot's previous timeline value. A never-used slot has no wait. Release completed temporary staging and spend up to roughly 1 ms freeing eligible old meshes.
 2. Acquire a swapchain image using the slot's binary semaphore. Read its prior query range and visibility counts before replacing the slot's camera, lights, instance transforms, pose palette, indices, bounds and indirect arguments. Prepare the compiled frame graph, select images from the slot pool or history pair and refresh changed descriptor bindings. Both slots use the same immutable pipelines, textures and mesh storage.
 3. If copies are pending, record them into a separate primary command buffer. Its copy-to-vertex-input and copy-to-fragment-shader barriers cover subsequent commands on this queue. Submit the optional copy batch and the graphics batch together through `vkQueueSubmit2`. Only the graphics batch waits for the acquired image. This design uses one physical queue and one acceptance point for both batches.
 4. Signal the completion timeline with a new one-based ID and signal a presentation semaphore belonging to the **image**. Presentation may continue using that semaphore after the frame slot is reusable. Commit history and pending upload counters and release CPU payloads only on success. Mesh replacement and release retain the old allocation through the last submission that could reference it.
-5. Present. A PNG or linear HDR capture waits for its own submission before reading pixels. Resize and interrupted acquisition rebuild swapchain-dependent state at an idle boundary. Explicit asset reset, surface pipeline replacement and shutdown can also block. Ordinary streaming needs no queue idle.
+5. Present. A PNG, linear HDR or temporal capture waits for its own submission before reading pixels. Resize and interrupted acquisition rebuild swapchain-dependent state at an idle boundary. Explicit asset reset, surface pipeline replacement and shutdown can also block. Ordinary streaming needs no queue idle.
 
 A minimized window skips submission. If a draw fails after acquisition, the next attempt replaces the acquired image and its binary synchronization objects. An unsuccessful queue submission reserves no timeline value. A submission accepted before a presentation or file error still counts. After device or surface loss, destroy the engine and open a new one.
 
@@ -51,20 +52,20 @@ The [compiler](render_graph.cpp) takes [named resources and pass declarations](i
 
 The compiler orders dependencies before consumers and drops unreachable passes. A resource lives from its first use through its last use, inclusive. Two transient images can use one allocation only when their format and dimensions match and their lifetimes are disjoint. Transitions follow the backing image through each change of owner. The [Vulkan backend](vulkan/frame_graph.cpp) caches the schedule and synchronization2 barriers per configuration. At recording time it fills in the actual buffer and image handles.
 
-The render graph can run instance culling, the shadow atlas, camera depth, depth reduction, light assignment, the scene, linear capture, resolve, spatial AA and PNG capture. The final step transitions the output for presentation and makes readbacks visible to the host. The overlay stays inside the last color pass. The host calls presentation after submission. Asset transfers are a separate batch with their own transfer dependencies. Mesh and texture storage stays in the asset cache.
+The render graph can run instance culling, the shadow atlas, camera depth, depth reduction, light assignment, the scene, linear capture, motion, transparency confidence, resolve, spatial or temporal AA and PNG capture. The final step transitions the output for presentation and makes readbacks visible to the host. The overlay stays inside the last color pass. The host calls presentation after submission. Asset transfers are a separate batch with their own transfer dependencies. Mesh and texture storage stays in the asset cache.
 
-- **Transient images** come from a pool per frame slot. Slot reuse waits for the previous timeline value. A cold run with shadows off drops the unused atlas producer. Disabling AA directs resolve to the swapchain. Turning features off after use keeps their allocations warm. Resize, format change or `release_assets()` releases the pools.
+- **Transient images** come from a pool per frame slot. Slot reuse waits for the previous timeline value. A cold run with shadows off drops the unused atlas producer. Disabling AA at native resolution directs resolve to the swapchain. Turning features off after use keeps allocations warm at that size. An internal size change trims obsolete attachments in the slot that has passed its timeline wait. Compatible fixed-size targets, including an active shadow atlas, stay allocated. Resize, format change or `release_assets()` releases the pools.
 - **Persistent inputs** include the environment atlas, camera, light table and instance streams. The graph tracks GPU writes to the depth pyramid, cluster lists, instance indices and indirect commands used by later stages.
 - **External resources** include the acquired window image and optional capture buffers. Their owners handle creation and retirement.
-- **History** follows accepted submissions across slots. To enable it, set `EffectProgram::history` on a program with a custom resolve. The scene writes directly into alternating HDR images. The [resolve interface](shaders/resolve.glsl) exposes `previousHdr` at set 0 binding 6. Read it only when `historyValid()` returns true. It contains the last submitted **scene** output, before resolve, spatial AA or UI. The same rule applies to a packed effect's intermediate. A history-enabled run allocates one image on its first submission and a second on its next. Disabled programs use the ordinary transient HDR target.
+- **History** follows accepted submissions across slots. To enable it, set `EffectProgram::history` on a program with a custom resolve. The scene writes directly into alternating HDR images. The [resolve interface](shaders/resolve.glsl) exposes `previousHdr` at set 0 binding 6. Read it only when `historyValid()` returns true. It contains the last submitted **scene** output, before resolve, AA or UI. The same rule applies to a packed effect's intermediate. A history-enabled run allocates one image on its first submission and a second on its next. Disabled programs use the ordinary transient HDR target.
 
-A skipped or rejected submission leaves the prior history intact. A same-size, same-format swapchain rebuild also preserves it. A new extent or format, a different submitted frame effect, a gap in history use, successful surface reload or asset reset invalidates it. Call `app.reset_history()` on a camera cut. Invalidation by itself leaves the images allocated for reuse. No motion compensation or temporal filter is applied.
+A skipped or rejected submission leaves the prior history intact. A same-size, same-format swapchain rebuild also preserves it. A new extent or format, a different submitted frame effect, a gap in history use, successful surface reload or asset reset invalidates it. Call `app.reset_history()` on a camera cut. Invalidation by itself leaves the images allocated for reuse. An internal resolution change invalidates the raw effect history and retains old allocations through their last reader. Temporal filtering has its own output-resolution history.
 
 ### Inspect a frame
 
 `app.inspect_graph()` copies the latest accepted plan on demand. The snapshot records the submission ID, frame slot, input history submission (zero when invalid), executed steps, removed passes, uses, barriers, resource lifetimes and physical slot mapping. `graph::unused` marks an absent lifetime or physical slot. Resize to a different extent or format and asset release clear the snapshot.
 
-`allocation_bytes` lists actual allocation sizes in logical resource order. Aliases refer to the same storage. Use `active_transient_bytes` for the unique active allocations in this slot, `pooled_bytes` for all retained slot images, `history_bytes` for the retained pair and `peak_bytes` for the combined high-water mark across accepted frames. The plan's `transient_bytes` and `unaliased_bytes` estimate texel storage before device padding. Swapchain allocations belong to the window system. `stats().device_memory` covers all explicit renderer allocations, including assets, buffers and staging.
+`allocation_bytes` lists actual allocation sizes in logical resource order. Aliases refer to the same storage. Use `active_transient_bytes` for the unique active allocations in this slot, `pooled_bytes` for all retained slot images, `history_bytes` for all retained history images and `peak_bytes` for the combined high-water mark across accepted frames. The plan's `transient_bytes` and `unaliased_bytes` estimate texel storage before device padding. Swapchain allocations belong to the window system. `stats().device_memory` covers all explicit renderer allocations, including assets, buffers and staging.
 
 Enable `profile::Detail::graph` before rendering for per-pass `record_ms` and optional `gpu_ms` values in `frame.previous_passes`. Match them by `completed_submission` and drain the tail. Each slot grows its own query pool as larger schedules arrive, after collecting the prior results. GPU intervals include the incoming barriers and any device-side waits between completion markers. When an upload batch runs, `previous_upload_bytes` and `previous_upload_gpu_ms` report its payload and GPU interval. `previous_before_graph_ms` spans the end of that batch (or frame start) to the first graphics pass boundary. Both readings can include queue waits. The Present interval covers transitions, while `present_ms` times the host call. Use [the benchmark command](../../docs/RENDER_BENCHMARKS.md#render-graph-measurements) for a pass and memory report.
 
@@ -76,6 +77,48 @@ Enable `profile::Detail::graph` before rendering for per-pass `record_ms` and op
 - `Mesh::geometry_id` follows the geometry through `set_mesh()` edits. Releasing and refilling its numeric slot gives the replacement a fresh ID. A stale handle cannot draw, edit or release it.
 - `Instance::object_id` travels with the original instance, including after GPU compaction. The selected model and LOD supply geometry and material IDs. `sceneIds.xyz` in [surface.glsl](shaders/surface.glsl) carries object, geometry and material respectively. The [battlefield](../../apps/battlefield/playback.cpp) uses the player ID.
 - `PointLight::light_id`, `SpotLight::light_id` and `Lighting::sun_id` travel with their lights. [frame.glsl](shaders/frame.glsl) exposes the primary light and sun IDs in `frameInfo.yz` and the additional lights through `pointLightId(i)`.
+
+## Temporal anti-aliasing
+
+```cpp
+engine::Lighting light;
+light.temporal_aa = true;
+light.render_scale = .75f;
+if (cameraCut) app.reset_history();
+if (!app.render(camera, draws, {}, light, nullptr, instances)) return false;
+```
+
+The [scene interface](../scene/include/engine/scene.h) keeps `antialiasing` as the master switch. Leave `temporal_aa` false for spatial AA. With `render_scale` in [0.5, 1], scene rendering uses the nearest integer dimensions at that fraction of the drawable. The projection retains the drawable aspect ratio. Set a new scale between submissions to implement a dynamic resolution policy. The renderer does not choose the scale itself. With AA off, reduced resolution uses bilinear presentation. The UI always draws at output resolution.
+
+### Supplying motion
+
+- Preserve a unique `Draw::object_id` for each moving draw and a unique `Instance::object_id` for each actor. The namespaces are independent. New objects and ambiguous keys start with spatial filtering. An anonymous ordinary draw can reuse history only for a unique geometry with an unchanged transform.
+- [MotionHistory](vulkan/temporal.cpp) snapshots the camera, object and model matrices, original instance records and joint palette. It matches IDs across submissions, including a reordered pose table or an overwritten pose slot. [The vertex shader](shaders/motion.vert) follows the compacted visible index back to the source actor and applies both poses. Changing joint count invalidates previous poses. Keep the joint order within a palette consistent.
+- On a discontinuity, set `draw.motion.reset` for the affected submission or supply the affected instance IDs in `InstanceScene::reset_motion`. Clear these inputs after a successful submission. Use explicit resets for teleports. The renderer also rejects large instance jumps and detects large changes in camera position, direction or focal length. Call `app.reset_history()` for an intentional cut, including a nearby one.
+- For a deforming `set_mesh` surface, supply one previous local-space position per current vertex in `draw.motion.previous_positions`. The span is borrowed for the render call. Supply positions from the last submitted frame, before skinning. A mesh edit without correspondence, changed geometry or material identity, or an LOD transition rejects old color.
+- Mark untrackable shading with `draw.motion.reactive` or `lighting.reactive_sky`. A custom resolve can set `lighting.resolve_confidence` and write confidence in its output alpha. Zero forces spatial filtering, one permits full reuse. The [globe resolve](../planet/view/shaders/sky.frag) reduces confidence where clouds and water move independently of the geometry.
+
+### Per-frame work
+
+1. The first submission after a reset is unjittered. Subsequent projections use a centered eight-sample Halton sequence. Camera jitter, retained matrices and both history pairs advance only after queue acceptance. The light-grid frustum includes the offset. A guard band keeps edge instances available while picking and UI positions remain stable.
+2. Standard coverage writes depth, RGBA16F motion and RG32_UINT surface correspondence in one **Depth and motion** pass. Custom opaque coverage and `LightMode::single_pass` use **Motion vectors** against the final scene depth instead. A custom depth replacement without matching geometry falls back to spatial filtering. Uncovered pixels use camera rotation. The [transparency pass](shaders/transparency.frag) runs only with blended draws. It keeps co-moving decals close to the opaque surface and rejects independent layers, using the lowest confidence at each pixel.
+3. The application resolves its scene, including any packed channels. [Temporal AA](shaders/temporal.frag) reconstructs current color at the native output sample and reprojects into native, unjittered history. It checks cubic filter taps for matching surface tokens and predicted previous depth. A second visible surface moving with an edge can validate a mixed sample. The filter bounds history using the current luminance and chroma neighborhood and reduces reuse during fractional shifts and fast movement. Missing support invokes the [spatial filter](shaders/spatial.glsl).
+4. The renderer alternates two native RGBA16F color images and two RG32_UINT identity/depth images, totaling 32 bytes per output pixel before allocation padding. These are separate from a custom effect's HDR history. Changing internal scale preserves the native pair. A drawable size or format change clears both histories. Switching away from temporal AA, changing the frame effect, reloading shaders or releasing assets also invalidates temporal history.
+5. [Presentation](shaders/temporal_present.frag) applies a bounded local contrast adjustment to accepted pixels or displays diagnostics. The overlay draws last. Neither presentation nor UI is fed back.
+
+### Inspecting reprojection
+
+`Lighting::temporal_view` selects `TemporalView::color`, `motion`, `rejection` or `weight`. Diagnostics require temporal AA. For a synchronous readback use `TemporalImage debug` and pass `&debug` after the optional HDR pointer to `app.render(camera, draws, {}, light, nullptr, instances, nullptr, &debug)`. This adds **Temporal capture** and a submission wait. Leave it out of performance measurements.
+
+| Output | Meaning |
+| --- | --- |
+| `debug.motion` at render size | RG is unjittered current minus previous position in **output pixels**, positive right and down. BA is predicted previous and current log2 view depth. Sky has zero depth channels. |
+| `debug.result` at output size | Linear display RGB before presentation sharpening. Alpha is the actual history weight or the negative of a `TemporalRejection` value. |
+| Motion view | Neutral gray is still. Red increases to the right, green increases downward. |
+| Rejection view | Green accepts. Gray is cold history, orange is a missing surface or LOD, magenta is depth disagreement, blue is outside the prior frame, yellow is reactive. |
+| Weight view | Brighter values mean greater history contribution. Black includes rejected pixels. |
+
+`app.inspect_graph()` reports `previous_temporal` separately from `previous_history`, plus `render_width`, `render_height`, `jitter_x` and `jitter_y`. Jitter is expressed in internal pixels. The [temporal rendering test](../../tests/temporal_rendering.cpp) checks animated permutations, projection, disocclusion, resizing, skipped and failed submissions and all eight light-grid phases. The [coverage test](../../tests/temporal_quality.cpp) compares captured thin lines with an integrated area reference. See the [benchmark procedure](../../docs/RENDER_BENCHMARKS.md#temporal-rendering-measurements) for the moving scenes.
 
 ## Clustered forward rendering
 
@@ -97,7 +140,7 @@ The separate `PointLight` argument of `render()` remains an always-evaluated pri
 
 | `Lighting::light_mode` | Work performed |
 | --- | --- |
-| `LightMode::automatic` | Default. Use clustering from 32 finite local lights. Smaller sets take the single pass. This is a heuristic, and the crossover depends on scene, resolution and GPU. |
+| `LightMode::automatic` | Default. Use clustering from 32 finite local lights. Smaller sets evaluate all lights directly. Temporal AA still combines depth and motion when coverage permits. This is a heuristic, and the crossover depends on scene, resolution and GPU. |
 | `LightMode::clustered` | Run a camera depth prepass, reduce depth and assign lights, even with an empty table. |
 | `LightMode::all` | Evaluate every local light. Reuse the same opaque depth path as clustered rendering when coverage is known. Use this for numerical comparisons. |
 | `LightMode::single_pass` | Evaluate every light with the original depth-writing scene pass. Use this for measuring the cost of the extra geometry pass. |
@@ -129,7 +172,7 @@ for (uint j = 0u; j < list.count; ++j) {
 
 The table is at set 0 binding 7 and the lists at binding 8. `frameInfo.w` counts all local lights. Points come first, followed by spots. `intensity.w` retains the point count for older point-only loops. `pointLightId(i)` accepts either type. Indices can change as a scene is edited. Use the ID for bookkeeping across submissions.
 
-For an explicit synchronous readback, pass an `engine::HdrImage` pointer as the last argument of `app.render(camera, draws, {}, lighting, nullptr, {}, &hdr)`. It contains interleaved float RGBA in top-row-first order from the half-float scene target before resolve, AA and UI. Packed effects return the raw intermediate. Capturing an image waits for that submission. Use [the benchmark comparisons](../../docs/RENDER_BENCHMARKS.md#clustered-forward-measurements) to keep readback outside timing samples.
+For an explicit synchronous readback, pass an `engine::HdrImage` pointer to `app.render(camera, draws, {}, lighting, nullptr, {}, &hdr)`. It contains interleaved float RGBA in top-row-first order from the half-float scene target before resolve, AA and UI. Packed effects return the raw intermediate. Capturing an image waits for that submission. Use [the benchmark comparisons](../../docs/RENDER_BENCHMARKS.md#clustered-forward-measurements) to keep readback outside timing samples.
 
 With `profile::Detail::graph`, `frame.previous_clusters` reports the grid, active and occupied cells, total light references, maximum occupancy, overflow and per-slot allocation sizes. The diagnostic counts copy is a separate pass. The CPU reads it after completion using the same submission ID as the GPU timings. Normal rendering skips this copy and readback.
 
@@ -208,11 +251,11 @@ Call `Engine::reload_surface(path)` between frames to replace the default surfac
 
 ## Instanced draws
 
-Pass an optional `InstanceScene` as the last argument to `Engine::render`. The spans must stay valid through the call. See the [battlefield viewer](../../apps/battlefield/main.cpp) for an example.
+Pass an optional `InstanceScene` as the sixth argument to `Engine::render`. The spans must stay valid through the call. See the [battlefield viewer](../../apps/battlefield/main.cpp) for an example.
 
 - Group compatible materials and meshes into `InstanceModel` entries. Each has a near and far draw, a sphere centered at `(0, center_y, 0)` and a distance at which the far mesh takes over. Size the sphere to contain both meshes through every pose, including draw-local transforms.
 - Each `Instance` supplies position, yaw, positive uniform scale and indices into the model and pose tables. Keep the instance array intact. The renderer builds separate index lists per model and detail level. The shadow pass uses the far mesh for every caster, including off-camera objects. Set `Lighting::shadow_extent` to the desired half-width in world units.
-- For [skeletal animation](../../docs/ANIMATION.md), supply a flat array of skinning matrices ordered by pose then mesh joint. Set `joints` to the imported palette size. Both vertex passes blend up to four normalized influences from `JOINTS_0` and `WEIGHTS_0`. The renderer checks all active indices on both LOD meshes before submission. Leave `joints` at zero and the matrix span empty to display the original geometry.
+- For [skeletal animation](../../docs/ANIMATION.md), supply a flat array of skinning matrices ordered by pose then mesh joint. Set `joints` to the imported palette size. The scene, depth, motion and shadow passes blend up to four normalized influences from `JOINTS_0` and `WEIGHTS_0`. The renderer checks all active indices on both LOD meshes before submission. Leave `joints` at zero and the matrix span empty to display the original geometry.
 - `Submission::Instanced` runs frustum and distance tests on the CPU. `Individual` issues one draw per surviving object and `Indirect` submits CPU-built indirect arguments. `GpuCull` compacts indices and fills indirect counts in a compute pass. `GpuOcclusion` also tests the supplied opaque XY rectangles. Each rectangle must lie entirely inside actual opaque geometry. The renderer only rejects bounds fully behind its silhouette.
 - Enable profiling before drawing. `stats().frame.previous_instances` reports the completed submission's supplied, visible and near counts, draw calls and device buffer bytes. The GPU timestamp pair has the same delay. The draw count includes scene, shadows, resolve, optional edge smoothing and any indirect calls whose instance count is zero.
 

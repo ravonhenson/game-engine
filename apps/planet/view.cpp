@@ -65,10 +65,13 @@ void View::upload(const World& world, Layer layer) {
     meters_ = planet.settings.radius;
 }
 
-bool View::render(const Orbit& orbit, double altitude, const char* capture) {
+bool View::render(const Orbit& orbit, double altitude, const char* capture,
+                  engine::Lighting light) {
     // The planet turns in front of a fixed camera, east to the right and north up.
     const auto x = orbit.east(), y = orbit.north(), z = orbit.focus();
-    engine::Lighting light{.sun_direction = {-.55f, .6f, .85f}, .shadows = false, .effect = effect};
+    light.sun_direction = {-.55f, .6f, .85f};
+    light.shadows       = false;
+    light.effect        = effect;
     light.parameters[0] = {float(x.x), float(y.x), float(z.x), 0};
     light.parameters[1] = {float(x.y), float(y.y), float(z.y), 5};
     light.parameters[2] = {float(x.z), float(y.z), float(z.z), 0};
@@ -79,6 +82,7 @@ bool View::render(const Orbit& orbit, double altitude, const char* capture) {
     const double s = std::sin(spin), c = std::cos(spin), t = std::sin(tilt), u = std::cos(tilt);
     draw.rotation     = {float(t * c), float(u * s), float(t * s), float(u * c)};
     draw.cast_shadows = false;
+    draw.object_id    = object_;
     const engine::Camera camera{{0, 0, float(radius * (1 + altitude / meters_))}};
     return app_.render(camera, {&draw, 1}, {}, light, capture);
 }

@@ -54,6 +54,12 @@ void main() {
     vec2 hi=min(lo+stepXY,vec2(1.));
     mat4 rows=transpose(viewProjection);
     vec3 x=rows[0].xyz,y=rows[1].xyz,w=rows[3].xyz;
+    // Express the jittered tile bounds in the symmetric camera frustum.
+    vec2 jitter=2.*temporalJitter.xy/temporalJitter.zw;
+    lo-=jitter;
+    hi-=jitter;
+    x-=jitter.x*w;
+    y-=jitter.y*w;
     vec2 scale2=vec2(dot(x,x),dot(y,y));
     vec2 lowerLength=sqrt(scale2+lo*lo),upperLength=sqrt(scale2+hi*hi);
     uint count=0u, groups=0u;

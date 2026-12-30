@@ -20,11 +20,13 @@ struct FrameUniforms {
     float shadowCenter[4];
     uint32_t frameInfo[4];
     ClusterUniforms clusters;
+    TemporalUniforms temporal;
 };
 static_assert(offsetof(FrameUniforms, parameters) == 160 &&
               offsetof(FrameUniforms, shadowCenter) == 288 &&
               offsetof(FrameUniforms, frameInfo) == 304 &&
-              offsetof(FrameUniforms, clusters) == 320 && sizeof(FrameUniforms) == 368);
+              offsetof(FrameUniforms, clusters) == 320 &&
+              offsetof(FrameUniforms, temporal) == 368 && sizeof(FrameUniforms) == 464);
 static_assert(sizeof(Object) == 128);
 
 void Allocation::release(VkDevice device) {
@@ -152,8 +154,8 @@ VkResult Resources::init(VkCommandBuffer cmd, uint32_t frameCount,
     vkGetPhysicalDeviceProperties(physical, &props);
     maxStorageBytes = props.limits.maxStorageBufferRange;
     maxLights       = maxStorageBytes / 64;  // Four vec4s per light in frame.glsl.
-    VkDescriptorSetLayoutBinding bindings[9]{};
-    for (unsigned i = 0; i < 7; ++i)
+    VkDescriptorSetLayoutBinding bindings[14]{};
+    for (unsigned i = 0; i < std::size(bindings); ++i)
         bindings[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
                        VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo layoutInfo{
@@ -165,17 +167,17 @@ VkResult Resources::init(VkCommandBuffer cmd, uint32_t frameCount,
     for (uint32_t i : {7u, 8u})
         bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
                        nullptr};
-    layoutInfo.bindingCount = 9;
+    layoutInfo.bindingCount = std::size(bindings);
     bindings[0]             = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
                                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     VK_TRY(vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &frameLayout));
     const VkDescriptorPoolSize sizes[] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, frameCount},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, frameCount * 6},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, frameCount * uint32_t(11 + assets::map_count)},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, frameCount * 2}};
     const VkDescriptorPoolCreateInfo poolInfo{
         .sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets       = frameCount,
+        .maxSets       = 2 * frameCount,
         .poolSizeCount = 3,
         .pPoolSizes    = sizes};
     VK_TRY(vkCreateDescriptorPool(device, &poolInfo, nullptr, &framePool));
@@ -233,7 +235,12 @@ VkResult Resources::initFrame(FrameResources& frame) {
                                             .descriptorPool     = framePool,
                                             .descriptorSetCount = 1,
                                             .pSetLayouts        = &frameLayout};
-    return vkAllocateDescriptorSets(device, &alloc, &frame.frameSet);
+    VK_TRY(vkAllocateDescriptorSets(device, &alloc, &frame.frameSet));
+    // The temporal fullscreen pass borrows the unused material layout. Keep
+    // the fragment stage within the minimum limit of 16 sampled images.
+    auto mask        = alloc;
+    mask.pSetLayouts = &layout;
+    return vkAllocateDescriptorSets(device, &mask, &frame.confidenceSet);
 }
 
 static void bindImages(VkDevice device, VkDescriptorSet set, uint32_t first,
@@ -275,6 +282,20 @@ void Resources::bindFrame(FrameResources& frame, FrameTargets targets) {
         {nearest, targets.previous ? targets.previous->view : white.view,
          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
     bindImages(device, frame.frameSet, 1, images);
+    if (targets.motion) {
+        auto sample = [&](const Image* image) {
+            return VkDescriptorImageInfo{nearest, image->view,
+                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        };
+        const VkDescriptorImageInfo temporal[] = {
+            sample(targets.motion), sample(targets.tags),
+            sample(targets.previousColor ? targets.previousColor : targets.resolved),
+            sample(targets.previousMetadata ? targets.previousMetadata : targets.tags),
+            sample(targets.filtered)};
+        bindImages(device, frame.frameSet, 9, temporal);
+        const auto mask = sample(targets.confidence ? targets.confidence : &white);
+        bindImages(device, frame.confidenceSet, 0, {&mask, 1});
+    }
 }
 void Resources::clear() {
     for (auto pool : texturePools)
@@ -309,8 +330,10 @@ VkResult Resources::upload(const assets::Geometry& geometry, bool generated, uin
     auto mesh = std::make_unique<Mesh>();
     mesh->geometry_id =
         holds(replace) ? meshes[replace - 1]->geometry_id : engine::GeometryId::create();
-    mesh->generated = generated;
-    mesh->count     = geometry.indices.size();
+    mesh->revision    = holds(replace) ? meshes[replace - 1]->revision + 1 : 1;
+    mesh->vertexCount = static_cast<uint32_t>(geometry.vertices.size());
+    mesh->generated   = generated;
+    mesh->count       = geometry.indices.size();
     std::array<float, 3> lo{}, hi{};
     if (!geometry.vertices.empty()) {
         std::copy_n(geometry.vertices.front().position, 3, lo.begin());
@@ -602,7 +625,8 @@ VkResult Resources::discardAfter(engine::profile::ResidentAssets keep) {
 // Column-major projection * view. Vulkan depth is [0,1], screen Y points down.
 VkResult Resources::updateCamera(Buffer& camera, const engine::Camera& eye, float aspect,
                                  engine::PointLight light, const engine::Lighting& lighting,
-                                 bool historyValid, const ClusterUniforms& clusters) {
+                                 bool historyValid, const ClusterUniforms& clusters,
+                                 const TemporalUniforms& temporal) {
     FrameUniforms frame{
         engine::view_projection(eye.position, eye.yaw, eye.pitch, aspect, eye.nearest, eye.farthest,
                                 eye.focal_length),
@@ -621,7 +645,14 @@ VkResult Resources::updateCamera(Buffer& camera, const engine::Camera& eye, floa
          light.radius > 0 ? light.radius * light.radius : 1.f},
         {historyValid ? 1u : 0u, light.light_id.value, lighting.sun_id.value,
          uint32_t(lighting.points.size() + lighting.spots.size())},
-        clusters};
+        clusters,
+        temporal};
+    // Projection jitter is applied only to the scene camera. Motion vectors,
+    // shadow placement and picking use the unjittered camera.
+    for (size_t i = 0; i < 16; i += 4)
+        for (size_t axis = 0; axis < 2; ++axis)
+            frame.viewProjection[i + axis] +=
+                2 * temporal.jitter[axis] / temporal.jitter[axis + 2] * frame.viewProjection[i + 3];
     return camera.write(&frame, sizeof(frame));
 }
 void Resources::draw(VkCommandBuffer cmd, VkPipelineLayout pipelineLayout, const engine::Draw& item,

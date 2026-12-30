@@ -23,6 +23,8 @@ set(shader_output "${PROJECT_BINARY_DIR}/shaders")
 engine_compile_shaders(shaders "${shader_output}"
     shaders/triangle.vert shaders/triangle.frag shaders/scene.vert shaders/scene.frag
     shaders/depth.vert shaders/pyramid.comp shaders/clusters.comp
+    shaders/motion.vert shaders/motion.frag shaders/motion_sky.frag shaders/transparency.frag
+    shaders/temporal.frag shaders/temporal_present.frag
     shaders/shadow.vert shaders/shadow_mask.vert shaders/shadow_mask.frag
     shaders/fullscreen.vert shaders/tone.frag shaders/antialias.frag shaders/cull.comp)
 
@@ -40,6 +42,7 @@ add_library(engine STATIC
     vulkan/profiler.cpp
     vulkan/resources.cpp
     vulkan/swapchain.cpp
+    vulkan/temporal.cpp
     vulkan/vk_renderer.cpp)
 target_include_directories(engine PUBLIC include PRIVATE .)
 target_compile_definitions(engine PRIVATE SHADER_DIR="${shader_output}")

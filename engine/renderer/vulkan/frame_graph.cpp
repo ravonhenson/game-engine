@@ -12,9 +12,11 @@ namespace {
 VkResult create(Resources& r, Image& image, VkFormat surface, Description d,
                 bool transfer = false) {
     const bool depth  = d.format == Format::depth;
-    const auto format = depth                     ? VK_FORMAT_D32_SFLOAT
-                        : d.format == Format::hdr ? hdrFormat
-                                                  : surface;
+    const auto format = depth                          ? VK_FORMAT_D32_SFLOAT
+                        : d.format == Format::hdr      ? hdrFormat
+                        : d.format == Format::metadata ? metadataFormat
+                        : d.format == Format::mask     ? confidenceFormat
+                                                       : surface;
     const auto attachment =
         depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     VkImageUsageFlags usage = attachment | VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -84,6 +86,19 @@ State state(Access a, bool depth) {
 }
 }  // namespace
 
+// On internal resolution changes keep fixed-size images (e.g. the shadow
+// atlas), but release obsolete extents before allocating their replacements.
+void TargetPool::trim(const Plan& plan) {
+    bound_.clear();
+    std::erase_if(images_, [&](const Entry& e) {
+        if (std::ranges::find(plan.transients, e.spec.description, &TransientImage::description) !=
+            plan.transients.end())
+            return false;
+        bytes_ -= e.image->size;
+        return true;
+    });
+}
+
 VkResult TargetPool::bind(Resources& r, VkFormat format, const Plan& plan) {
     bound_.clear();
     for (auto d : plan.transients) {
@@ -125,7 +140,8 @@ FrameGraph::Program FrameGraph::compile(Key key, const Image& env) const {
         graph.pass(name, std::move(uses), sink);
     };
     const Description display{Format::surface, extent_.width, extent_.height};
-    const Description color{Format::hdr, extent_.width, extent_.height};
+    const Description internal{Format::surface, key.width, key.height};
+    const Description color{Format::hdr, key.width, key.height};
     const auto output = resource(window, "Swapchain", external, display, acquired);
     std::vector<Use> finish{{output, Access::present}};
     if (key.scene) {
@@ -134,8 +150,8 @@ FrameGraph::Program FrameGraph::compile(Key key, const Image& env) const {
                                     {Format::hdr, env.extent.width, env.extent.height}, sample);
         const auto atlas =
             resource(shadow, "Shadow atlas", transient, {Format::depth, shadowSize, shadowSize});
-        const auto z      = resource(depth, "Scene depth", transient,
-                                     {Format::depth, extent_.width, extent_.height});
+        const auto z =
+            resource(depth, "Scene depth", transient, {Format::depth, key.width, key.height});
         const auto target = resource(hdr, "Scene HDR", key.history ? history : transient, color,
                                      key.recycled ? sample : undefined);
         std::vector<Use> inputs{{frame, uniformRead}};
@@ -164,17 +180,36 @@ FrameGraph::Program FrameGraph::compile(Key key, const Image& env) const {
         auto casters = inputs;
         casters.push_back({atlas, depthWrite});
         pass(Operation::shadows, "Shadows", std::move(casters));
+        auto motionInputs = key.taa ? inputs : std::vector<Use>{};
         if (key.instances)
             inputs.push_back({input(identities, "Model IDs", vertexRead), vertexRead});
         if (key.indirect) inputs.push_back({drawArgs, indirectRead});
+        ResourceId vectors = ResourceId::invalid, surfaces = ResourceId::invalid,
+                   mask = ResourceId::invalid;
+        std::vector<Use> blended;
+        if (key.taa) {
+            vectors  = resource(velocity, "Motion and depth", transient, color);
+            surfaces = resource(tags, "Surface correspondence", transient,
+                                {Format::metadata, key.width, key.height});
+            if (key.indirect) motionInputs.push_back({drawArgs, indirectRead});
+            motionInputs.push_back(
+                {input(motionData, "Previous transforms and poses", vertexRead), vertexRead});
+            if (key.transparency) blended = motionInputs;
+            motionInputs.push_back({z, key.reuseDepth ? depthWrite : depthRead});
+            motionInputs.push_back({vectors, colorWrite});
+            motionInputs.push_back({surfaces, colorWrite});
+        }
         auto pre = z;
-        if (key.clustered || key.reuseDepth) {
+        if (key.taa && key.reuseDepth) {
+            // Standard opaque and masked coverage needs only one geometry submission.
+            pass(Operation::motion, "Depth and motion", std::move(motionInputs));
+        } else if (key.clustered || key.reuseDepth) {
             // Custom fragments may discard or replace depth. In a mixed frame
             // only standard coverage contributes to Hi-Z. The final pass can
             // then clear and reuse the same physical image for its own depth.
             if (!key.reuseDepth)
                 pre = resource(prepass, "Occluder depth", transient,
-                               {Format::depth, extent_.width, extent_.height});
+                               {Format::depth, key.width, key.height});
             auto geometry = inputs;
             geometry.push_back({pre, depthWrite});
             pass(Operation::depth, "Depth prepass", std::move(geometry));
@@ -209,17 +244,68 @@ FrameGraph::Program FrameGraph::compile(Key key, const Image& env) const {
                  {{target, transferRead}, {pixels, transferWrite}});
             finish.push_back({pixels, hostRead});
         }
-        const auto ldr = key.aa ? resource(resolved, "Resolved color", transient, display) : output;
+        if (key.taa && !key.reuseDepth)
+            pass(Operation::motion, "Motion vectors", std::move(motionInputs));
+        if (key.transparency) {
+            mask = resource(confidence, "Transparency confidence", transient,
+                            {Format::mask, key.width, key.height});
+            blended.push_back({z, depthRead});
+            blended.push_back({vectors, sample});
+            blended.push_back({surfaces, sample});
+            blended.push_back({mask, colorWrite});
+            pass(Operation::transparency, "Transparency confidence", std::move(blended));
+        }
+        const bool intermediate =
+            key.aa || key.width != extent_.width || key.height != extent_.height;
+        const auto ldr =
+            intermediate ? resource(resolved, "Resolved color", transient, internal) : output;
         std::vector<Use> resolveInputs{{frame, uniformRead},
                                        {sky, sample},
                                        {target, sample},
-                                       {z, key.reuseDepth ? depthRead : sample},
+                                       {z, key.reuseDepth || key.taa ? depthRead : sample},
                                        {ldr, colorWrite}};
         if (key.previous)
             resolveInputs.push_back(
                 {resource(previous, "Previous HDR", history, color, sample), sample});
         pass(Operation::resolve, "Resolve", std::move(resolveInputs));
-        if (key.aa) pass(Operation::antialias, "Spatial AA", {{ldr, sample}, {output, colorWrite}});
+        if (key.taa) {
+            const Description full{Format::hdr, extent_.width, extent_.height};
+            const Description idsFormat{Format::metadata, extent_.width, extent_.height};
+            const auto prior  = key.temporalRecycled ? sample : undefined;
+            const auto result = resource(filtered, "Temporal color", history, full, prior);
+            const auto meta =
+                resource(metadata, "Temporal identity and depth", history, idsFormat, prior);
+            std::vector<Use> inputsTaa{{frame, uniformRead}, {ldr, sample},
+                                       {vectors, sample},    {surfaces, sample},
+                                       {result, colorWrite}, {meta, colorWrite}};
+            if (key.transparency) inputsTaa.push_back({mask, sample});
+            if (key.temporalPrevious) {
+                inputsTaa.push_back(
+                    {resource(previousColor, "Previous temporal color", history, full, sample),
+                     sample});
+                inputsTaa.push_back({resource(previousMetadata, "Previous identity and depth",
+                                              history, idsFormat, sample),
+                                     sample});
+            }
+            pass(Operation::temporal, "Temporal AA", std::move(inputsTaa));
+            if (key.diagnostics) {
+                const auto pixels =
+                    resource(temporalReadback, "Temporal pixels", external, {Format::buffer});
+                pass(Operation::temporalCapture, "Temporal capture",
+                     {{vectors, transferRead}, {result, transferRead}, {pixels, transferWrite}});
+                finish.push_back({pixels, hostRead});
+            }
+            // Leave both outputs readable by the next submission. Presentation
+            // and overlays never modify the history used for reprojection.
+            pass(Operation::temporalPresent, "Temporal presentation",
+                 {{frame, uniformRead},
+                  {vectors, sample},
+                  {result, sample},
+                  {meta, sample},
+                  {output, colorWrite}});
+        } else if (intermediate)
+            pass(Operation::antialias, key.aa ? "Spatial AA" : "Upscale",
+                 {{frame, uniformRead}, {ldr, sample}, {output, colorWrite}});
     } else {
         pass(Operation::scene, "Triangle", {{output, colorWrite}});
     }
@@ -246,9 +332,13 @@ bool FrameGraph::resize(VkExtent2D extent, VkFormat format) {
 
 void FrameGraph::clear() {
     invalidate();
-    destination_ = 0;
-    history_     = {};
-    pools_       = {};
+    destination_  = 0;
+    history_      = {};
+    retained_     = {};
+    temporal_     = {};
+    temporalDest_ = 0;
+    poolExtent_   = {};
+    pools_        = {};
     last_ = current_ = nullptr;
     programs_.clear();
     const auto peak    = report_.peak_bytes;
@@ -258,28 +348,55 @@ void FrameGraph::clear() {
 
 VkResult FrameGraph::prepare(Resources& r, FrameResources& frame, const Instancing& instances,
                              const Swapchain& target, uint32_t slot, uint32_t image,
-                             const Buffer& capture, const Buffer& linear,
-                             const ClusterFrame& clusters, const engine::Lighting& lighting,
-                             bool scene, bool history) {
+                             const Buffer& capture, const Buffer& linear, const Buffer& diagnostics,
+                             const ClusterFrame& clusters, const TemporalUniforms& temporal,
+                             const engine::Lighting& lighting, bool scene, bool history) {
     const auto streams = instances.streams();
     auto& dest         = history_[destination_];
-    currentEffect_     = lighting.effect;
-    key_               = {scene,
-                          scene && lighting.shadows,
-                          scene && lighting.antialiasing,
-                          capture.handle != VK_NULL_HANDLE,
-                          streams.items != nullptr,
-                          streams.commands != nullptr,
-                          streams.volumes != nullptr,
-                          streams.palette != nullptr,
-                          history,
-                          history && historySubmission_ && currentEffect_ == historyEffect_,
-                          history && dest.written,
-                          !lighting.points.empty() || !lighting.spots.empty(),
-                          clusters.reuseDepth,
-                          clusters.active(),
-                          clusters.measured,
-                          linear.handle != VK_NULL_HANDLE};
+    const auto& prior  = history_[destination_ ^ 1];
+    const VkExtent2D render =
+        scene ? VkExtent2D{uint32_t(temporal.jitter[2]), uint32_t(temporal.jitter[3])} : extent_;
+    auto matches = [&](const History& h) {
+        return h.image && h.image->extent.width == render.width &&
+               h.image->extent.height == render.height;
+    };
+    const bool taa           = scene && lighting.antialiasing && lighting.temporal_aa;
+    auto& nextTemporal       = temporal_[temporalDest_];
+    const auto& lastTemporal = temporal_[temporalDest_ ^ 1];
+    jitterX_                 = temporal.jitter[0];
+    jitterY_                 = temporal.jitter[1];
+    currentEffect_           = lighting.effect;
+    key_                     = {.scene     = scene,
+                                .shadows   = scene && lighting.shadows,
+                                .aa        = scene && lighting.antialiasing,
+                                .capture   = capture.handle != VK_NULL_HANDLE,
+                                .instances = streams.items != nullptr,
+                                .indirect  = streams.commands != nullptr,
+                                .compute   = streams.volumes != nullptr,
+                                .poses     = streams.palette != nullptr,
+                                .history   = history,
+                                .previous =
+                                    history && historySubmission_ && currentEffect_ == historyEffect_ && matches(prior),
+                                .recycled         = history && dest.written && matches(dest),
+                                .lights           = !lighting.points.empty() || !lighting.spots.empty(),
+                                .reuseDepth       = clusters.reuseDepth,
+                                .clustered        = clusters.active(),
+                                .clusterStats     = clusters.measured,
+                                .linear           = linear.handle != VK_NULL_HANDLE,
+                                .taa              = taa,
+                                .temporalPrevious = taa && temporal.has(TemporalUniforms::hasHistory),
+                                .temporalRecycled = taa && nextTemporal.written,
+                                .diagnostics      = diagnostics.handle != VK_NULL_HANDLE,
+                                .transparency     = taa && temporal.has(TemporalUniforms::transparentLayers),
+                                .width            = render.width,
+                                .height           = render.height};
+    // Dynamic scale can produce many distinct extents. Bound the CPU cache
+    // while retaining the last accepted inspection until a new submit succeeds.
+    if (programs_.size() >= 64 && !programs_.contains(key_)) {
+        auto victim = programs_.begin();
+        if (&victim->second == last_) ++victim;
+        programs_.erase(victim);
+    }
 
     auto [it, newPlan] = programs_.try_emplace(key_);
     if (newPlan) it->second = compile(key_, r.environment);
@@ -290,14 +407,31 @@ VkResult FrameGraph::prepare(Resources& r, FrameResources& frame, const Instanci
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     auto& pool = pools_[slot];
+    auto& size = poolExtent_[slot];
+    if (size.width != render.width || size.height != render.height) {
+        // This slot has passed its timeline wait. Other slots may still use
+        // their own old-size transients and shared application history.
+        pool.trim(plan);
+        size          = render;
+        frame.targets = {};
+    }
+    retained_[slot] = {};
     VK_TRY(pool.bind(r, format_, plan));
     activeBytes_ = 0;
     for (uint32_t i = 0; i < plan.transients.size(); ++i)
         activeBytes_ += pool[i]->size;
-    if (history && !dest.image) {
-        auto next = std::make_unique<Image>();
-        VK_TRY(create(r, *next, format_, {Format::hdr, extent_.width, extent_.height}, true));
-        dest.image = std::move(next);
+    if (history && !matches(dest)) {
+        auto next = std::make_shared<Image>();
+        VK_TRY(create(r, *next, format_, {Format::hdr, render.width, render.height}, true));
+        dest          = {std::move(next), false};
+        frame.targets = {};
+    }
+    if (history) retained_[slot] = {dest.image, key_.previous ? prior.image : nullptr};
+    if (taa && !nextTemporal.color) {
+        auto filtered = std::make_unique<Image>(), metadata = std::make_unique<Image>();
+        VK_TRY(create(r, *filtered, format_, {Format::hdr, extent_.width, extent_.height}, true));
+        VK_TRY(create(r, *metadata, format_, {Format::metadata, extent_.width, extent_.height}));
+        nextTemporal = {std::move(filtered), std::move(metadata), false};
     }
 
     bindings_.resize(plan.resources.size());
@@ -339,6 +473,19 @@ VkResult FrameGraph::prepare(Resources& r, FrameResources& frame, const Instanci
             case Source::poses: stream = streams.palette; break;
             case Source::bounds: stream = streams.volumes; break;
             case Source::identities: stream = streams.modelIds; break;
+            case Source::confidence: targets.confidence = view; break;
+            case Source::motionData: stream = &instances.motion; break;
+            case Source::velocity: targets.motion = view; break;
+            case Source::tags: targets.tags = view; break;
+            case Source::filtered: targets.filtered = view = nextTemporal.color.get(); break;
+            case Source::metadata: targets.metadata = view = nextTemporal.metadata.get(); break;
+            case Source::previousColor:
+                targets.previousColor = view = lastTemporal.color.get();
+                break;
+            case Source::previousMetadata:
+                targets.previousMetadata = view = lastTemporal.metadata.get();
+                break;
+            case Source::temporalReadback: stream = &diagnostics; break;
         }
         if (view) binding = {view->handle, {}, view->size};
         if (stream) binding = {{}, stream->handle, stream->size};
@@ -408,7 +555,19 @@ void FrameGraph::submitted(uint64_t submission, uint32_t slot) {
         historyEffect_     = currentEffect_;
         historySubmission_ = submission;
     } else
-        invalidate();
+        historySubmission_ = 0;
+    report_.render_width      = key_.width;
+    report_.render_height     = key_.height;
+    report_.jitter_x          = jitterX_;
+    report_.jitter_y          = jitterY_;
+    report_.previous_temporal = key_.temporalPrevious ? temporalSubmission_ : 0;
+    if (key_.taa) {
+        temporal_[temporalDest_].written = true;
+        temporalDest_ ^= 1;
+        temporalEffect_     = currentEffect_;
+        temporalSubmission_ = submission;
+    } else
+        temporalSubmission_ = 0;
 
     report_.pooled_bytes = report_.pooled_images = 0;
     for (const auto& pool : pools_) {
@@ -416,11 +575,21 @@ void FrameGraph::submitted(uint64_t submission, uint32_t slot) {
         report_.pooled_images += pool.count();
     }
     report_.history_bytes = report_.history_images = 0;
+    std::array<const Image*, 6 + maxFramesInFlight * 2> allocated{};
+    auto account = [&](const Image* image) {
+        if (!image || std::ranges::find(allocated, image) != allocated.end()) return;
+        allocated[report_.history_images++] = image;
+        report_.history_bytes += image->size;
+    };
     for (const auto& h : history_)
-        if (h.image) {
-            report_.history_bytes += h.image->size;
-            ++report_.history_images;
-        }
+        account(h.image.get());
+    for (const auto& refs : retained_)
+        for (const auto& h : refs)
+            account(h.get());
+    for (const auto& h : temporal_) {
+        account(h.color.get());
+        account(h.metadata.get());
+    }
     report_.peak_bytes = std::max(report_.peak_bytes, report_.pooled_bytes + report_.history_bytes);
     report_.allocation_bytes.resize(last_->plan.resources.size());
     report_.active_transient_bytes = activeBytes_;

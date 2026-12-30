@@ -17,8 +17,7 @@ struct Field {
     std::vector<engine::Mat4> poses = gait();
     explicit Field(engine::Engine& app, bool dusk = false) {
         using namespace engine;
-        field = app.load_model(dusk ? "battlefield/cinder.gltf"
-                                    : "battlefield/field.gltf");
+        field = app.load_model(dusk ? "battlefield/cinder.gltf" : "battlefield/field.gltf");
         const std::array colors{app.load_texture("battlefield/coral.png"),
                                 app.load_texture("battlefield/lagoon.png")};
         if (field.empty() || !colors[0].id || !colors[1].id)
@@ -45,6 +44,8 @@ struct Field {
             for (float x : {-brazier.x, brazier.x})
                 for (float z : {-brazier.z, brazier.z}) {
                     auto& draw                 = field.emplace_back(flame.front());
+                    draw.object_id             = ObjectId::create();
+                    draw.motion.reactive       = true;
                     draw.position              = {x, brazier.y, z};
                     draw.material.emission     = 3;
                     draw.material.parameters.z = 1;

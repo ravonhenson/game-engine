@@ -66,6 +66,9 @@ struct LightRig {
 inline void compare(engine::Engine& app, const engine::Camera& camera,
                     std::span<const engine::Draw> draws, engine::Lighting lighting) {
     using namespace engine;
+    // Both reference images must use exactly the same sample positions.
+    lighting.temporal_aa   = false;
+    lighting.temporal_view = TemporalView::color;
     HdrImage clustered, reference;
     lighting.light_mode = LightMode::clustered;
     if (!app.render(camera, draws, {}, lighting, nullptr, {}, &clustered))

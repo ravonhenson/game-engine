@@ -13,6 +13,7 @@
 #include <string_view>
 #include <vector>
 
+#include "aa_options.h"
 #include "bench_lights.h"
 #include "engine/engine.h"
 
@@ -33,9 +34,11 @@ int positive(std::string_view s) {
 
 struct Options {
     std::string scene, preview;
+    fs::path study;
+    render_tools::AntiAliasing aa;
     int width = 1280, height = 720;
     size_t view    = 0;
-    bool benchmark = false, aa = true, shadows = true, studio = false;
+    bool benchmark = false, shadows = true, studio = false;
     bool profileShadows = false, profileGraph = false, cullShadows = true;
     unsigned lights    = 0;
     LightMode mode     = LightMode::automatic;
@@ -46,7 +49,8 @@ struct Options {
             "Usage: render_bench "
             "sponza|bistro|interior|helmet|boombox|spheres|normals|mirror|uv|FILE [--view 1] "
             "[--size 1280x720] [--benchmark] [--profile-shadows|--profile-graph] [--preview "
-            "NEW.png] [--no-aa] "
+            "NEW.png] [--aa off|spatial|temporal] [--no-aa] [--scale 0.5..1] "
+            "[--taa-view color|motion|rejection|weight] [--motion-study NEW_DIR] "
             "[--no-shadows] [--no-shadow-culling] [--no-validation] [--frames-in-flight 1|2] "
             "[--studio] [--lights N] [--light-mode auto|clustered|all|single] [--animate-lights] "
             "[--overlap] [--compare-lights]";
@@ -54,6 +58,7 @@ struct Options {
         scene = argv[1];
         for (int i = 2; i < argc; ++i) {
             const std::string_view flag = argv[i];
+            if (aa.parse(flag, i, argc, argv)) continue;
             if (flag == "--benchmark")
                 benchmark = true;
             else if (flag == "--profile-shadows")
@@ -68,8 +73,6 @@ struct Options {
                 overlap = true;
             else if (flag == "--studio")
                 studio = true;
-            else if (flag == "--no-aa")
-                aa = false;
             else if (flag == "--no-validation")
                 renderer.validation = false;
             else if (flag == "--no-shadow-culling")
@@ -78,7 +81,10 @@ struct Options {
                 shadows = false;
             else if (++i == argc)
                 throw std::invalid_argument(usage);
-            else if (flag == "--lights") {
+            else if (flag == "--motion-study") {
+                study = argv[i];
+                if (study.empty()) throw std::invalid_argument("Expected a study directory");
+            } else if (flag == "--lights") {
                 lights = positive(argv[i]);
                 if (lights > 1'000'000)
                     throw std::invalid_argument(
@@ -117,6 +123,11 @@ struct Options {
             } else
                 throw std::invalid_argument(usage);
         }
+        if (!study.empty() && (benchmark || !preview.empty() || compareLights || fs::exists(study)))
+            throw std::invalid_argument(
+                "Choose a new --motion-study directory and run separately from timing, light "
+                "comparisons and previews");
+        aa.select(!benchmark && !compareLights && preview.empty());
         if ((animate || overlap) && !lights)
             throw std::invalid_argument("--animate-lights and --overlap require --lights N");
         if (profileGraph && profileShadows)
@@ -286,6 +297,52 @@ struct GraphSamples {
                   << "\n";
     }
 };
+// Fixed input frames, independent of GPU speed. The same path can be
+// captured with any AA mode and diagnostic view for direct comparison.
+void motionStudy(Engine& app, const Options& options, const Camera& start,
+                 std::span<const Draw> draws, Lighting light, float radius) {
+    if (!fs::create_directories(options.study))
+        throw std::runtime_error("Cannot create study directory");
+    const float pixel = 2.f / (start.focal_length * options.height);
+    bench::LightRig rig;
+    Input input;
+    for (unsigned i = 0; i <= 108; ++i) {
+        if (!app.poll(input) || input.pressed(Key::Escape))
+            throw std::runtime_error("Study interrupted");
+        Camera eye = start;
+        if (i >= 32 && i < 92) {
+            // Quarter-pixel steps at the center, then 12 fast turns.
+            eye.yaw += .25f * pixel * std::min(i - 31, 48u);
+            if (i >= 80) eye.yaw += .04f * (i - 79);
+        }
+        if (i == 92) app.reset_history();
+        if (i == 0 || options.animate)
+            rig.update(light, start, float(options.width) / options.height, radius, options.lights,
+                       options.overlap, options.animate ? i / 60.f : 0.f);
+        const bool save = i == 15 || i == 16 || i == 23 || i == 24 || (i >= 37 && i <= 40) ||
+                          i == 48 || i == 64 || i == 79 || i == 80 || i == 91 || i == 92 ||
+                          i == 93 || i == 100 || i == 108;
+        const auto file = (options.study / ("frame-" + std::to_string(i) + ".png")).string();
+        TemporalImage data;
+        auto* readback = save && light.temporal_aa ? &data : nullptr;
+        if (!app.render(eye, draws, {}, light, save ? file.c_str() : nullptr, {}, nullptr,
+                        readback) ||
+            app.stats().submitted != i + 1)
+            throw std::runtime_error("Missing study frame, keep the window visible");
+        if (save) std::cout << "Saved " << file;
+        if (readback) {
+            size_t rejected = 0;
+            double speed    = 0;
+            for (size_t j = 3; j < data.result.rgba.size(); j += 4)
+                rejected += data.result.rgba[j] < 0;
+            for (size_t j = 0; j < data.motion.rgba.size(); j += 4)
+                speed += std::hypot(data.motion.rgba[j], data.motion.rgba[j + 1]);
+            std::cout << "   rejected " << 400. * rejected / data.result.rgba.size()
+                      << "%   mean motion " << 4. * speed / data.motion.rgba.size() << " px";
+        }
+        if (save) std::cout << "\n";
+    }
+}
 }  // namespace
 
 int main(int argc, char** argv) try {
@@ -323,9 +380,10 @@ int main(int argc, char** argv) try {
     Lighting light;
     light.shadows             = options.shadows;
     light.cull_shadow_casters = options.cullShadows;
-    light.antialiasing        = options.aa;
-    light.shadow_extent       = std::max(.1f, radius);
-    light.cascaded_shadows    = radius > 12;
+    auto aa                   = options.aa;
+    aa.apply(light);
+    light.shadow_extent    = std::max(.1f, radius);
+    light.cascaded_shadows = radius > 12;
     if (!light.cascaded_shadows) light.shadow_center = (info.max + info.min) * .5f;
     if (options.scene == "sponza") {
         light.sun_direction = {-.35f, 1.f, .38f};
@@ -374,6 +432,7 @@ int main(int argc, char** argv) try {
     size_t view = options.view;
     Camera eye;
     auto reset = [&] {
+        app.reset_history();
         eye = info.views[view].camera;
         std::cout << "View " << view + 1 << "/" << info.views.size() << "   "
                   << info.views[view].name << "   eye " << eye.position.x << " " << eye.position.y
@@ -385,11 +444,16 @@ int main(int argc, char** argv) try {
               << app.stats().assets.texture_sets << " texture sets   "
               << std::chrono::duration_cast<std::chrono::milliseconds>(loaded - start).count()
               << " ms CPU load\n";
+    if (!options.study.empty()) {
+        motionStudy(app, options, eye, draws, light, radius);
+        return 0;
+    }
     const bool interactive =
         !options.benchmark && !options.compareLights && options.preview.empty();
     if (interactive)
         std::cout << "Right drag to look, WASD to move, Q/E down/up, Shift for speed, C for next "
-                     "camera, R to reset, L for clustered or all lights, Esc to quit\n";
+                     "camera, R to reset, L for clustered or all lights, T for AA, V for temporal "
+                     "views, Esc to quit\n";
     FlyCamera fly;
     fly.speed              = std::clamp(radius * .4f, .01f, 4.f);
     fly.fast_speed         = fly.speed * 4;
@@ -397,7 +461,7 @@ int main(int argc, char** argv) try {
     Input input;
     unsigned frame = 0;
     size_t rigView = info.views.size();
-    std::vector<double> times, records, intervals, waits, acquires, latency, presents;
+    std::vector<double> times, preparation, records, intervals, waits, acquires, latency, presents;
     ShadowSamples shadowSamples;
     GraphSamples graphSamples;
     bench::ClusterSamples clusterSamples;
@@ -429,6 +493,9 @@ int main(int argc, char** argv) try {
                 reset();
             }
             if (input.pressed(Key::R)) reset();
+            if (input.pressed(Key::T)) aa.toggle();
+            if (input.pressed(Key::V)) aa.cycleView();
+            aa.apply(light);
             if (input.pressed(Key::L)) {
                 light.light_mode =
                     light.light_mode == LightMode::all ? LightMode::clustered : LightMode::all;
@@ -457,18 +524,19 @@ int main(int argc, char** argv) try {
             return 0;
         }
         const bool capture =
-            !options.preview.empty() && frame == (options.benchmark ? warmup + samples : 2u);
+            !options.preview.empty() && frame == (options.benchmark ? warmup + samples
+                                                  : aa.temporal()   ? 16u
+                                                                    : 2u);
         if (!app.render(eye, draws, {}, light, capture ? options.preview.c_str() : nullptr))
             return 1;
         const auto rendered = Clock::now();
         const auto stats    = app.stats();
         if (!frame) {
             uploadBytes = stats.uploads.bytes;
-            std::cout << stats.width << "x" << stats.height << "   AA "
-                      << (light.antialiasing ? "on" : "off") << "   shadow passes "
-                      << light.shadow_passes() << "   shadow culling "
-                      << (light.cull_shadow_casters ? "on" : "off") << "   " << stats.assets.images
-                      << " images   " << stats.textures.bytes / (1024 * 1024)
+            std::cout << stats.width << "x" << stats.height << "   AA " << aa.name() << "   scale "
+                      << aa.scale << "   shadow passes " << light.shadow_passes()
+                      << "   shadow culling " << (light.cull_shadow_casters ? "on" : "off") << "   "
+                      << stats.assets.images << " images   " << stats.textures.bytes / (1024 * 1024)
                       << " MiB texture allocations   " << stats.uploads.bytes / (1024 * 1024)
                       << " MiB uploaded in " << stats.uploads.batches << " batch(es)\n"
                       << "First frame wall ms "
@@ -496,6 +564,7 @@ int main(int argc, char** argv) try {
                 if (!stats.frame.poll_to_present_ms)
                     throw std::runtime_error("Missing input poll timestamp");
                 overlapped += stats.frame.outstanding_at_prepare != 0;
+                preparation.push_back(stats.frame.instances_ms);
                 records.push_back(stats.frame.record_ms);
                 intervals.push_back(
                     std::chrono::duration<double, std::milli>(rendered - lastRendered).count());
@@ -517,6 +586,7 @@ int main(int argc, char** argv) try {
                 clusterSamples.print(samples);
                 std::cout << "Prior submission pending at preparation " << overlapped << "/"
                           << samples << "\n";
+                report(preparation, "CPU preparation");
                 report(records, "CPU record");
                 report(times);
                 report(intervals, "Frame interval");

@@ -39,6 +39,7 @@ Options parse(int argc, char** argv) {
     bool generate = false;
     for (int i = 1; i < argc; ++i) {
         std::string_view flag = argv[i];
+        if (r.aa.parse(flag, i, argc, argv)) continue;
         if (flag == "--no-validation") {
             opt.renderer.validation = false;
             continue;
@@ -104,6 +105,7 @@ Options parse(int argc, char** argv) {
         opt.submission = Submission::GpuOcclusion;
     else
         throw std::invalid_argument("unknown submission mode");
+    r.aa.select(!opt.capture && !opt.benchmark);
     if (opt.replay && opt.capture) experiment::check_trace_paths({opt.replay, opt.capture});
     return opt;
 }
@@ -142,7 +144,7 @@ int run(const Options& opt) {
     if (dusk) light = {{.405f, .264f, 1}, {6.8f, 3.35f, 1.45f}};
     light.shadow_extent = 58;
     sandbox::Style style{.outline_pixels = 1, .fog_density = .004f};
-    auto draw = [&](double time) {
+    auto draw = [&](double time, const char* path = nullptr) {
         const auto start = profile::Clock::now();
         battlefield::sample_armies(recording, time, units, dusk);
         assets.animate(float(time));
@@ -152,13 +154,18 @@ int run(const Options& opt) {
             const auto p           = battlefield::Field::brazier;
             lighting.parameters[6] = {p.x, p.y, p.z, 0};
         }
-        if (!app.render(eye, field, {}, lighting, opt.capture, scene))
+        r.aa.apply(lighting);
+        if (!app.render(eye, field, {}, lighting, path, scene))
             throw std::runtime_error("render failed");
         return sample_ms;
     };
-    if (opt.capture)
-        draw(r.start);
-    else if (opt.benchmark)
+    if (opt.capture) {
+        // A single cold submission cannot show motion or accumulated coverage.
+        if (r.aa.temporal())
+            for (int i = 16; i > 0; --i)
+                draw(std::max(0., r.start - double(i) / r.fps));
+        draw(r.start, opt.capture);
+    } else if (opt.benchmark)
         battlefield::measure(app, recording, r, eye, scene, draw);
     else {
         sandbox::Viewer viewer(sandbox::courtyard);
@@ -170,7 +177,11 @@ int run(const Options& opt) {
             auto begin = profile::Clock::now();
             style.toggle(viewer.actions, sandbox::pbr);
             if (viewer.actions.toggle_pause) paused = !paused;
-            if (!paused) time = std::fmod(time + viewer.elapsed, recording.duration());
+            if (!paused) {
+                const auto previous = time;
+                time                = std::fmod(time + viewer.elapsed, recording.duration());
+                if (time < previous) app.reset_history();
+            }
             draw(time);
             if (opt.cap)
                 std::this_thread::sleep_until(begin + std::chrono::duration<double>(1. / r.fps));
@@ -204,6 +215,8 @@ int main(int argc, char** argv) try {
                  "    [--scene dusk|classic] [--camera breach|gate|overview]\n"
                  "    [--mode individual|instanced|indirect|gpu|occlusion]\n"
                  "    [--capture FILE.png | --benchmark --frames N --warmup N]\n"
+                 "    [--aa off|spatial|temporal] [--taa-view color|motion|rejection|weight] "
+                 "[--scale 0.5..1]\n"
                  "    [--frames-in-flight 1|2] [--no-validation]\n";
     return 1;
 }

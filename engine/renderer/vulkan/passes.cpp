@@ -74,23 +74,53 @@ void Passes::drawShadow(std::span<const engine::Draw> draws) {
     vkCmdEndRendering(commandBuffer);
 }
 
-void Passes::fullscreen(uint32_t index, bool antialias) {
-    const bool finalColor = antialias || !lighting.antialiasing;
-    const VkRenderingAttachmentInfo color{
-        .sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-        .imageView   = finalColor ? target.views[index] : frame.targets.resolved->view,
-        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-        .loadOp      = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-        .storeOp     = VK_ATTACHMENT_STORE_OP_STORE};
+namespace {
+VkRenderingAttachmentInfo attachment(VkImageView view,
+                                     VkAttachmentLoadOp load = VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
+    return {.sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView   = view,
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp      = load,
+            .storeOp     = VK_ATTACHMENT_STORE_OP_STORE};
+}
+}  // namespace
+
+void Passes::viewport(VkExtent2D size, float minDepth) {
+    const VkViewport view{0, 0, float(size.width), float(size.height), minDepth, 1};
+    const VkRect2D scissor{{0, 0}, size};
+    vkCmdSetViewport(commandBuffer, 0, 1, &view);
+    vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
+}
+
+void Passes::fullscreen(uint32_t index, FrameGraph::Operation op) {
+    using Op                = FrameGraph::Operation;
+    const auto& t           = frame.targets;
+    const bool intermediate = op == Op::resolve && t.resolved;
+    const bool filter       = op == Op::temporal;
+    const bool finalColor   = !intermediate && !filter;
+    const VkExtent2D size   = intermediate ? t.resolved->extent : target.extent;
+    VkRenderingAttachmentInfo colors[2]{};
+    colors[0] = attachment(finalColor ? target.views[index]
+                           : filter   ? t.filtered->view
+                                      : t.resolved->view);
+    if (filter) {
+        colors[1] = attachment(t.metadata->view);
+        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines.layout, 1,
+                                1, &frame.confidenceSet, 0, nullptr);
+    }
     const VkRenderingInfo info{.sType                = VK_STRUCTURE_TYPE_RENDERING_INFO,
-                               .renderArea           = {{0, 0}, target.extent},
+                               .renderArea           = {{0, 0}, size},
                                .layerCount           = 1,
-                               .colorAttachmentCount = 1,
-                               .pColorAttachments    = &color};
+                               .colorAttachmentCount = filter ? 2u : 1u,
+                               .pColorAttachments    = colors};
     vkCmdBeginRendering(commandBuffer, &info);
-    const auto resolve = pipelines.effects[lighting.effect.slot].resolve;
-    const auto pipeline =
-        antialias ? pipelines.antialias : (resolve ? resolve : pipelines.effects.front().resolve);
+    viewport(size);
+    const auto resolve  = pipelines.effects[lighting.effect.slot].resolve;
+    const auto pipeline = filter                      ? pipelines.temporal
+                          : op == Op::temporalPresent ? pipelines.temporalPresent
+                          : op == Op::antialias       ? pipelines.antialias
+                          : resolve                   ? resolve
+                                                      : pipelines.effects.front().resolve;
     vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     vkCmdDraw(commandBuffer, 3, 1, 0, 0);
     ++drawCount;
@@ -98,18 +128,65 @@ void Passes::fullscreen(uint32_t index, bool antialias) {
     vkCmdEndRendering(commandBuffer);
 }
 
-void Passes::sceneViewport() {
-    const VkViewport viewport{
-        .x        = 0.0f,
-        .y        = 0.0f,
-        .width    = static_cast<float>(target.extent.width),
-        .height   = static_cast<float>(target.extent.height),
-        .minDepth = 0.0f,
-        .maxDepth = 1.0f,
+void Passes::drawMotion(std::span<const engine::Draw> draws, bool blend) {
+    const auto& t                      = frame.targets;
+    const auto size                    = t.depth->extent;
+    const bool prepass                 = !blend && clusters.reuseDepth;
+    VkRenderingAttachmentInfo colors[] = {
+        attachment(blend ? t.confidence->view : t.motion->view, VK_ATTACHMENT_LOAD_OP_CLEAR),
+        attachment(t.tags->view, VK_ATTACHMENT_LOAD_OP_CLEAR)};
+    if (blend) colors[0].clearValue.color.float32[0] = 1;
+    const VkRenderingAttachmentInfo depth{
+        .sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView   = t.depth->view,
+        .imageLayout = prepass ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                               : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+        .loadOp      = prepass ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
+        .storeOp     = prepass ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_NONE,
+        .clearValue  = {.depthStencil = {1, 0}}};
+    const VkRenderingInfo info{.sType                = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                               .renderArea           = {{0, 0}, size},
+                               .layerCount           = 1,
+                               .colorAttachmentCount = blend ? 1u : 2u,
+                               .pColorAttachments    = colors,
+                               .pDepthAttachment     = &depth};
+    vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines.layout, 2, 1,
+                            &instances.motionSet, 0, nullptr);
+    vkCmdBeginRendering(commandBuffer, &info);
+    viewport(size);
+    const auto pipeline = blend     ? pipelines.motionBlend
+                          : prepass ? pipelines.motionDepth
+                                    : pipelines.motion;
+    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    auto emit = [&](const engine::Draw& item, Batch batch) {
+        if ((item.material.alpha.mode == engine::AlphaMode::blend) != blend) return;
+        // Instance records begin after ordinary draws. The low bit selects the LOD.
+        if (batch.enabled) batch.selector = uint32_t(2 * draws.size()) + (batch.selector & 1u);
+        drawCount += batch.individual ? batch.count : 1u;
+        resources.draw(commandBuffer, pipelines.layout, item, batch);
     };
-    const VkRect2D scissor{.offset = {0, 0}, .extent = target.extent};
-    vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
-    vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
+    if (prepass) {
+        for (uint32_t i = 0; i < draws.size(); ++i)
+            emit(draws[i], Batch{.selector = i});
+        instances.draw(false, emit);
+    } else {
+        // Reverse the EQUAL replay to keep the first opaque draw on ties.
+        // Transparency takes the minimum across layers in either order.
+        instances.draw(false, emit, true);
+        for (auto i = uint32_t(draws.size()); i > 0; --i)
+            emit(draws[i - 1], Batch{.selector = i - 1});
+    }
+    if (!blend) {
+        // EQUAL against the depth clear limits rotational sky velocity to uncovered pixels.
+        viewport(size, 1);
+        vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines.motionSky);
+        vkCmdDraw(commandBuffer, 3, 1, 0, 0);
+        ++drawCount;
+    }
+    vkCmdEndRendering(commandBuffer);
+    if (prepass)
+        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines.layout, 2,
+                                1, &instances.set, 0, nullptr);
 }
 
 void Passes::drawDepth(std::span<const engine::Draw> draws) {
@@ -121,11 +198,11 @@ void Passes::drawDepth(std::span<const engine::Draw> draws) {
         .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
         .clearValue  = {.depthStencil = {1, 0}}};
     const VkRenderingInfo info{.sType            = VK_STRUCTURE_TYPE_RENDERING_INFO,
-                               .renderArea       = {{0, 0}, target.extent},
+                               .renderArea       = {{0, 0}, frame.targets.prepass->extent},
                                .layerCount       = 1,
                                .pDepthAttachment = &depth};
     vkCmdBeginRendering(commandBuffer, &info);
-    sceneViewport();
+    viewport(scene ? frame.targets.depth->extent : target.extent);
     VkPipeline bound{};
     auto issue = [&](const engine::Draw& item, gpu::Batch batch) {
         const auto alpha = item.material.alpha.mode;
@@ -166,7 +243,8 @@ void Passes::drawScene(uint32_t imageIndex, std::span<const engine::Draw> draws)
     };
     const VkRenderingInfo renderingInfo{
         .sType                = VK_STRUCTURE_TYPE_RENDERING_INFO,
-        .renderArea           = {.offset = {0, 0}, .extent = target.extent},
+        .renderArea           = {.offset = {0, 0},
+                                 .extent = scene ? frame.targets.depth->extent : target.extent},
         .layerCount           = 1,
         .colorAttachmentCount = 1,
         .pColorAttachments    = &colorAttachment,
@@ -175,7 +253,7 @@ void Passes::drawScene(uint32_t imageIndex, std::span<const engine::Draw> draws)
 
     vkCmdBeginRendering(commandBuffer, &renderingInfo);
 
-    sceneViewport();
+    viewport(scene ? frame.targets.depth->extent : target.extent);
 
     if (scene) {
         VkPipeline bound{};
@@ -231,7 +309,15 @@ void Passes::drawScene(uint32_t imageIndex, std::span<const engine::Draw> draws)
 }
 
 void Passes::record(const FrameGraph& graph, uint32_t imageIndex,
-                    std::span<const engine::Draw> draws, VkBuffer readback, VkBuffer linear) {
+                    std::span<const engine::Draw> draws, VkBuffer readback, VkBuffer linear,
+                    VkBuffer diagnostics) {
+    auto copy = [&](VkImage image, VkExtent2D size, VkBuffer buffer, VkDeviceSize offset = 0) {
+        const VkBufferImageCopy region{.bufferOffset     = offset,
+                                       .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                       .imageExtent      = {size.width, size.height, 1}};
+        vkCmdCopyImageToBuffer(commandBuffer, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer,
+                               1, &region);
+    };
     if (scene) {
         vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines.layout, 0,
                                 1, &frame.frameSet, 0, nullptr);
@@ -251,19 +337,23 @@ void Passes::record(const FrameGraph& graph, uint32_t imageIndex,
             case Op::clusters: clusters.assign(commandBuffer, clusterPipelines); break;
             case Op::clusterCounts: clusters.readCounts(commandBuffer); break;
             case Op::scene: drawScene(imageIndex, draws); break;
-            case Op::resolve: fullscreen(imageIndex, false); break;
-            case Op::antialias: fullscreen(imageIndex, true); break;
+            case Op::motion: drawMotion(draws, false); break;
+            case Op::transparency: drawMotion(draws, true); break;
+            case Op::resolve:
+            case Op::antialias:
+            case Op::temporal:
+            case Op::temporalPresent: fullscreen(imageIndex, graph.operation(step.id)); break;
             case Op::hdrCapture:
-            case Op::capture: {
-                const bool hdr = graph.operation(step.id) == Op::hdrCapture;
-                const VkBufferImageCopy copy{
-                    .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                    .imageExtent      = {target.extent.width, target.extent.height, 1}};
-                vkCmdCopyImageToBuffer(
-                    commandBuffer, hdr ? frame.targets.hdr->handle : target.images[imageIndex],
-                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, hdr ? linear : readback, 1, &copy);
+                copy(frame.targets.hdr->handle, frame.targets.hdr->extent, linear);
+                break;
+            case Op::temporalCapture: {
+                const auto size = frame.targets.motion->extent;
+                copy(frame.targets.motion->handle, size, diagnostics);
+                copy(frame.targets.filtered->handle, target.extent, diagnostics,
+                     VkDeviceSize(size.width) * size.height * 8);
                 break;
             }
+            case Op::capture: copy(target.images[imageIndex], target.extent, readback); break;
             case Op::present: break;  // The layout transition is the final graph operation.
         }
         if (profiler.timesPasses()) profiler.endPass();

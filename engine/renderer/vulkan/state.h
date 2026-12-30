@@ -8,6 +8,7 @@
 #include "vulkan/pipelines.h"
 #include "vulkan/profiler.h"
 #include "vulkan/swapchain.h"
+#include "vulkan/temporal.h"
 
 struct VulkanState {
     explicit VulkanState(assets::Catalog catalog = {}) : assets(resources, std::move(catalog)) {}
@@ -18,6 +19,7 @@ struct VulkanState {
     gpu::FrameProfiler profiler{stats};
     gpu::Resources resources;
     gpu::FrameGraph graph;
+    gpu::MotionHistory motion;
     gpu::Instancing::Pipeline culling;
     gpu::ClusterPipelines clusterPipelines;
     struct FrameSlot {
@@ -38,7 +40,7 @@ struct VulkanState {
     VkResult drawFrame(const engine::Camera& camera = {}, std::span<const engine::Draw> draws = {},
                        engine::PointLight light = {}, const engine::Lighting& lighting = {},
                        const char* capture = nullptr, const engine::InstanceScene& population = {},
-                       engine::HdrImage* hdr = nullptr);
+                       engine::HdrImage* hdr = nullptr, engine::TemporalImage* temporal = nullptr);
 
 private:
     bool scene_        = false;
@@ -49,5 +51,5 @@ private:
     VkResult rebuild();
     VkResult render(const engine::Camera&, std::span<const engine::Draw>, engine::PointLight,
                     const engine::Lighting&, const char*, const engine::InstanceScene&,
-                    engine::HdrImage*);
+                    engine::HdrImage*, engine::TemporalImage*);
 };

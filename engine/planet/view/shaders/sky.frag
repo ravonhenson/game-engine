@@ -146,7 +146,12 @@ void main() {
     vec3 dir=normalize(offset), l=normalize(sun.xyz);
     vec3 color=source.a==0. ? skyColor(dir,l,radius,max(altitude,0.))
                             : atmosphere(source.rgb,offset,dir,l,radius,altitude);
+    vec3 base=color;
     if(effectParams[5].w>0.)
         color=clouds(color,dir,l,1.+altitude/radius,length(offset)/radius);
-    pixel=vec4(toneMap(color),1.);
+    // The terrain reprojection cannot describe clouds drifting in front of it.
+    float trust=source.a==0. ? 1. : source.a;
+    if(frameFlag(temporalResolveConfidence))
+        trust*=mix(1.,.4,smoothstep(.03,.3,length(color-base)));
+    pixel=vec4(toneMap(color),trust);
 }

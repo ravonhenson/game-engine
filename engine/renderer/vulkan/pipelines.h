@@ -12,6 +12,7 @@ struct Pipelines {
     std::vector<Effect> effects{1};
     VkPipelineLayout layout{};
     VkPipeline shadow{}, maskedShadow{}, depth{}, maskedDepth{}, prepassed{}, antialias{};
+    VkPipeline motion{}, motionDepth{}, motionBlend{}, motionSky{}, temporal{}, temporalPresent{};
     bool standardCoverage(const engine::Draw& item, const engine::Lighting& lighting) const {
         const auto slot = item.material.effect.value_or(lighting.effect).slot;
         // User fragments can discard pixels or write their own depth.

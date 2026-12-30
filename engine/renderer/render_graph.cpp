@@ -14,7 +14,9 @@ bool writes(Access a) {
 bool supports(const Resource& r, Access a) {
     const auto f = r.description.format;
     switch (a) {
-        case colorWrite: return f == Format::hdr || f == Format::surface;
+        case colorWrite:
+            return f == Format::hdr || f == Format::surface || f == Format::metadata ||
+                   f == Format::mask;
         case depthRead:
         case depthWrite: return f == Format::depth;
         case sample: return f != Format::buffer;
@@ -45,7 +47,10 @@ bool valid(const Resource& r) {
 }
 
 uint64_t bytes(Description d) {
-    return uint64_t(d.width) * d.height * (d.format == Format::hdr ? 8 : 4);
+    return uint64_t(d.width) * d.height *
+           (d.format == Format::mask                                  ? 1
+            : d.format == Format::hdr || d.format == Format::metadata ? 8
+                                                                      : 4);
 }
 
 // Allocate on first use, in schedule order. Ending at this step still counts as

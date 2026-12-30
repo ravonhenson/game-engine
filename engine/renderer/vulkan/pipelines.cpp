@@ -9,27 +9,48 @@
 
 namespace gpu {
 namespace {
-enum class Pass { triangle, surface, prepassed, blend, shadow, maskedShadow, depth, resolve };
+enum class Pass {
+    triangle,
+    surface,
+    prepassed,
+    blend,
+    shadow,
+    maskedShadow,
+    depth,
+    resolve,
+    motion,
+    motionDepth,
+    motionBlend,
+    motionSky,
+    temporal
+};
 
 VkResult build(VkDevice device, VkPipelineLayout layout, VkFormat swapchainFormat, Pass pass,
                VkShaderModule vertex, VkShaderModule fragment, VkPipeline& target) {
     const bool depthOnly =
         pass == Pass::shadow || pass == Pass::maskedShadow || pass == Pass::depth;
-    const bool blend  = pass == Pass::blend;
-    const bool equal  = pass == Pass::prepassed;
-    const bool mesh   = pass == Pass::surface || equal || blend || depthOnly;
-    std::array stages = {
+    const bool blend = pass == Pass::blend;
+    const bool equal = pass == Pass::prepassed;
+    const bool vectors =
+        pass == Pass::motion || pass == Pass::motionDepth || pass == Pass::motionBlend;
+    const bool sky        = pass == Pass::motionSky;
+    const bool confidence = pass == Pass::motionBlend;
+    const bool pair =
+        pass == Pass::motion || pass == Pass::motionDepth || sky || pass == Pass::temporal;
+    const bool mesh      = pass == Pass::surface || equal || blend || depthOnly || vectors;
+    const bool testEqual = equal || sky || pass == Pass::motion;
+    std::array stages    = {
         VkPipelineShaderStageCreateInfo{
-            .sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-            .stage  = VK_SHADER_STAGE_VERTEX_BIT,
-            .module = vertex,
-            .pName  = "main",
+               .sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+               .stage  = VK_SHADER_STAGE_VERTEX_BIT,
+               .module = vertex,
+               .pName  = "main",
         },
         VkPipelineShaderStageCreateInfo{
-            .sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-            .stage  = VK_SHADER_STAGE_FRAGMENT_BIT,
-            .module = fragment,
-            .pName  = "main",
+               .sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+               .stage  = VK_SHADER_STAGE_FRAGMENT_BIT,
+               .module = fragment,
+               .pName  = "main",
         },
     };
 
@@ -46,15 +67,15 @@ VkResult build(VkDevice device, VkPipelineLayout layout, VkFormat swapchainForma
     const VkPipelineDepthStencilStateCreateInfo depth{
         .sType            = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
         .depthTestEnable  = VK_TRUE,
-        .depthWriteEnable = (blend || equal) ? VK_FALSE : VK_TRUE,
-        .depthCompareOp   = equal ? VK_COMPARE_OP_EQUAL : VK_COMPARE_OP_LESS};
+        .depthWriteEnable = (blend || testEqual || confidence) ? VK_FALSE : VK_TRUE,
+        .depthCompareOp   = testEqual ? VK_COMPARE_OP_EQUAL : VK_COMPARE_OP_LESS};
     VkPipelineVertexInputStateCreateInfo vertexInput{
         .sType                         = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
         .vertexBindingDescriptionCount = mesh ? 1u : 0u,
         .pVertexBindingDescriptions    = &binding,
-        .vertexAttributeDescriptionCount = depthOnly ? (pass == Pass::shadow ? 3u : 5u)
-                                           : mesh    ? 7u
-                                                     : 0u,
+        .vertexAttributeDescriptionCount = depthOnly || vectors ? (pass == Pass::shadow ? 3u : 5u)
+                                           : mesh               ? 7u
+                                                                : 0u,
         .pVertexAttributeDescriptions    = attributes,
     };
 
@@ -87,21 +108,26 @@ VkResult build(VkDevice device, VkPipelineLayout layout, VkFormat swapchainForma
     // to the same depth. EQUAL admits both. Write only to uncovered pixels
     // to preserve the same winner, including coplanar triangles in one draw.
     const VkPipelineColorBlendAttachmentState blendAttachment{
-        .blendEnable = blend || equal ? VK_TRUE : VK_FALSE,
+        .blendEnable = blend || equal || confidence ? VK_TRUE : VK_FALSE,
         .srcColorBlendFactor =
             equal ? VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA : VK_BLEND_FACTOR_SRC_ALPHA,
         .dstColorBlendFactor = equal ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
-        .colorBlendOp        = VK_BLEND_OP_ADD,
+        .colorBlendOp        = confidence ? VK_BLEND_OP_MIN : VK_BLEND_OP_ADD,
         .srcAlphaBlendFactor = equal ? VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA : VK_BLEND_FACTOR_ONE,
         .dstAlphaBlendFactor = equal ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
         .alphaBlendOp        = VK_BLEND_OP_ADD,
         .colorWriteMask      = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                           VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
     };
+    // Both MRTs disable blending, including the integer correspondence target.
+    // Identical state keeps independentBlend optional.
+    const VkPipelineColorBlendAttachmentState attachments[] = {blendAttachment, blendAttachment};
+    const VkFormat formats[]                                = {gpu::hdrFormat, gpu::metadataFormat};
+    const uint32_t count                                    = depthOnly ? 0u : pair ? 2u : 1u;
     VkPipelineColorBlendStateCreateInfo colorBlending{
         .sType           = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-        .attachmentCount = depthOnly ? 0u : 1u,
-        .pAttachments    = &blendAttachment,
+        .attachmentCount = count,
+        .pAttachments    = attachments,
     };
 
     const std::array dynamicStates = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
@@ -114,9 +140,11 @@ VkResult build(VkDevice device, VkPipelineLayout layout, VkFormat swapchainForma
     // Dynamic rendering: instead of a render pass, tell the pipeline the attachment formats
     VkPipelineRenderingCreateInfo renderingInfo{
         .sType                   = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
-        .colorAttachmentCount    = depthOnly ? 0u : 1u,
-        .pColorAttachmentFormats = mesh ? &gpu::hdrFormat : &swapchainFormat,
-        .depthAttachmentFormat   = mesh ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_UNDEFINED,
+        .colorAttachmentCount    = count,
+        .pColorAttachmentFormats = confidence     ? &confidenceFormat
+                                   : mesh || pair ? formats
+                                                  : &swapchainFormat,
+        .depthAttachmentFormat   = mesh || sky ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_UNDEFINED,
     };
 
     VkGraphicsPipelineCreateInfo createInfo{
@@ -129,7 +157,7 @@ VkResult build(VkDevice device, VkPipelineLayout layout, VkFormat swapchainForma
         .pViewportState      = &viewportState,
         .pRasterizationState = &rasterizer,
         .pMultisampleState   = &multisampling,
-        .pDepthStencilState  = mesh ? &depth : nullptr,
+        .pDepthStencilState  = mesh || sky ? &depth : nullptr,
         .pColorBlendState    = &colorBlending,
         .pDynamicState       = &dynamicState,
         .layout              = layout,
@@ -208,6 +236,30 @@ VkResult Pipelines::init(VkDevice device, VkFormat swapchainFormat, bool scene,
         VK_TRY(build(device, layout, swapchainFormat, Pass::resolve, fullscreen.module,
                      edges.module, antialias));
         ++stats.pipelines_created;
+        Shader motionVertex{device}, motionFragment{device};
+        VK_TRY(motionVertex.load("motion.vert.spv"));
+        VK_TRY(motionFragment.load("motion.frag.spv"));
+        VK_TRY(build(device, layout, swapchainFormat, Pass::motion, motionVertex.module,
+                     motionFragment.module, motion));
+        VK_TRY(build(device, layout, swapchainFormat, Pass::motionDepth, motionVertex.module,
+                     motionFragment.module, motionDepth));
+        ++stats.pipelines_created;
+        Shader confidence{device};
+        VK_TRY(confidence.load("transparency.frag.spv"));
+        VK_TRY(build(device, layout, swapchainFormat, Pass::motionBlend, motionVertex.module,
+                     confidence.module, motionBlend));
+        stats.pipelines_created += 2;
+        auto screen = [&](Pass pass, const char* file, VkPipeline& out) -> VkResult {
+            Shader fragment{device};
+            VK_TRY(fragment.load(file));
+            VK_TRY(build(device, layout, swapchainFormat, pass, fullscreen.module, fragment.module,
+                         out));
+            ++stats.pipelines_created;
+            return VK_SUCCESS;
+        };
+        VK_TRY(screen(Pass::motionSky, "motion_sky.frag.spv", motionSky));
+        VK_TRY(screen(Pass::temporal, "temporal.frag.spv", temporal));
+        VK_TRY(screen(Pass::resolve, "temporal_present.frag.spv", temporalPresent));
     } else {
         VK_TRY(buildVariants(Pass::triangle, "triangle.vert.spv", "triangle.frag.spv"));
     }
@@ -238,6 +290,10 @@ VkResult Pipelines::reloadSurface(VkDevice device, std::string path) {
 
 void Pipelines::clear(VkDevice device) {
     format = VK_FORMAT_UNDEFINED;
+    for (auto* p : {&motion, &motionDepth, &motionBlend, &motionSky, &temporal, &temporalPresent}) {
+        vkDestroyPipeline(device, *p, nullptr);
+        *p = VK_NULL_HANDLE;
+    }
     vkDestroyPipeline(device, depth, nullptr);
     vkDestroyPipeline(device, maskedDepth, nullptr);
     vkDestroyPipeline(device, prepassed, nullptr);

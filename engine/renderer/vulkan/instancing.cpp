@@ -68,9 +68,9 @@ void Instancing::Pipeline::clear(VkDevice device) {
 
 VkResult Instancing::init(Resources& r, const Pipeline& pipeline) {
     pipeline_ = &pipeline;
-    const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, slots};
+    const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * slots};
     const VkDescriptorPoolCreateInfo pool{.sType   = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-                                          .maxSets = 1,
+                                          .maxSets = 2,
                                           .poolSizeCount = 1,
                                           .pPoolSizes    = &size};
     VK_TRY(vkCreateDescriptorPool(r.device, &pool, nullptr, &pool_));
@@ -79,12 +79,43 @@ VkResult Instancing::init(Resources& r, const Pipeline& pipeline) {
                                             .descriptorSetCount = 1,
                                             .pSetLayouts        = &pipeline.layout};
     VK_TRY(vkAllocateDescriptorSets(r.device, &alloc, &set));
+    VK_TRY(vkAllocateDescriptorSets(r.device, &alloc, &motionSet));
     // Ordinary single-object draws share the vertex shaders and require valid descriptors.
     for (unsigned i = 0; i < slots; ++i)
         VK_TRY(reserve(r, Slot(i), 64));
     return VK_SUCCESS;
 }
+// Reuse the identity binding for motion. The two layouts are identical,
+// including the four-storage-buffer vertex-stage limit on smaller GPUs.
+VkResult Instancing::prepareMotion(Resources& r, std::span<const MotionWord> words) {
+    if (words.size_bytes() > r.maxStorageBytes) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if (words.size_bytes() > motion.capacity) {
+        Buffer next;
+        const auto size = std::min<size_t>(std::bit_ceil(words.size_bytes()), r.maxStorageBytes);
+        VK_TRY(r.makeStream(next, size, 0));
+        motion.swap(next);
+    }
+    VkDescriptorBufferInfo info[4]{};
+    VkWriteDescriptorSet writes[4]{};
+    uint32_t i = 0;
+    for (auto slot : {population, indices, poses, identities}) {
+        const auto& b = slot == identities ? motion : buffers_[slot];
+        info[i]       = {b.handle, 0, b.capacity};
+        writes[i]     = {.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                         .dstSet          = motionSet,
+                         .dstBinding      = uint32_t(slot),
+                         .descriptorCount = 1,
+                         .descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                         .pBufferInfo     = &info[i]};
+        ++i;
+    }
+    vkUpdateDescriptorSets(r.device, i, writes, 0, nullptr);
+    stats_.buffer_bytes += motion.size;
+    return motion.write(words.data(), words.size_bytes());
+}
+
 void Instancing::clear(VkDevice device) {
+    motion.reset();
     vkDestroyDescriptorPool(device, pool_, nullptr);
     for (auto& buffer : buffers_)
         buffer.reset();
@@ -108,7 +139,8 @@ VkResult Instancing::collect(VkDevice device, engine::profile::Frame& frame) {
 }
 
 VkResult Instancing::prepare(Resources& r, const engine::InstanceScene& scene,
-                             const engine::Camera& camera, float aspect, uint32_t shadowPasses) {
+                             const engine::Camera& camera, float aspect, uint32_t shadowPasses,
+                             float guard) {
     using engine::Submission;
     const auto n = static_cast<uint32_t>(scene.instances.size());
     modelCount_  = n ? static_cast<uint32_t>(scene.models.size()) : 0;
@@ -123,7 +155,7 @@ VkResult Instancing::prepare(Resources& r, const engine::InstanceScene& scene,
     indirect_            = compute_ || scene.submission == Submission::Indirect;
     const auto matrix =
         engine::view_projection(camera.position, camera.yaw, camera.pitch, aspect, camera.nearest,
-                                camera.farthest, camera.focal_length);
+                                camera.farthest, camera.focal_length / guard);
     const auto walls = occlusion ? uint32_t(scene.occluders.size()) : 0u;
     view_            = View{engine::Frustum(matrix), camera.position, 0, n, modelCount_, walls, 0};
     counts_.assign(modelCount_, 0);

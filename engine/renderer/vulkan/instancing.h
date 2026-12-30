@@ -12,12 +12,15 @@ public:
         VkResult init(VkDevice device);
         void clear(VkDevice device);
     };
-    VkDescriptorSet set{};
+    VkDescriptorSet set{}, motionSet{};
+    Buffer motion;
+    VkResult prepareMotion(Resources& resources, std::span<const MotionWord> words);
     VkResult init(Resources& resources, const Pipeline& pipeline);
     void clear(VkDevice device);
     VkResult collect(VkDevice device, engine::profile::Frame& frame);
     VkResult prepare(Resources& resources, const engine::InstanceScene& scene,
-                     const engine::Camera& camera, float aspect, uint32_t shadowPasses);
+                     const engine::Camera& camera, float aspect, uint32_t shadowPasses,
+                     float guard = 1);
     void setDrawCount(uint32_t count) { stats_.draws = count; }
     void dispatch(VkCommandBuffer cmd) const;
     // Only expose streams read or written by this submission.
@@ -35,10 +38,11 @@ public:
     }
 
     template <class Emit>
-    void draw(bool shadow, Emit emit) const {
+    void draw(bool shadow, Emit emit, bool reverse = false) const {
         const uint32_t first = shadow ? modelCount_ * 2 : 0;
         const uint32_t end   = shadow ? modelCount_ * 3 : modelCount_ * 2;
-        for (uint32_t slot = first; slot < end; ++slot) {
+        for (uint32_t i = first; i < end; ++i) {
+            const uint32_t slot = reverse ? end - 1 - i + first : i;
             const auto& command = commands_[slot];
             if (!command.args.instanceCount && (shadow || !compute_)) continue;
             const auto& model = models_[shadow ? slot - first : slot / 2];

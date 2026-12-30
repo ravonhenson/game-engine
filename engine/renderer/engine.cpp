@@ -1,5 +1,6 @@
 #include "engine/engine.h"
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -155,9 +156,15 @@ bool Engine::reload_surface(const std::string& path) {
 }
 bool Engine::render(const Camera& camera, std::span<const Draw> objects, PointLight light,
                     Lighting lighting, const char* capture, const InstanceScene& instances,
-                    HdrImage* hdr) {
+                    HdrImage* hdr, TemporalImage* temporal) {
     if (!impl) return false;
     const auto limit = impl->state->resources.maxLights;
+    const bool taa   = lighting.antialiasing && lighting.temporal_aa;
+    if (!(lighting.render_scale >= .5f && lighting.render_scale <= 1.f) ||
+        lighting.temporal_view < TemporalView::color ||
+        lighting.temporal_view > TemporalView::weight ||
+        (!taa && (temporal || lighting.temporal_view != TemporalView::color)))
+        return false;
     if (lighting.light_mode < LightMode::automatic ||
         lighting.light_mode > LightMode::single_pass || lighting.points.size() > limit ||
         lighting.spots.size() > limit - lighting.points.size())
@@ -197,9 +204,14 @@ bool Engine::render(const Camera& camera, std::span<const Draw> objects, PointLi
                 effects[selected->slot].program.packed)
                 return false;
         }
-        return item.material.alpha.valid() &&
-               impl->state->assets.owns(item.mesh, item.material.texture) && item.scale.x &&
-               item.scale.y && item.scale.z;
+        if (!item.material.alpha.valid() ||
+            !impl->state->assets.owns(item.mesh, item.material.texture) || !item.scale.x ||
+            !item.scale.y || !item.scale.z)
+            return false;
+        const auto previous = item.motion.previous_positions;
+        return previous.empty() ||
+               (previous.size() == impl->state->resources.mesh(item.mesh).vertexCount &&
+                std::ranges::all_of(previous, finite));
     };
     for (const auto& item : objects)
         if (!valid(item)) return false;
@@ -225,7 +237,7 @@ bool Engine::render(const Camera& camera, std::span<const Draw> objects, PointLi
                 return false;
     }
     const auto result =
-        impl->state->drawFrame(camera, objects, light, lighting, capture, instances, hdr);
+        impl->state->drawFrame(camera, objects, light, lighting, capture, instances, hdr, temporal);
     if (result != VK_SUCCESS) std::cerr << "Draw failed (" << result << ")\n";
     return result == VK_SUCCESS;
 }

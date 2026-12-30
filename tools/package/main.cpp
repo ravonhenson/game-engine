@@ -107,10 +107,16 @@ void copy_scenes(const Project& project, const fs::path& dest, Cooker* cooker = 
 void export_shaders(const fs::path& root, const fs::path& dest) {
     const auto shader = root / "shaders/scene.frag";
     fs::create_directories(dest / "shaders");
-    for (auto name : {"triangle.vert.spv", "triangle.frag.spv", "scene.vert.spv", "scene.frag.spv",
-                      "shadow.vert.spv", "shadow_mask.vert.spv", "shadow_mask.frag.spv",
-                      "fullscreen.vert.spv", "tone.frag.spv", "antialias.frag.spv", "cull.comp.spv",
-                      "depth.vert.spv", "pyramid.comp.spv", "clusters.comp.spv"}) {
+    for (auto name : {"triangle.vert.spv",    "triangle.frag.spv",
+                      "scene.vert.spv",       "scene.frag.spv",
+                      "shadow.vert.spv",      "shadow_mask.vert.spv",
+                      "shadow_mask.frag.spv", "fullscreen.vert.spv",
+                      "tone.frag.spv",        "antialias.frag.spv",
+                      "cull.comp.spv",        "depth.vert.spv",
+                      "pyramid.comp.spv",     "clusters.comp.spv",
+                      "motion.vert.spv",      "motion.frag.spv",
+                      "motion_sky.frag.spv",  "transparency.frag.spv",
+                      "temporal.frag.spv",    "temporal_present.frag.spv"}) {
         const auto output = dest / "shaders" / name;
         fs::copy_file(fs::path(SHADER_DIR) / name, output);
     }

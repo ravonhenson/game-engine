@@ -19,7 +19,7 @@ constexpr uint32_t index(PassId id) {
 constexpr uint32_t unused = UINT32_MAX;
 
 enum class Lifetime { transient, persistent, history, external };
-enum class Format { hdr, depth, surface, buffer };
+enum class Format { hdr, depth, surface, buffer, metadata, mask };
 struct Description {
     Format format;
     uint32_t width = 0, height = 0;  // Buffers are imported, with sizes supplied at binding.
@@ -106,7 +106,9 @@ private:
 // A snapshot of the most recently accepted submission. Byte counts are actual
 // device allocations. Imported window images have no engine-owned allocation.
 struct Inspection {
-    uint64_t submission = 0, previous_history = 0;
+    uint64_t submission = 0, previous_history = 0, previous_temporal = 0;
+    uint32_t render_width = 0, render_height = 0;
+    float jitter_x = 0, jitter_y = 0;  // Render pixels, positive right/down.
     uint32_t frame_slot = 0, pooled_images = 0, history_images = 0;
     Plan plan;
     std::vector<uint64_t>

@@ -23,15 +23,16 @@ layout(push_constant) uniform Object {
     uvec4 batch;
 };
 
+mat4 instancePlacement(vec3 at, float yaw, float scale) {
+    float s = sin(yaw) * scale, c = cos(yaw) * scale;
+    return mat4(vec4(c,0,-s,0),vec4(0,scale,0,0),vec4(s,0,c,0),vec4(at,1));
+}
 mat4 objectTransform(out uint objectId) {
     objectId = batch.y;
     if ((batch.x & 1u) == 0u) return model;
     Instance inst = instances[indices[batch.y + gl_InstanceIndex]];
     objectId = inst.objectId;
-    float s = sin(inst.yaw) * inst.scale, c = cos(inst.yaw) * inst.scale;
-    mat4 placement = mat4(vec4(c,0,-s,0),vec4(0,inst.scale,0,0),
-                          vec4(s,0,c,0),vec4(inst.position,1));
-    mat4 m = placement * model;
+    mat4 m = instancePlacement(inst.position,inst.yaw,inst.scale) * model;
     if (batch.z > 0) {
         uint base = inst.pose * batch.z;
         mat4 skin = weights.x * poses[base + joints.x];

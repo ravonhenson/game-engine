@@ -119,6 +119,23 @@ int exercise(VulkanState& state) {
             CHECK(correct);
         }
     }
+    // Changing render scale must not churn a fixed-size shadow atlas.
+    Plan scaled;
+    scaled.transients = {{{Format::depth, 128, 128}}, {{Format::hdr, 32, 32}}};
+    pool.trim(scaled);
+    CHECK(pool.count() == 0 && pool.bytes() == 0);
+    CHECK(pool.bind(r, state.target.format, scaled) == VK_SUCCESS);
+    const auto atlas  = pool[0]->handle;
+    const auto before = r.allocations.count;
+    for (uint32_t width : {24, 48, 32}) {
+        scaled.transients[1].description.width = width;
+        pool.trim(scaled);
+        CHECK(pool.count() == 1);
+        CHECK(pool.bind(r, state.target.format, scaled) == VK_SUCCESS);
+        CHECK(pool[0]->handle == atlas && pool[1]->extent.width == width);
+        CHECK(pool.bytes() == pool[0]->size + pool[1]->size);
+    }
+    CHECK(r.allocations.count == before + 3);
     return 0;
 }
 

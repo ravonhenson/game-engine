@@ -36,11 +36,21 @@ struct ModelInfo {
     std::vector<SpotLight> spots;
 };
 
-// Optional synchronous readback before tone mapping, spatial AA or UI.
+// Optional synchronous readback before tone mapping, anti-aliasing or UI.
 // Interleaved linear RGBA, top row first. Packed effects return their raw output.
 struct HdrImage {
     uint32_t width{}, height{};
     std::vector<float> rgba;
+};
+
+// Synchronous diagnostics before presentation sharpening, debug views or UI.
+// Motion RG = current minus previous position in output pixels (no jitter).
+// BA = predicted previous and current log2 view depth, at render resolution.
+// Result RGB = linear display color at output resolution. Alpha holds the
+// historical contribution or the negative of a TemporalRejection value.
+enum class TemporalRejection { cold = 1, surface, depth, outside, reactive };
+struct TemporalImage {
+    HdrImage motion, result;
 };
 
 struct RendererOptions {
@@ -103,7 +113,8 @@ public:
     [[nodiscard]] bool render(const Camera& camera, std::span<const Draw> objects,
                               PointLight light = {}, Lighting lighting = {},
                               const char* capture_png        = nullptr,
-                              const InstanceScene& instances = {}, HdrImage* hdr = nullptr);
+                              const InstanceScene& instances = {}, HdrImage* hdr = nullptr,
+                              TemporalImage* temporal = nullptr);
 
 private:
     friend class OverlayRenderer;

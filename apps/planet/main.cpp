@@ -7,6 +7,7 @@
 #include <string_view>
 #include <vector>
 
+#include "../../tools/aa_options.h"
 #include "engine/landscape.h"
 #include "engine/planet_math.h"
 #include "engine/runtime.h"
@@ -308,6 +309,7 @@ struct Session {
     bool show_shelter, show_cave;
     Viewpoint start_view;
     ZoomBenchmark* benchmark;
+    render_tools::AntiAliasing aa;
     bool shore_start = false;
     Overlay overlay{app};
     Panel panel{};
@@ -363,6 +365,10 @@ struct Session {
         if (land && !capture) water_seconds += std::chrono::duration<double>(elapsed).count();
         if (benchmark && land) benchmark->advance(orbit);
         overlay.begin(keys, dt);
+        if (!benchmark && !capture && !overlay.wants_keyboard()) {
+            if (keys.pressed(Key::T)) aa.toggle();
+            if (keys.pressed(Key::V)) aa.cycleView();
+        }
         const auto command = walk ? stroll() : fly(dt);
         if (land) {
             // Uploads may take longer in flight than while walking, where a hitch shows.
@@ -388,6 +394,7 @@ struct Session {
         if (walk) rise(30'000);
         panel.forget();
         view.forget();
+        app.reset_history();
         land = std::move(coming);
         sun  = overhead_sun();
         if (data()) view.upload(*land->world, panel.layer);
@@ -576,7 +583,7 @@ struct Session {
         if (walk) walk->step();
     }
     Result present(const runtime::Frame& frame) {
-        const bool take  = capture && frame.index == 2;
+        const bool take  = capture && frame.index == (aa.temporal() ? 16 : 2);
         const char* path = take ? capture : nullptr;
         if (!draw(frame.batch.alpha, path)) return Result::failed;
         return (take || (benchmark && benchmark->finished(app, orbit.distance())))
@@ -588,9 +595,14 @@ struct Session {
         const auto from       = viewer(alpha);
         const double altitude = planet_math::length(from.position) - land->world->surface.radius();
         // Data appears once the view has risen high enough for it.
-        if (data() && altitude > .9 * View::lowest) return view.render(orbit, altitude, path);
-        const auto frame =
+        if (data() && altitude > .9 * View::lowest) {
+            Lighting lighting;
+            aa.apply(lighting);
+            return view.render(orbit, altitude, path, lighting);
+        }
+        auto frame =
             land->landscape.frame(from, sun, panel.clouds && !data(), cloud_seconds, water_seconds);
+        aa.apply(frame.lighting);
         if (benchmark) benchmark->passes = frame.lighting.shadow_passes();
         return app.render(frame.camera, frame.draws, {}, frame.lighting, path);
     }
@@ -601,12 +613,14 @@ int main(int argc, char** argv) try {
     const char* capture = nullptr;
     std::optional<ZoomBenchmark> benchmark;
     RendererOptions renderer;
+    render_tools::AntiAliasing aa;
     bool gpuTiming = false, graphTiming = false;
     int seed       = 37;
     Viewpoint view = Viewpoint::normal;
     bool on_foot = false, show_shelter = false, show_cave = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view key = argv[i];
+        if (aa.parse(key, i, argc, argv)) continue;
         if (key == "--preview" && i + 1 < argc)
             capture = argv[++i];
         else if (key == "--seed" && i + 1 < argc)
@@ -642,8 +656,10 @@ int main(int argc, char** argv) try {
                 "[--shelter | "
                 "--cave | --coast | "
                 "--hills] "
-                "[--preview path.png]");
+                "[--aa off|spatial|temporal] [--taa-view color|motion|rejection|weight] [--scale "
+                "0.5..1] [--preview path.png]");
     }
+    aa.select(!benchmark && !capture);
     if (benchmark && (capture || on_foot || show_shelter || show_cave || view != Viewpoint::normal))
         throw std::invalid_argument("--zoom-bench requires the standard orbit view");
     if (gpuTiming && !benchmark) throw std::invalid_argument("Timing options require --zoom-bench");
@@ -668,12 +684,20 @@ int main(int argc, char** argv) try {
         std::cout << "Zoom benchmark   validation "
                   << (renderer.validation ? "requested" : "not requested") << "   GPU timestamps "
                   << (gpuTiming && app.stats().timestamp_bits ? "on" : "off")
-                  << "   frames in flight " << renderer.frames_in_flight << "\n";
+                  << "   frames in flight " << renderer.frames_in_flight << "   AA " << aa.name()
+                  << "   scale " << aa.scale << "\n";
     }
     app.minimum_size(760, 520);
     const auto result = runtime::run({60, 3, capture != nullptr}, [&] {
-        return Session{app,          capture,   seed, on_foot || show_shelter || show_cave,
-                       show_shelter, show_cave, view, benchmark ? &*benchmark : nullptr};
+        return Session{app,
+                       capture,
+                       seed,
+                       on_foot || show_shelter || show_cave,
+                       show_shelter,
+                       show_cave,
+                       view,
+                       benchmark ? &*benchmark : nullptr,
+                       aa};
     });
     if (capture) return result == Result::complete ? 0 : 1;
     return result == Result::failed ? 1 : 0;

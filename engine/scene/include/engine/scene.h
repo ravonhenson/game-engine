@@ -73,6 +73,8 @@ struct SpotLight {
 // "single_pass" evaluates every light with the original depth-writing pass.
 enum class LightMode { automatic, clustered, all, single_pass };
 
+enum class TemporalView { color, motion, rejection, weight };
+
 struct Lighting {
     Vec3 sun_direction{-.6f, 1.f, .45f};
     Vec3 sun_radiance{3.8f, 3.25f, 2.65f};
@@ -91,6 +93,13 @@ struct Lighting {
     LightId sun_id{};
     std::span<const SpotLight> spots{};
     LightMode light_mode = LightMode::automatic;
+    // antialiasing is the master switch. Spatial AA remains available without history.
+    bool temporal_aa           = false;
+    TemporalView temporal_view = TemporalView::color;
+    float render_scale = 1;  // [0.5, 1] of the output size. UI and temporal history stay native.
+    bool reactive_sky  = false;  // Procedural background with no stable world direction.
+    // Optional history confidence in a custom resolve's alpha (0 rejects, 1 trusts).
+    bool resolve_confidence = false;
     uint32_t shadow_passes() const { return shadows ? (cascaded_shadows ? 3u : 1u) : 0u; }
 };
 
@@ -120,6 +129,13 @@ struct Material {
     Alpha alpha{};
     MaterialId material_id{};
 };
+struct Motion {
+    bool reset    = false;  // Teleport, topology change or other discontinuity this submission.
+    bool reactive = false;  // Shading with no correspondence, such as animated transparency.
+    // Optional previous submitted local position per vertex, borrowed through render().
+    // Supply for deforming meshes with stable topology. Skinning is tracked separately.
+    std::span<const Vec3> previous_positions{};
+};
 struct Draw {
     Mesh mesh;
     Material material;
@@ -132,6 +148,7 @@ struct Draw {
     std::optional<Mat4> world_matrix{};
 
     ObjectId object_id{};
+    Motion motion{};
 
     Mat4 matrix() const {
         if (world_matrix) return *world_matrix;
@@ -160,5 +177,7 @@ struct InstanceScene {
     uint32_t joints       = 0;      // zero disables skinning
     Submission submission = Submission::Instanced;
     std::span<const Occluder> occluders{};
+    std::span<const ObjectId>
+        reset_motion{};  // Discontinuous instances, keyed independently of order.
 };
 }  // namespace engine

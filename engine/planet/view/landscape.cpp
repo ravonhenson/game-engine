@@ -49,14 +49,17 @@ struct Landscape::Impl {
         Mesh mesh;
         Point anchor;
         float tree_bound;
+        ObjectId object = ObjectId::create();
     };
     struct LoadedRoof {
         Cave cave;
         Mesh mesh;
+        ObjectId object = ObjectId::create();
     };
     std::map<std::size_t, LoadedRoof> roofs;
     void stream(Point eye);
     Mesh cube{};
+    std::vector<ObjectId> blockIds;
     Engine& app;
     const Surface& surface;
     EffectId sky;
@@ -80,6 +83,11 @@ void Landscape::Impl::stream(Point eye) {
     // The margin avoids repeated uploads when crossing the draw distance.
     const auto active = surface.nearby(eye, 2100);
     if (!active.blocks.empty() && cube == Mesh{}) make_cube();
+    if (!active.blocks.empty() && blockIds.empty()) {
+        blockIds.reserve(surface.blocks().size());
+        for (size_t i = 0; i < surface.blocks().size(); ++i)
+            blockIds.push_back(ObjectId::create());
+    }
     if (active.blocks.empty() && cube != Mesh{}) app.release_mesh(cube);
     std::erase_if(roofs, [&](auto& entry) {
         const auto id = entry.first;
@@ -121,6 +129,7 @@ void Landscape::apply(Surface& surface, Planet& owner, Edits edits, const Viewer
     if (my.next.valid()) my.arriving = my.next.get();
     my.receive(1e9);
     surface.apply(owner, std::move(edits));
+    my.blockIds.clear();
     my.rebuilt = 0;
     if (surface.changes().empty()) {
         my.stream(viewer.position);
@@ -169,7 +178,7 @@ void Landscape::Impl::receive(double milliseconds) {
             shown.erase(it);
         }
         if (!patch.indices.empty())
-            shown[patch.key] = {uploaded[i], patch.anchor, patch.tree_bound};
+            shown.emplace(patch.key, Shown{uploaded[i], patch.anchor, patch.tree_bound});
     }
     arriving.clear();
     uploaded.clear();
@@ -220,11 +229,12 @@ Landscape::Frame Landscape::frame(const Viewer& viewer, Direction sun, bool clou
     // From the haze on the ground to the darkness of space.
     const double space = fade(high, 4000, 60'000);
     Frame frame{.camera = viewer.camera(radius)};
-    auto& light         = frame.lighting;
-    light.shadows       = viewer.clearance < 150;
-    light.shadow_extent = 110;
-    light.effect        = impl_->sky;
-    light.sun_direction = viewer.turn_view(sun);
+    auto& light              = frame.lighting;
+    light.shadows            = viewer.clearance < 150;
+    light.shadow_extent      = 110;
+    light.effect             = impl_->sky;
+    light.resolve_confidence = true;
+    light.sun_direction      = viewer.turn_view(sun);
     const auto &r = viewer.right, &u = viewer.up, &b = viewer.back;
     light.parameters[0] = {float(r.x), float(u.x), float(b.x), float(space)};
     light.parameters[1] = {float(r.y), float(u.y), float(b.y), float(radius)};
@@ -269,6 +279,7 @@ Landscape::Frame Landscape::frame(const Viewer& viewer, Direction sun, bool clou
         draw.material.effect       = EffectId{impl_->sky.slot + 1};
         draw.material.parameters.x = trees ? 1.f : 0.f;
         draw.cast_shadows          = caster;
+        draw.object_id             = shown.object;
         viewer.put(draw, shown.anchor, {});
         (trees ? woods : frame.draws).push_back(draw);
     }
@@ -285,6 +296,7 @@ Landscape::Frame Landscape::frame(const Viewer& viewer, Direction sun, bool clou
         draw.material.effect       = EffectId{impl_->sky.slot + 1};
         draw.material.parameters.x = 2;
         draw.cast_shadows          = light.shadows && distance < 210 + cave_reach;
+        draw.object_id             = loaded.object;
         viewer.put(draw, rock.origin, {});
         frame.draws.push_back(draw);
     }
@@ -296,6 +308,7 @@ Landscape::Frame Landscape::frame(const Viewer& viewer, Direction sun, bool clou
             const bool caster = light.shadows && distance < 210 + b.bound;
             if (!caster && !frustum.intersects(viewer.to_view(b.center), b.bound)) continue;
             Draw draw{impl_->cube, {impl_->app.white_texture()}, {}};
+            draw.object_id       = impl_->blockIds[id];
             draw.scale           = b.size;
             draw.material.tint   = b.tint;
             draw.material.effect = EffectId{};

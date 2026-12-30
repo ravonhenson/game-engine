@@ -15,6 +15,7 @@ namespace gpu {
 // lifetimes share the same VkImage. Across frames we retain the high-water set.
 class TargetPool {
 public:
+    void trim(const engine::graph::Plan& plan);
     VkResult bind(Resources& resources, VkFormat format, const engine::graph::Plan& plan);
     const Image* operator[](uint32_t physical) const { return bound_[physical]; }
     uint64_t bytes() const { return bytes_; }
@@ -61,6 +62,11 @@ public:
         scene,
         hdrCapture,
         resolve,
+        motion,
+        transparency,
+        temporal,
+        temporalCapture,
+        temporalPresent,
         antialias,
         capture,
         clusterCounts,
@@ -69,12 +75,16 @@ public:
     // Called with the device idle. Retain history on same-size swapchain recovery.
     bool resize(VkExtent2D extent, VkFormat format);
     void clear();
-    void invalidate() { historySubmission_ = 0; }
+    void invalidate() { historySubmission_ = temporalSubmission_ = 0; }
+    uint64_t temporalPrevious(engine::EffectId effect) const {
+        return effect == temporalEffect_ ? temporalSubmission_ : 0;
+    }
 
     VkResult prepare(Resources& resources, FrameResources& frame, const Instancing& instances,
                      const Swapchain& target, uint32_t slot, uint32_t image, const Buffer& capture,
-                     const Buffer& linear, const ClusterFrame& clusters,
-                     const engine::Lighting& lighting, bool scene, bool history);
+                     const Buffer& linear, const Buffer& diagnostics, const ClusterFrame& clusters,
+                     const TemporalUniforms& temporal, const engine::Lighting& lighting, bool scene,
+                     bool history);
     const auto& steps() const { return current_->plan.steps; }
     Operation operation(engine::graph::PassId id) const {
         return current_->ops[engine::graph::index(id)];
@@ -90,6 +100,8 @@ private:
         bool scene, shadows, aa, capture, instances, indirect, compute, poses;
         bool history, previous, recycled;
         bool lights, reuseDepth, clustered, clusterStats, linear;
+        bool taa, temporalPrevious, temporalRecycled, diagnostics, transparency;
+        uint32_t width, height;
         auto operator<=>(const Key&) const = default;
     };
     enum class Source {
@@ -113,7 +125,16 @@ private:
         poses,
         arguments,
         bounds,
-        identities
+        identities,
+        confidence,
+        motionData,
+        velocity,
+        tags,
+        filtered,
+        metadata,
+        previousColor,
+        previousMetadata,
+        temporalReadback
     };
     struct Program {
         engine::graph::Plan plan;
@@ -126,12 +147,24 @@ private:
     VkFormat format_{};
     std::map<Key, Program> programs_;
     std::array<TargetPool, maxFramesInFlight> pools_;
+    std::array<VkExtent2D, maxFramesInFlight> poolExtent_{};
     struct History {
-        std::unique_ptr<Image> image;
+        std::shared_ptr<Image> image;
         bool written{};
     };
     std::array<History, 2> history_;
+    // Hold replaced internal-resolution images through each slot's last reader.
+    std::array<std::array<std::shared_ptr<Image>, 2>, maxFramesInFlight> retained_;
     uint32_t destination_{};
+    struct TemporalTargets {
+        std::unique_ptr<Image> color, metadata;
+        bool written{};
+    };
+    std::array<TemporalTargets, 2> temporal_;
+    uint32_t temporalDest_{};
+    uint64_t temporalSubmission_{};
+    engine::EffectId temporalEffect_{};
+    float jitterX_{}, jitterY_{};
     uint64_t historySubmission_{};
     engine::EffectId historyEffect_{}, currentEffect_{};
 

@@ -176,6 +176,23 @@ struct ZoomBenchmark {
     unsigned overlapped = 0;
     profile::Clock::time_point lastRendered{};
     profile::Frame cpu;
+    uint64_t worstSubmission = 0;
+    profile::Frame worstResult, longestGpu;
+
+    static void printPasses(const char* label, const profile::Frame& sample) {
+        std::cout << label << "   submission " << sample.completed_submission << "\n";
+        if (sample.previous_upload_gpu_ms)
+            std::cout << "  Upload " << sample.previous_upload_bytes << " bytes   GPU ms "
+                      << *sample.previous_upload_gpu_ms << "\n";
+        if (sample.previous_before_graph_ms)
+            std::cout << "  Before first pass   GPU ms " << *sample.previous_before_graph_ms
+                      << "\n";
+        for (const auto& p : sample.previous_passes) {
+            std::cout << "  " << p.name << "   CPU record ms " << p.record_ms;
+            if (p.gpu_ms) std::cout << "   GPU ms " << *p.gpu_ms;
+            std::cout << '\n';
+        }
+    }
 
     void advance(Orbit& orbit) {
         if (frame > warmup && frame <= 300 && orbit.descending() &&
@@ -193,6 +210,10 @@ struct ZoomBenchmark {
             throw std::runtime_error("Missing or out-of-order zoom sample");
         ++completed;
         if (result.previous_gpu_ms) gpu.push_back(*result.previous_gpu_ms);
+        if (!result.previous_passes.empty()) {
+            if (result.completed_submission == worstSubmission) worstResult = result;
+            if (result.previous_gpu_ms > longestGpu.previous_gpu_ms) longestGpu = result;
+        }
     }
     bool finished(Engine& app, double distance) {
         // End-to-end intervals for the same 510 submissions in either scheduling mode.
@@ -216,12 +237,13 @@ struct ZoomBenchmark {
         presents.push_back(sample.present_ms);
         latency.push_back(*sample.poll_to_present_ms);
         if (elapsed > worst) {
-            worst          = elapsed;
-            worstDistance  = distance;
-            worstStreaming = lastStreaming;
-            worstFrame     = frame;
-            worstPasses    = passes;
-            cpu            = sample;
+            worst           = elapsed;
+            worstDistance   = distance;
+            worstStreaming  = lastStreaming;
+            worstFrame      = frame;
+            worstSubmission = stats.submitted;
+            worstPasses     = passes;
+            cpu             = sample;
         }
         if (frame != total) return false;
         std::vector<profile::Frame> remaining;
@@ -259,6 +281,17 @@ struct ZoomBenchmark {
                   << cpu.record_ms << "   submit " << cpu.submit_ms << "   present "
                   << cpu.present_ms << "\n";
         if (cpu.previous_gpu_ms) std::cout << "Reused slot GPU ms " << *cpu.previous_gpu_ms << "\n";
+        if (!cpu.previous_passes.empty()) {
+            if (worstResult.completed_submission != worstSubmission)
+                throw std::runtime_error("Missing pass timings for the slowest zoom frame");
+            printPasses("Prior use of the same slot", cpu);
+            printPasses("Slowest frame", worstResult);
+            if (longestGpu.completed_submission &&
+                longestGpu.completed_submission != worstSubmission &&
+                longestGpu.completed_submission != cpu.completed_submission)
+                printPasses("Longest GPU interval", longestGpu);
+            std::cout << "Graph attachments peak " << app.inspect_graph().peak_bytes << " bytes\n";
+        }
         if (!gpu.empty()) {
             std::cout << "Slowest frame GPU ms " << gpu[worstFrame - warmup - 1] << "\n";
             report("GPU", gpu);
@@ -568,7 +601,7 @@ int main(int argc, char** argv) try {
     const char* capture = nullptr;
     std::optional<ZoomBenchmark> benchmark;
     RendererOptions renderer;
-    bool gpuTiming = false;
+    bool gpuTiming = false, graphTiming = false;
     int seed       = 37;
     Viewpoint view = Viewpoint::normal;
     bool on_foot = false, show_shelter = false, show_cave = false;
@@ -585,6 +618,8 @@ int main(int argc, char** argv) try {
             renderer.frames_in_flight = value == "1" ? 1 : 2;
         } else if (key == "--gpu-timing")
             gpuTiming = true;
+        else if (key == "--profile-graph")
+            graphTiming = gpuTiming = true;
         else if (key == "--no-validation")
             renderer.validation = false;
         else if (key == "--zoom-bench")
@@ -601,7 +636,8 @@ int main(int argc, char** argv) try {
             on_foot = true;
         else
             throw std::invalid_argument(
-                "Usage: globe [--zoom-bench [--gpu-timing]] [--no-validation] [--frames-in-flight "
+                "Usage: globe [--zoom-bench [--gpu-timing|--profile-graph]] [--no-validation] "
+                "[--frames-in-flight "
                 "1|2] [--seed N] [--walk] "
                 "[--shelter | "
                 "--cave | --coast | "
@@ -610,7 +646,7 @@ int main(int argc, char** argv) try {
     }
     if (benchmark && (capture || on_foot || show_shelter || show_cave || view != Viewpoint::normal))
         throw std::invalid_argument("--zoom-bench requires the standard orbit view");
-    if (gpuTiming && !benchmark) throw std::invalid_argument("--gpu-timing requires --zoom-bench");
+    if (gpuTiming && !benchmark) throw std::invalid_argument("Timing options require --zoom-bench");
     if (view != Viewpoint::normal &&
         ((on_foot && view != Viewpoint::coast) || show_shelter || show_cave))
         throw std::invalid_argument("Choose a single start view");
@@ -625,7 +661,9 @@ int main(int argc, char** argv) try {
     if (!app.open(1280, 800, "Planet   /   World Editor", styles, nullptr, nullptr, renderer))
         return 1;
     if (benchmark) {
-        const auto detail = gpuTiming ? profile::Detail::frame : profile::Detail::cpu;
+        const auto detail = graphTiming ? profile::Detail::graph
+                            : gpuTiming ? profile::Detail::frame
+                                        : profile::Detail::cpu;
         if (!app.enable_profiling(detail)) return 1;
         std::cout << "Zoom benchmark   validation "
                   << (renderer.validation ? "requested" : "not requested") << "   GPU timestamps "

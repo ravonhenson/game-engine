@@ -193,6 +193,7 @@ Start in [apps/sandbox/playground.cpp](apps/sandbox/playground.cpp). The [public
 - Base color and emission use sRGB. Normals and packed data use linear channels. The renderer shares images, meshes and texture sets. It adds descriptor pools as needed. Every `load_model` call returns independently editable draws. A zero handle or empty draw list indicates failure. Read `app.asset_error()` before the next load.
 - The engine owns loaded assets. At a scene change, `app.release_assets()` waits for GPU work, frees all loaded assets and invalidates their handles. Rebuild draw lists after release. Closing the engine also frees its assets. See [asset ownership and allocation measurements](research/ASSETS.md).
 - PBR and tone mapping are built in. Apps can [supply surface and fullscreen shaders](engine/renderer/README.md) when opening a window. The [sandbox styles](apps/sandbox/styles.h) define the toon, unlit and collage effects.
+- The [render graph](engine/renderer/README.md#render-graph) schedules passes and manages attachments and optional frame history. Run `render_bench bistro --profile-graph` for pass timings and allocation sizes.
 - Source decoding runs on the caller. The renderer batches mesh and texture copies separately from graphics and supports [one or two frames in flight](engine/renderer/README.md#frame-lifecycle). Two is the default. Use `asset_tool cook` to preprocess source data and `asset_viewer` to compare the results. Rebuild after moving the project because development shader and asset paths are set by CMake.
 
 ## Dependency boundaries

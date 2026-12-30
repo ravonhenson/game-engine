@@ -16,10 +16,13 @@ layout(location=5) out vec4 surface;
 layout(location=6) flat out vec3 materialParams;
 layout(location=7) flat out uint surfaceFlags;
 layout(location=8) out float vertexOpacity;
+layout(location=9) flat out uvec3 sceneIds;
+layout(std430,set=2,binding=5) readonly buffer ModelIds { uvec2 modelIds[]; };
 void main() {
     surfaceFlags=batch.x;
     vertexOpacity=(batch.x&4u)!=0u ? vertexColor.a : 1.;
-    mat4 transform = objectTransform();
+    mat4 transform = objectTransform(sceneIds.x);
+    sceneIds.yz = (batch.x & 1u) != 0u ? modelIds[batch.w] : batch.zw;
     materialParams=maps.yzw;
     world = (transform * vec4(position,1)).xyz;
     worldNormal = transpose(inverse(mat3(transform))) * normal;

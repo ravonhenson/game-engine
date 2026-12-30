@@ -65,7 +65,8 @@ void writeInstances(Players a, Players b, Players from, Players to, double tick,
             idle ? team * std::numbers::pi_v<float> : std::atan2(float(dx), float(dz));
         const auto phase = uint64_t(tick * frames * (idle ? .47 : 1.63) / siege::tick_rate);
         const auto pose  = uint32_t((phase + i * 13u) % frames) + (idle ? frames : 0);
-        output[i]        = {{x, 0, z}, yaw, team, pose, .94f + .012f * ((i * 7u) % 11u)};
+        output[i]        = {{x, 0, z},        yaw, team, pose, .94f + .012f * ((i * 7u) % 11u),
+                            ObjectId{a[i].id}};
     }
 }
 }  // namespace

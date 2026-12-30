@@ -35,13 +35,14 @@ struct Options {
     int width = 1280, height = 720;
     size_t view    = 0;
     bool benchmark = false, aa = true, shadows = true, studio = false;
-    bool profileShadows = false, cullShadows = true;
+    bool profileShadows = false, profileGraph = false, cullShadows = true;
     RendererOptions renderer;
     Options(int argc, char** argv) {
         const auto usage =
             "Usage: render_bench "
             "sponza|bistro|interior|helmet|boombox|spheres|normals|mirror|uv|FILE [--view 1] "
-            "[--size 1280x720] [--benchmark] [--profile-shadows] [--preview NEW.png] [--no-aa] "
+            "[--size 1280x720] [--benchmark] [--profile-shadows|--profile-graph] [--preview "
+            "NEW.png] [--no-aa] "
             "[--no-shadows] [--no-shadow-culling] [--no-validation] [--frames-in-flight 1|2] "
             "[--studio]";
         if (argc < 2) throw std::invalid_argument(usage);
@@ -52,6 +53,8 @@ struct Options {
                 benchmark = true;
             else if (flag == "--profile-shadows")
                 benchmark = profileShadows = true;
+            else if (flag == "--profile-graph")
+                benchmark = profileGraph = true;
             else if (flag == "--studio")
                 studio = true;
             else if (flag == "--no-aa")
@@ -85,6 +88,8 @@ struct Options {
             } else
                 throw std::invalid_argument(usage);
         }
+        if (profileGraph && profileShadows)
+            throw std::invalid_argument("Choose one profiling detail level");
     }
     fs::path model() const {
         const fs::path base = "build/benchmarks";
@@ -184,6 +189,72 @@ struct ShadowSamples {
         report(total, "Shadow tiles");
     }
 };
+struct GraphSamples {
+    struct Timings {
+        std::string name;
+        std::vector<double> cpu, gpu;
+    };
+    std::vector<Timings> passes;
+    std::vector<double> before;
+
+    void add(const profile::Frame& frame) {
+        if (!frame.previous_before_graph_ms)
+            throw std::runtime_error("Missing initial GPU interval");
+        before.push_back(*frame.previous_before_graph_ms);
+        if (passes.empty())
+            for (const auto& p : frame.previous_passes)
+                passes.push_back({p.name});
+        if (passes.empty() || passes.size() != frame.previous_passes.size())
+            throw std::runtime_error("Missing or changing render graph");
+        for (size_t i = 0; i < passes.size(); ++i) {
+            const auto& p = frame.previous_passes[i];
+            if (!p.gpu_ms || passes[i].name != p.name)
+                throw std::runtime_error("Missing or unexpected pass timing");
+            passes[i].cpu.push_back(p.record_ms);
+            passes[i].gpu.push_back(*p.gpu_ms);
+        }
+    }
+
+    void print(const graph::Inspection& reportData) {
+        const auto& plan = reportData.plan;
+        if (plan.steps.size() != passes.size()) throw std::runtime_error("Unexpected final graph");
+        std::cout << "Render graph at submission " << reportData.submission << "   "
+                  << plan.steps.size() << " passes   " << plan.transients.size()
+                  << " transient images per slot\n";
+        report(before, "  GPU before first pass");
+        for (size_t i = 0; i < passes.size(); ++i) {
+            const auto& step = plan.steps[i];
+            auto& timing     = passes[i];
+            if (timing.name != step.name || timing.cpu.size() != samples)
+                throw std::runtime_error("Incomplete graph sample");
+            std::cout << "  [" << i << "] " << step.name << "   " << step.barriers.size()
+                      << " barriers\n";
+            report(timing.gpu, "    GPU " + step.name);
+            report(timing.cpu, "    CPU " + step.name);
+        }
+        for (const auto& name : plan.removed)
+            std::cout << "  Culled " << name << "\n";
+        for (size_t i = 0; i < plan.resources.size(); ++i) {
+            const auto& r = plan.resources[i];
+            if (r.first == graph::unused) continue;
+            const auto [fmt, width, height] = r.description;
+            std::cout << "  " << r.name << "   ";
+            switch (r.lifetime) {
+                case graph::Lifetime::transient: std::cout << "transient #" << r.physical; break;
+                case graph::Lifetime::history: std::cout << "history"; break;
+                case graph::Lifetime::persistent: std::cout << "persistent"; break;
+                case graph::Lifetime::external: std::cout << "external"; break;
+            }
+            if (fmt != graph::Format::buffer) std::cout << " " << width << "x" << height;
+            std::cout << "   passes " << r.first << "-" << r.last << "   "
+                      << reportData.allocation_bytes[i] << " bytes\n";
+        }
+        std::cout << "Graph attachments (bytes)   active slot " << reportData.active_transient_bytes
+                  << "   pooled all slots " << reportData.pooled_bytes << "   history "
+                  << reportData.history_bytes << "   combined peak " << reportData.peak_bytes
+                  << "\n";
+    }
+};
 }  // namespace
 
 int main(int argc, char** argv) try {
@@ -206,7 +277,9 @@ int main(int argc, char** argv) try {
               << (options.renderer.validation ? "requested" : "not requested")
               << "   frames in flight " << app.stats().frames_in_flight
               << "   renderer before scene " << app.stats().device_memory.bytes << " bytes\n";
-    const auto detail = options.profileShadows ? profile::Detail::shadows : profile::Detail::frame;
+    const auto detail = options.profileGraph     ? profile::Detail::graph
+                        : options.profileShadows ? profile::Detail::shadows
+                                                 : profile::Detail::frame;
     if (options.benchmark && !app.enable_profiling(detail))
         throw std::runtime_error("Profiling unavailable");
     ModelInfo info;
@@ -235,6 +308,7 @@ int main(int argc, char** argv) try {
         if (info.directionals.size() != 1) throw std::runtime_error("Expected the ORCA sun");
         const auto& sun     = info.directionals.front();
         light.sun_direction = sun.direction;
+        light.sun_id        = sun.light_id;
         light.sun_radiance  = sun.radiance * (1.f / 16000);
         light.environment   = .68f;
     }
@@ -278,6 +352,7 @@ int main(int argc, char** argv) try {
     unsigned frame = 0;
     std::vector<double> times, records, intervals, waits, acquires, latency, presents;
     ShadowSamples shadowSamples;
+    GraphSamples graphSamples;
     uint64_t completed  = 0;
     unsigned overlapped = 0;
     auto measure        = [&](const profile::Frame& result) {
@@ -286,9 +361,13 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("Missing or out-of-order GPU timing");
         if (completed == 1)
             std::cout << "First GPU frame including upload " << *result.previous_gpu_ms << " ms\n";
+        if (completed == 1 && result.previous_upload_gpu_ms)
+            std::cout << "Upload batch " << result.previous_upload_bytes << " bytes   GPU ms "
+                      << *result.previous_upload_gpu_ms << "\n";
         if (completed <= warmup) return;
         times.push_back(*result.previous_gpu_ms);
         if (options.profileShadows) shadowSamples.add(result, light.shadow_passes());
+        if (options.profileGraph) graphSamples.add(result);
     };
     auto lastRendered    = Clock::now();
     auto last            = Clock::now();
@@ -363,6 +442,7 @@ int main(int argc, char** argv) try {
                 if (times.size() != samples || records.size() != samples)
                     throw std::runtime_error("Incomplete benchmark");
                 if (options.profileShadows) shadowSamples.print();
+                if (options.profileGraph) graphSamples.print(app.inspect_graph());
                 std::cout << "Prior submission pending at preparation " << overlapped << "/"
                           << samples << "\n";
                 report(records, "CPU record");

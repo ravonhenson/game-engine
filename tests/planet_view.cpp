@@ -45,20 +45,21 @@ int main(int argc, char** argv) {
     CHECK(app.stats().assets.meshes == 1);
     const engine::Draw gone{old, {app.white_texture()}, {0, 0, -3}};
     CHECK(!app.render({}, {&gone, 1}));
-    CHECK(app.set_mesh(first, corners, both) && first == old);
+    CHECK(app.set_mesh(first, corners, both) && first.id == old.id);
+    CHECK(first.geometry_id != old.geometry_id && !app.render({}, {&gone, 1}));
     CHECK(app.stats().assets.meshes == 2);
 
     // An emissive triangle against black has just two colors before the
     // edge pass. Only the contour should gain intermediate coverage.
     {
-        auto triangle              = gone;
+        engine::Draw triangle{first, gone.material, gone.position};
         triangle.material.emission = 1;
         engine::Lighting light{.sun_radiance = {}, .environment = 0, .shadows = false};
         platform::Pixels raw, smooth;
         light.antialiasing = false;
         CHECK(app.render({}, {&triangle, 1}, {}, light, picture));
         CHECK(platform::load_image(picture, raw));
-        CHECK(app.set_mesh(first, corners, both));
+        CHECK(app.set_mesh(first, corners, both) && first == triangle.mesh);
         light.antialiasing = true;
         CHECK(app.render({}, {&triangle, 1}, {}, light, picture));
         CHECK(platform::load_image(picture, smooth));

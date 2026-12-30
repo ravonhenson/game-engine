@@ -1,9 +1,12 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <compare>
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 
 #include "engine/alpha.h"
@@ -11,6 +14,25 @@
 #include "engine/visibility.h"
 
 namespace engine {
+// Zero is anonymous. Applications may supply persistent keys in the low half
+// (for example an entity ID). Generated IDs use the high half, never a draw index.
+template <class Tag>
+struct SceneId {
+    uint32_t value{};
+    constexpr explicit operator bool() const { return value != 0; }
+    constexpr auto operator<=>(const SceneId&) const = default;
+    static SceneId create() {
+        static std::atomic<uint64_t> next{uint64_t{1} << 31};
+        const auto id = next.fetch_add(1, std::memory_order_relaxed);
+        if (id > UINT32_MAX) throw std::overflow_error("scene ID space exhausted");
+        return {static_cast<uint32_t>(id)};
+    }
+};
+using ObjectId   = SceneId<struct ObjectTag>;
+using GeometryId = SceneId<struct GeometryTag>;
+using MaterialId = SceneId<struct MaterialTag>;
+using LightId    = SceneId<struct LightTag>;
+
 // Slot zero is the built-in PBR surface and tone mapper. Application slots
 // start at one in the order supplied to open() and last for the whole session.
 struct EffectId {
@@ -22,12 +44,15 @@ struct EffectProgram {
     std::string surface, resolve;
     // A non-color intermediate requires both stages and applies to the full frame.
     bool packed = false;
+    // Expose the previous submitted scene image to this program's resolve shader.
+    bool history = false;
 };
 using EffectParameters = std::array<std::array<float, 4>, 8>;
 
 struct PointLight {
     Vec3 position, intensity;
     float range{};  // zero for no distance cutoff
+    LightId light_id{};
 };
 
 struct Lighting {
@@ -47,12 +72,14 @@ struct Lighting {
     // Reject ordinary meshes outside each light tile. Disable for reference captures.
     bool cull_shadow_casters = true;
     Vec3 shadow_center{0, 2, 0};  // Center of the single map or outer cascade.
+    LightId sun_id{};
     uint32_t shadow_passes() const { return shadows ? (cascaded_shadows ? 3u : 1u) : 0u; }
 };
 
 // Borrowed handles. The generation identifies the engine and its current asset cache.
 struct Mesh {
     uint32_t id = 0, generation = 0;
+    GeometryId geometry_id{};  // Stable through edits, fresh on storage-slot reuse.
     bool operator==(const Mesh&) const = default;
 };
 struct Texture {
@@ -73,6 +100,7 @@ struct Material {
     Vec3 emissive{};
     bool vertex_colors = false, unlit = false;
     Alpha alpha{};
+    MaterialId material_id{};
 };
 struct Draw {
     Mesh mesh;
@@ -84,6 +112,8 @@ struct Draw {
     bool cast_shadows = true;
     // A composed hierarchy may include shear that a single orientation and scale cannot express.
     std::optional<Mat4> world_matrix{};
+
+    ObjectId object_id{};
 
     Mat4 matrix() const {
         if (world_matrix) return *world_matrix;
@@ -97,8 +127,8 @@ struct Instance {
     Vec3 position;
     float yaw      = 0;
     uint32_t model = 0, pose = 0;
-    float scale       = 1;
-    uint32_t reserved = 0;
+    float scale = 1;
+    ObjectId object_id{};
 };
 struct InstanceModel {
     Draw near_mesh, far_mesh;

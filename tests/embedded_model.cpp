@@ -37,6 +37,13 @@ int main() {
     auto assembly = app.load_model("assembly.gltf");
     CHECK(assembly.size() == 3 && app.asset_error().empty());
     CHECK(assembly[0].mesh == assembly[1].mesh && assembly[0].mesh != assembly[2].mesh);
+    CHECK(assembly[0].object_id && assembly[0].object_id != assembly[1].object_id);
+    CHECK(assembly[0].mesh.geometry_id && assembly[0].material.material_id);
+    CHECK(assembly[0].material.material_id == assembly[1].material.material_id);
+    const auto copy = app.load_model("assembly.gltf");
+    CHECK(copy.size() == assembly.size() && copy.front().object_id != assembly.front().object_id);
+    CHECK(copy.front().mesh.geometry_id == assembly.front().mesh.geometry_id &&
+          copy.front().material.material_id == assembly.front().material.material_id);
     CHECK(app.stats().assets.meshes == 2);
     CHECK(assembly[0].matrix()[12] == -1.6f && assembly[1].matrix()[12] == 1.6f);
     CHECK(app.load_mesh("assembly.gltf").id && app.stats().assets.meshes == 3);

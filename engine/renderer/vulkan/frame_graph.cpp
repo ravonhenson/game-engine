@@ -1,0 +1,368 @@
+#include "vulkan/frame_graph.h"
+
+#include <algorithm>
+#include <iostream>
+
+#include "vulkan/check.h"
+
+namespace gpu {
+using namespace engine::graph;
+
+namespace {
+VkResult create(Resources& r, Image& image, VkFormat surface, Description d,
+                bool transfer = false) {
+    const bool depth  = d.format == Format::depth;
+    const auto format = depth                     ? VK_FORMAT_D32_SFLOAT
+                        : d.format == Format::hdr ? hdrFormat
+                                                  : surface;
+    const auto attachment =
+        depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    VkImageUsageFlags usage = attachment | VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (transfer) usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    return r.makeImage(image, {d.width, d.height}, format, usage);
+}
+
+struct State {
+    VkPipelineStageFlags2 stage{};
+    VkAccessFlags2 access{};
+    VkImageLayout layout{};
+};
+
+State state(Access a, bool depth) {
+    using enum Access;
+    switch (a) {
+        case undefined: return {};
+        case acquired: return {VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT};
+        case colorWrite:
+            return {VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        case depthWrite:
+            return {VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                        VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                    VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+        case sample:
+            return {VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                    depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                          : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        case transferRead:
+            return {VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL};
+        case present:
+            return {VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR};
+        case uniformRead:
+            return {VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                    VK_ACCESS_2_UNIFORM_READ_BIT};
+        case computeRead:
+            return {VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT};
+        case computeWrite:
+            return {VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT};
+        case vertexRead:
+            return {VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT};
+        case indirectRead:
+            return {VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT};
+        case transferWrite:
+            return {VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT};
+        case hostRead: return {VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT};
+    }
+    return {};
+}
+}  // namespace
+
+VkResult TargetPool::bind(Resources& r, VkFormat format, const Plan& plan) {
+    bound_.clear();
+    for (const auto d : plan.transients) {
+        const auto match = std::ranges::find_if(images_, [&](const Entry& e) {
+            return e.format == format && e.spec == d &&
+                   std::ranges::find(bound_, e.image.get()) == bound_.end();
+        });
+        if (match != images_.end()) {
+            bound_.push_back(match->image.get());
+            continue;
+        }
+        auto image = std::make_unique<Image>();
+        VK_TRY(create(r, *image, format, d.description, d.transfer_source));
+        bytes_ += image->size;
+        bound_.push_back(image.get());
+        images_.push_back({d, format, std::move(image)});
+    }
+    return VK_SUCCESS;
+}
+
+FrameGraph::Program FrameGraph::compile(Key key, const Image& env) const {
+    using enum Access;
+    using enum Lifetime;
+    using enum Source;
+    Program program;
+    Graph graph;
+    auto resource = [&](Source source, const char* name, Lifetime lifetime, Description description,
+                        Access initial = undefined) {
+        program.sources.push_back(source);
+        return graph.resource(name, lifetime, description, initial);
+    };
+    auto input = [&](Source source, const char* name, Access initial) {
+        return resource(source, name, persistent, {Format::buffer}, initial);
+    };
+    auto pass = [&](Operation op, const char* name, std::vector<Use> uses, bool sink = false) {
+        program.ops.push_back(op);
+        graph.pass(name, std::move(uses), sink);
+    };
+    const Description display{Format::surface, extent_.width, extent_.height};
+    const Description color{Format::hdr, extent_.width, extent_.height};
+    const auto output = resource(window, "Swapchain", external, display, acquired);
+    std::vector<Use> finish{{output, Access::present}};
+    if (key.scene) {
+        const auto frame = input(camera, "Camera and lights", uniformRead);
+        const auto sky   = resource(Source::environment, "Environment", persistent,
+                                    {Format::hdr, env.extent.width, env.extent.height}, sample);
+        const auto atlas =
+            resource(shadow, "Shadow atlas", transient, {Format::depth, shadowSize, shadowSize});
+        const auto z      = resource(depth, "Scene depth", transient,
+                                     {Format::depth, extent_.width, extent_.height});
+        const auto target = resource(hdr, "Scene HDR", key.history ? history : transient, color,
+                                     key.recycled ? sample : undefined);
+        std::vector<Use> inputs{{frame, uniformRead}};
+        ResourceId drawArgs = ResourceId::invalid;
+        if (key.instances) {
+            const auto items = input(population, "Instances", vertexRead);
+            const auto visible =
+                input(ids, "Instance indices", key.compute ? undefined : vertexRead);
+            inputs.push_back({items, vertexRead});
+            inputs.push_back({visible, vertexRead});
+            if (key.poses)
+                inputs.push_back({input(poses, "Joint palette", vertexRead), vertexRead});
+            if (key.indirect)
+                drawArgs =
+                    input(arguments, "Indirect commands", key.compute ? undefined : indirectRead);
+            if (key.compute) {
+                const auto volumes = input(bounds, "Culling bounds", computeRead);
+                pass(Operation::cull, "Instance cull",
+                     {{items, computeRead},
+                      {volumes, computeRead},
+                      {visible, computeWrite},
+                      {drawArgs, computeWrite}});
+                finish.push_back({drawArgs, hostRead});
+            }
+        }
+        auto casters = inputs;
+        casters.push_back({atlas, depthWrite});
+        pass(Operation::shadows, "Shadows", std::move(casters));
+        if (key.shadows) inputs.push_back({atlas, sample});
+        if (key.instances)
+            inputs.push_back({input(identities, "Model IDs", vertexRead), vertexRead});
+        if (key.indirect) inputs.push_back({drawArgs, indirectRead});
+        inputs.push_back({sky, sample});
+        inputs.push_back({target, colorWrite});
+        inputs.push_back({z, depthWrite});
+        pass(Operation::scene, "Scene", std::move(inputs));
+
+        const auto ldr = key.aa ? resource(resolved, "Resolved color", transient, display) : output;
+        std::vector<Use> resolveInputs{
+            {frame, uniformRead}, {sky, sample}, {target, sample}, {z, sample}, {ldr, colorWrite}};
+        if (key.previous)
+            resolveInputs.push_back(
+                {resource(previous, "Previous HDR", history, color, sample), sample});
+        pass(Operation::resolve, "Resolve", std::move(resolveInputs));
+        if (key.aa) pass(Operation::antialias, "Spatial AA", {{ldr, sample}, {output, colorWrite}});
+    } else {
+        pass(Operation::scene, "Triangle", {{output, colorWrite}});
+    }
+    if (key.capture) {
+        const auto pixels = resource(readback, "Readback", external, {Format::buffer});
+        pass(Operation::capture, "Capture", {{output, transferRead}, {pixels, transferWrite}});
+        finish.push_back({pixels, hostRead});
+    }
+    pass(Operation::present, "Present", std::move(finish), true);
+    program.plan = graph.compile();
+    for (const auto& step : program.plan.steps)
+        program.barriers.emplace_back(program.plan, step);
+    return program;
+}
+
+bool FrameGraph::resize(VkExtent2D extent, VkFormat format) {
+    if (extent_.width == extent.width && extent_.height == extent.height && format_ == format)
+        return false;
+    clear();
+    extent_ = extent;
+    format_ = format;
+    return true;
+}
+
+void FrameGraph::clear() {
+    invalidate();
+    destination_ = 0;
+    history_     = {};
+    pools_       = {};
+    last_ = current_ = nullptr;
+    programs_.clear();
+    const auto peak    = report_.peak_bytes;
+    report_            = {};
+    report_.peak_bytes = peak;
+}
+
+VkResult FrameGraph::prepare(Resources& r, FrameResources& frame, const Instancing& instances,
+                             const Swapchain& target, uint32_t slot, uint32_t image,
+                             const Buffer& capture, const engine::Lighting& lighting, bool scene,
+                             bool history) {
+    const auto streams = instances.streams();
+    auto& dest         = history_[destination_];
+    currentEffect_     = lighting.effect;
+    key_               = {scene,
+                          scene && lighting.shadows,
+                          scene && lighting.antialiasing,
+                          capture.handle != VK_NULL_HANDLE,
+                          streams.items != nullptr,
+                          streams.commands != nullptr,
+                          streams.volumes != nullptr,
+                          streams.palette != nullptr,
+                          history,
+                          history && historySubmission_ && currentEffect_ == historyEffect_,
+                          history && dest.written};
+
+    auto [it, newPlan] = programs_.try_emplace(key_);
+    if (newPlan) it->second = compile(key_, r.environment);
+    current_         = &it->second;
+    const auto& plan = current_->plan;
+    if (!plan) {
+        std::cerr << "Invalid render graph: " << plan.error << '\n';
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    auto& pool = pools_[slot];
+    VK_TRY(pool.bind(r, format_, plan));
+    activeBytes_ = 0;
+    for (uint32_t i = 0; i < plan.transients.size(); ++i)
+        activeBytes_ += pool[i]->size;
+    if (history && !dest.image) {
+        auto next = std::make_unique<Image>();
+        VK_TRY(create(r, *next, format_, {Format::hdr, extent_.width, extent_.height}));
+        dest.image = std::move(next);
+    }
+
+    bindings_.resize(plan.resources.size());
+    FrameTargets targets;
+    for (size_t i = 0; i < plan.resources.size(); ++i) {
+        const auto& resource = plan.resources[i];
+        auto& binding        = bindings_[i];
+        binding              = {};
+        if (resource.first == unused) continue;
+        const Image* view    = resource.physical != unused ? pool[resource.physical] : nullptr;
+        const Buffer* stream = nullptr;
+        switch (current_->sources[i]) {
+            case Source::window: binding.image = target.images[image]; break;
+            case Source::camera: stream = &frame.camera; break;
+            case Source::environment: view = &r.environment; break;
+            case Source::shadow: targets.shadow = view; break;
+            case Source::depth: targets.depth = view; break;
+            case Source::hdr:
+                if (history) view = dest.image.get();
+                targets.hdr = view;
+                break;
+            case Source::resolved: targets.resolved = view; break;
+            case Source::previous:
+                targets.previous = view = history_[destination_ ^ 1].image.get();
+                break;
+            case Source::readback: stream = &capture; break;
+            case Source::population: stream = streams.items; break;
+            case Source::ids: stream = streams.ids; break;
+            case Source::arguments: stream = streams.commands; break;
+            case Source::poses: stream = streams.palette; break;
+            case Source::bounds: stream = streams.volumes; break;
+            case Source::identities: stream = streams.modelIds; break;
+        }
+        if (view) binding = {view->handle, {}, view->size};
+        if (stream) binding = {{}, stream->handle, stream->size};
+        if (!binding.image && !binding.buffer) return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (scene) r.bindFrame(frame, targets);
+    return VK_SUCCESS;
+}
+
+BarrierBatch::BarrierBatch(const Plan& plan, const Step& step) {
+    for (auto [id, before, after] : step.barriers) {
+        const auto format = plan.resources[index(id)].description.format;
+        const bool depth  = format == Format::depth;
+        const auto from = state(before, depth), to = state(after, depth);
+        if (format == Format::buffer) {
+            bufferIds_.push_back(index(id));
+            buffers_.push_back({.sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+                                .srcStageMask        = from.stage,
+                                .srcAccessMask       = from.access,
+                                .dstStageMask        = to.stage,
+                                .dstAccessMask       = to.access,
+                                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                .size                = VK_WHOLE_SIZE});
+        } else {
+            imageIds_.push_back(index(id));
+            images_.push_back(
+                {.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                 .srcStageMask        = from.stage,
+                 .srcAccessMask       = from.access,
+                 .dstStageMask        = to.stage,
+                 .dstAccessMask       = to.access,
+                 .oldLayout           = from.layout,
+                 .newLayout           = to.layout,
+                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                 .subresourceRange    = {VkImageAspectFlags(depth ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                                                  : VK_IMAGE_ASPECT_COLOR_BIT),
+                                         0, 1, 0, 1}});
+        }
+    }
+}
+void BarrierBatch::record(VkCommandBuffer cmd, std::span<const GraphBinding> bindings) {
+    if (images_.empty() && buffers_.empty()) return;
+    for (size_t i = 0; i < images_.size(); ++i)
+        images_[i].image = bindings[imageIds_[i]].image;
+    for (size_t i = 0; i < buffers_.size(); ++i)
+        buffers_[i].buffer = bindings[bufferIds_[i]].buffer;
+    const VkDependencyInfo info{.sType                    = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                .bufferMemoryBarrierCount = static_cast<uint32_t>(buffers_.size()),
+                                .pBufferMemoryBarriers    = buffers_.data(),
+                                .imageMemoryBarrierCount  = static_cast<uint32_t>(images_.size()),
+                                .pImageMemoryBarriers     = images_.data()};
+    vkCmdPipelineBarrier2(cmd, &info);
+}
+
+void FrameGraph::submitted(uint64_t submission, uint32_t slot) {
+    report_.frame_slot = slot;
+    // Commit only once the queue accepts the frame. The two HDR images follow
+    // submission order, independent of slot reuse, presentation and CPU waits.
+    last_                    = current_;
+    report_.submission       = submission;
+    report_.previous_history = key_.previous ? historySubmission_ : 0;
+    if (key_.history) {
+        history_[destination_].written = true;
+        destination_ ^= 1;
+        historyEffect_     = currentEffect_;
+        historySubmission_ = submission;
+    } else
+        invalidate();
+
+    report_.pooled_bytes = report_.pooled_images = 0;
+    for (const auto& pool : pools_) {
+        report_.pooled_bytes += pool.bytes();
+        report_.pooled_images += pool.count();
+    }
+    report_.history_bytes = report_.history_images = 0;
+    for (const auto& h : history_)
+        if (h.image) {
+            report_.history_bytes += h.image->size;
+            ++report_.history_images;
+        }
+    report_.peak_bytes = std::max(report_.peak_bytes, report_.pooled_bytes + report_.history_bytes);
+    report_.allocation_bytes.resize(last_->plan.resources.size());
+    report_.active_transient_bytes = activeBytes_;
+    for (size_t i = 0; i < last_->plan.resources.size(); ++i)
+        report_.allocation_bytes[i] = bindings_[i].bytes;
+}
+
+Inspection FrameGraph::inspect() const {
+    auto result = report_;
+    if (last_) result.plan = last_->plan;
+    return result;
+}
+}  // namespace gpu

@@ -14,6 +14,7 @@ layout(set=1,binding=4) uniform sampler2D emissiveMap;
 layout(location=6) flat in vec3 materialParams;
 layout(location=7) flat in uint surfaceFlags;
 layout(location=8) in float vertexOpacity;
+layout(location=9) flat in uvec3 sceneIds; // object, geometry, material (0 for anonymous)
 layout(location=0) out vec4 pixel;
 
 vec3 mappedNormal(vec3 n) {

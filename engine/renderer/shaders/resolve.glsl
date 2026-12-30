@@ -1,7 +1,11 @@
 #include "frame.glsl"
 layout(set=0,binding=3) uniform sampler2D hdr;
 layout(set=0,binding=4) uniform sampler2D sceneDepth;
+layout(set=0,binding=6) uniform sampler2D previousHdr;
 layout(location=0) out vec4 pixel;
+
+// Only sample previousHdr when true. Its coordinates and encoding match hdr.
+bool historyValid() { return frameInfo.x!=0u; }
 
 // Eye-relative position at the nearest opaque surface, or the far plane on a miss.
 vec3 sceneOffset() {

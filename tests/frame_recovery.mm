@@ -164,9 +164,14 @@ int test(engine::profile::Detail detail, uint32_t slots) {
         const auto& b = state.frames[1];
         CHECK(a.commands.graphics != b.commands.graphics && a.commands.upload != b.commands.upload);
         CHECK(a.data.camera.handle != b.data.camera.handle && a.data.frameSet != b.data.frameSet);
-        CHECK(a.data.shadow.handle != b.data.shadow.handle && a.instances.set != b.instances.set);
-        CHECK(a.data.depth.handle != b.data.depth.handle && a.data.hdr.handle != b.data.hdr.handle &&
-              a.data.resolved.handle != b.data.resolved.handle);
+        CHECK(a.instances.set != b.instances.set);
+        auto distinct = [](const gpu::Image* x, const gpu::Image* y) {
+            return x && y && x->handle && y->handle && x->handle != y->handle;
+        };
+        const auto& left  = a.data.targets;
+        const auto& right = b.data.targets;
+        CHECK(distinct(left.shadow, right.shadow) && distinct(left.depth, right.depth));
+        CHECK(distinct(left.hdr, right.hdr) && distinct(left.resolved, right.resolved));
     }
 
     // Retire a generated mesh after a real upload. A completion from an older slot

@@ -19,10 +19,14 @@ struct FrameUniforms {
     engine::EffectParameters parameters;
     std::array<std::array<float, 4>, 2 * engine::Lighting::max_points> points{};
     float shadowCenter[4];
+    uint32_t frameInfo[4];
+    std::array<std::array<uint32_t, 4>, engine::Lighting::max_points / 4> pointIds{};
 };
 static_assert(offsetof(FrameUniforms, parameters) == 160 &&
               offsetof(FrameUniforms, points) == 288 &&
-              offsetof(FrameUniforms, shadowCenter) == 800 && sizeof(FrameUniforms) == 816);
+              offsetof(FrameUniforms, shadowCenter) == 800 &&
+              offsetof(FrameUniforms, frameInfo) == 816 &&
+              offsetof(FrameUniforms, pointIds) == 832 && sizeof(FrameUniforms) == 896);
 static_assert(sizeof(Object) == 128);
 
 void Allocation::release(VkDevice device) {
@@ -108,6 +112,7 @@ VkResult Resources::makeBuffer(Buffer& buffer, VkDeviceSize size, VkBufferUsageF
 VkResult Resources::makeImage(Image& image, VkExtent2D extent, VkFormat format,
                               VkImageUsageFlags usage, uint32_t levels, bool imported) {
     image.device = device;
+    image.extent = extent;
     const VkImageCreateInfo info{.sType       = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
                                  .imageType   = VK_IMAGE_TYPE_2D,
                                  .format      = format,
@@ -142,8 +147,8 @@ VkResult Resources::init(VkCommandBuffer cmd, uint32_t frameCount,
     VkPhysicalDeviceFeatures features{};
     vkGetPhysicalDeviceFeatures(physical, &features);
     bcSupported = features.textureCompressionBC;
-    VkDescriptorSetLayoutBinding bindings[6]{};
-    for (unsigned i = 0; i < 6; ++i)
+    VkDescriptorSetLayoutBinding bindings[7]{};
+    for (unsigned i = 0; i < 7; ++i)
         bindings[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
                        VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo layoutInfo{
@@ -151,14 +156,14 @@ VkResult Resources::init(VkCommandBuffer cmd, uint32_t frameCount,
         .bindingCount = assets::map_count,
         .pBindings    = bindings};
     VK_TRY(vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &layout));
-    // The frame binds the uniform plus five images.
-    layoutInfo.bindingCount = 6;
+    // The frame binds one uniform and six images.
+    layoutInfo.bindingCount = 7;
     bindings[0]             = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
                                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     VK_TRY(vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &frameLayout));
     const VkDescriptorPoolSize sizes[] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, frameCount},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, frameCount * 5}};
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, frameCount * 6}};
     const VkDescriptorPoolCreateInfo poolInfo{
         .sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets       = frameCount,
@@ -216,8 +221,6 @@ VkResult Resources::init(VkCommandBuffer cmd, uint32_t frameCount,
 VkResult Resources::initFrame(FrameResources& frame) {
     VK_TRY(
         makeBuffer(frame.camera, sizeof(FrameUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true));
-    VK_TRY(makeImage(frame.shadow, {shadowSize, shadowSize}, VK_FORMAT_D32_SFLOAT,
-                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT));
     const VkDescriptorSetAllocateInfo alloc{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
                                             .descriptorPool     = framePool,
                                             .descriptorSetCount = 1,
@@ -227,7 +230,7 @@ VkResult Resources::initFrame(FrameResources& frame) {
 
 static void bindImages(VkDevice device, VkDescriptorSet set, uint32_t first,
                        std::span<const VkDescriptorImageInfo> images) {
-    std::array<VkWriteDescriptorSet, 5> writes{};
+    std::array<VkWriteDescriptorSet, 6> writes{};
     for (uint32_t i = 0; i < images.size(); ++i) {
         writes[i] = {.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                      .dstSet          = set,
@@ -239,13 +242,9 @@ static void bindImages(VkDevice device, VkDescriptorSet set, uint32_t first,
     vkUpdateDescriptorSets(device, images.size(), writes.data(), 0, nullptr);
 }
 
-VkResult Resources::createTargets(FrameResources& frame, VkExtent2D extent, VkFormat format) {
-    VK_TRY(makeImage(frame.resolved, extent, format,
-                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT));
-    VK_TRY(makeImage(frame.depth, extent, VK_FORMAT_D32_SFLOAT,
-                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT));
-    VK_TRY(makeImage(frame.hdr, extent, hdrFormat,
-                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT));
+void Resources::bindFrame(FrameResources& frame, FrameTargets targets) {
+    if (frame.targets == targets) return;
+    frame.targets = targets;
     const VkDescriptorBufferInfo uniform{frame.camera.handle, 0, sizeof(FrameUniforms)};
     const VkWriteDescriptorSet write{.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                                      .dstSet          = frame.frameSet,
@@ -254,20 +253,26 @@ VkResult Resources::createTargets(FrameResources& frame, VkExtent2D extent, VkFo
                                      .descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
                                      .pBufferInfo     = &uniform};
     vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+    // A statically used binding needs a valid descriptor even when a shader
+    // branch skips the sample. Never bind a missing or stale attachment.
     const VkDescriptorImageInfo images[] = {
-        {nearest, frame.shadow.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
+        {nearest, targets.shadow ? targets.shadow->view : white.view,
+         targets.shadow ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                        : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         {sampler, environment.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-        {nearest, frame.hdr.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-        {nearest, frame.depth.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
-        {sampler, frame.resolved.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+        {nearest, targets.hdr->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {nearest, targets.depth->view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
+        {sampler, targets.resolved ? targets.resolved->view : white.view,
+         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {nearest, targets.previous ? targets.previous->view : white.view,
+         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
     bindImages(device, frame.frameSet, 1, images);
-    return VK_SUCCESS;
 }
 void Resources::clear() {
     for (auto pool : texturePools)
         vkDestroyDescriptorPool(device, pool, nullptr);
     texturePools.clear();
-    vkDestroyDescriptorPool(device, framePool, nullptr);
+    if (framePool) vkDestroyDescriptorPool(device, framePool, nullptr);
     framePool = {};
     if (layout) vkDestroyDescriptorSetLayout(device, layout, nullptr);
     if (frameLayout) vkDestroyDescriptorSetLayout(device, frameLayout, nullptr);
@@ -293,7 +298,9 @@ void Resources::retire(std::unique_ptr<Mesh>& mesh) {
 }
 
 VkResult Resources::upload(const assets::Geometry& geometry, bool generated, uint32_t replace) {
-    auto mesh       = std::make_unique<Mesh>();
+    auto mesh = std::make_unique<Mesh>();
+    mesh->geometry_id =
+        holds(replace) ? meshes[replace - 1]->geometry_id : engine::GeometryId::create();
     mesh->generated = generated;
     mesh->count     = geometry.indices.size();
     std::array<float, 3> lo{}, hi{};
@@ -586,7 +593,8 @@ VkResult Resources::discardAfter(engine::profile::ResidentAssets keep) {
 
 // Column-major projection * view. Vulkan depth is [0,1], screen Y points down.
 VkResult Resources::updateCamera(Buffer& camera, const engine::Camera& eye, float aspect,
-                                 engine::PointLight light, const engine::Lighting& lighting) {
+                                 engine::PointLight light, const engine::Lighting& lighting,
+                                 bool historyValid) {
     FrameUniforms frame{
         engine::view_projection(eye.position, eye.yaw, eye.pitch, aspect, eye.nearest, eye.farthest,
                                 eye.focal_length),
@@ -602,13 +610,15 @@ VkResult Resources::updateCamera(Buffer& camera, const engine::Camera& eye, floa
          lighting.shadow_passes() > 1 ? shadowSize * .5f : 0.f},
         lighting.parameters,
         {},
-        {lighting.shadow_center.x, lighting.shadow_center.y, lighting.shadow_center.z, 0.f}};
+        {lighting.shadow_center.x, lighting.shadow_center.y, lighting.shadow_center.z, 0.f},
+        {historyValid ? 1u : 0u, light.light_id.value, lighting.sun_id.value, 0u}};
     if (lighting.points.size() > engine::Lighting::max_points)
         return VK_ERROR_INITIALIZATION_FAILED;
     for (size_t i = 0; i < lighting.points.size(); ++i) {
-        const auto& l           = lighting.points[i];
-        frame.points[2 * i]     = {l.position.x, l.position.y, l.position.z, l.range};
-        frame.points[2 * i + 1] = {l.intensity.x, l.intensity.y, l.intensity.z, 0.f};
+        const auto& l                = lighting.points[i];
+        frame.points[2 * i]          = {l.position.x, l.position.y, l.position.z, l.range};
+        frame.pointIds[i / 4][i % 4] = l.light_id.value;
+        frame.points[2 * i + 1]      = {l.intensity.x, l.intensity.y, l.intensity.z, 0.f};
     }
     return camera.write(&frame, sizeof(frame));
 }
@@ -631,11 +641,13 @@ void Resources::draw(VkCommandBuffer cmd, VkPipelineLayout pipelineLayout, const
         flags |= uint32_t(mat.alpha.mode) << 5 | encode(mat.alpha.factor) << 8 |
                  encode(mat.alpha.cutoff) << 20;
     }
-    const Object object{item.matrix(),
-                        {mat.tint.x, mat.tint.y, mat.tint.z, mat.emission},
-                        {mat.tiling, mat.metallic, mat.roughness, mat.occlusion_strength},
-                        {texture.hasNormal ? mat.normal_scale : 0.f, params.x, params.y, params.z},
-                        {flags, batch.base, batch.joints, batch.cascade}};
+    const Object object{
+        item.matrix(),
+        {mat.tint.x, mat.tint.y, mat.tint.z, mat.emission},
+        {mat.tiling, mat.metallic, mat.roughness, mat.occlusion_strength},
+        {texture.hasNormal ? mat.normal_scale : 0.f, params.x, params.y, params.z},
+        {flags, batch.enabled ? batch.base : item.object_id.value,
+         batch.enabled ? batch.joints : item.mesh.geometry_id.value, batch.selector}};
     VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &mesh.vertices.handle, &offset);
     vkCmdBindIndexBuffer(cmd, mesh.vertices.handle, mesh.indexOffset, VK_INDEX_TYPE_UINT32);

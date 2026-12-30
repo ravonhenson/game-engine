@@ -7,7 +7,11 @@ layout(set=0,binding=0) uniform Frame {
     vec4 effectParams[8]; // application parameters shared by both fragment stages
     vec4 pointLights[32]; // position/range, RGB intensity. Count in intensity.w
     vec4 shadowCenter;
+    uvec4 frameInfo; // history valid, primary light ID, sun ID, reserved
+    uvec4 pointIds[4];
 };
+
+uint pointLightId(uint i) { return pointIds[i/4u][i%4u]; }
 
 const float PI=3.14159265;
 vec3 lightSpace(vec3 p) {

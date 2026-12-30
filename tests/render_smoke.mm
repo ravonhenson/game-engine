@@ -160,7 +160,10 @@ bool playground() {
     const auto final = app.stats();
     if (!initial.pipelines_created || final.pipelines_created != initial.pipelines_created)
         return false;
-    if (final.submitted < 20 || final.device_memory.live != initial.device_memory.live ||
+    const auto graph = app.inspect_graph();
+    if (!graph.pooled_images || graph.history_images) return false;
+    if (final.submitted < 20 ||
+        final.device_memory.live != initial.device_memory.live + graph.pooled_images ||
         final.device_memory.count < initial.device_memory.count + 2 ||
         (final.timestamp_bits && !final.frame.previous_gpu_ms))
         return false;

@@ -4,6 +4,7 @@
 #include <utility>
 
 #include "vulkan/asset_cache.h"
+#include "vulkan/frame_graph.h"
 #include "vulkan/pipelines.h"
 #include "vulkan/profiler.h"
 #include "vulkan/swapchain.h"
@@ -16,6 +17,7 @@ struct VulkanState {
     engine::profile::RendererStats stats;
     gpu::FrameProfiler profiler{stats};
     gpu::Resources resources;
+    gpu::FrameGraph graph;
     gpu::Instancing::Pipeline culling;
     struct FrameSlot {
         gpu::FrameCommands commands;

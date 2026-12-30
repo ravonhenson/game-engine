@@ -18,6 +18,7 @@ bool Engine::open(int width, int height, const char* title, std::span<const Effe
         return false;
     for (const auto& program : effects) {
         if (program.surface.empty() && program.resolve.empty()) return false;
+        if (program.history && program.resolve.empty()) return false;
         if (program.packed && (program.surface.empty() || program.resolve.empty())) return false;
     }
     assets::Catalog catalog;
@@ -70,6 +71,12 @@ profile::RendererStats Engine::stats() const {
     result.textures = state.resources.textureMemory;
     result.uploads  = state.resources.uploads;
     return result;
+}
+graph::Inspection Engine::inspect_graph() const {
+    return impl ? impl->state->graph.inspect() : graph::Inspection{};
+}
+void Engine::reset_history() {
+    if (impl) impl->state->graph.invalidate();
 }
 bool Engine::drain_profiles(std::vector<profile::Frame>& completed) {
     completed.clear();
@@ -141,6 +148,7 @@ bool Engine::reload_surface(const std::string& path) {
         std::cerr << "Cannot replace surface shader " << path << " (" << result << ")\n";
         return false;
     }
+    state.graph.invalidate();
     state.stats.pipelines_created += 2;
     return true;
 }

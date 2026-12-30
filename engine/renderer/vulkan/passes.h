@@ -1,6 +1,7 @@
 #pragma once
 #include <functional>
 
+#include "vulkan/frame_graph.h"
 #include "vulkan/pipelines.h"
 #include "vulkan/profiler.h"
 #include "vulkan/swapchain.h"
@@ -22,11 +23,12 @@ struct Passes {
     const std::function<void(VkCommandBuffer)>& overlay;
     uint32_t drawCount = 0;
 
-    void record(uint32_t imageIndex, std::span<const engine::Draw> draws, VkBuffer readback);
+    void record(const FrameGraph& graph, uint32_t imageIndex, std::span<const engine::Draw> draws,
+                VkBuffer readback);
 
 private:
     void drawShadow(std::span<const engine::Draw> draws);
-    void toneMap(uint32_t index);
+    void fullscreen(uint32_t index, bool antialias);
     void drawScene(uint32_t imageIndex, std::span<const engine::Draw> draws);
 };
 

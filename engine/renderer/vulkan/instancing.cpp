@@ -34,8 +34,8 @@ VkResult Instancing::Pipeline::init(VkDevice device) {
     VkDescriptorSetLayoutBinding bindings[slots]{};
     for (unsigned i = 0; i < slots; ++i) {
         VkShaderStageFlags stages = 0;
-        if (i != poses) stages |= VK_SHADER_STAGE_COMPUTE_BIT;
-        if (i <= poses) stages |= VK_SHADER_STAGE_VERTEX_BIT;
+        if (i != poses && i != identities) stages |= VK_SHADER_STAGE_COMPUTE_BIT;
+        if (i <= poses || i == identities) stages |= VK_SHADER_STAGE_VERTEX_BIT;
         bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stages, nullptr};
     }
     const VkDescriptorSetLayoutCreateInfo layoutInfo{
@@ -184,6 +184,24 @@ VkResult Instancing::prepare(Resources& r, const engine::InstanceScene& scene,
         VK_TRY(upload(poses, scene.poses));
         palette_.assign(scene.poses.begin(), scene.poses.end());
     }
+    // A single pair per model and LOD, independent of the visible instance order.
+    // Update the per-slot table only when the model bindings change.
+    bool changed = modelIds_.size() != 2 * modelCount_;
+    modelIds_.resize(2 * modelCount_);
+    for (uint32_t i = 0; i < modelIds_.size(); ++i) {
+        const auto& model = models_[i / 2];
+        const auto& item  = i % 2 ? model.far_mesh : model.near_mesh;
+        const std::array pair{item.mesh.geometry_id.value, item.material.material_id.value};
+        changed |= modelIds_[i] != pair;
+        modelIds_[i] = pair;
+    }
+    if (changed) {
+        const auto result = upload(identities, std::span(modelIds_));
+        if (result != VK_SUCCESS) {
+            modelIds_.clear();
+            return result;
+        }
+    }
     stats_.supplied = n;
     for (auto& b : buffers_)
         stats_.buffer_bytes += b.size;
@@ -198,14 +216,5 @@ void Instancing::dispatch(VkCommandBuffer cmd) const {
     vkCmdPushConstants(cmd, pipeline_->computeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(View),
                        &*view_);
     vkCmdDispatch(cmd, (view_->count + 63) / 64, 1, 1);
-    const VkMemoryBarrier barrier{.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                                  .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-                                  .dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
-                                                   VK_ACCESS_SHADER_READ_BIT |
-                                                   VK_ACCESS_HOST_READ_BIT};
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
-                             VK_PIPELINE_STAGE_HOST_BIT,
-                         0, 1, &barrier, 0, nullptr, 0, nullptr);
 }
 }  // namespace gpu

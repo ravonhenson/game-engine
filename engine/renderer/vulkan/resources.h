@@ -35,6 +35,7 @@ struct Image : Allocation {
     VkDevice device{};
     VkImage handle{};
     VkImageView view{};
+    VkExtent2D extent{};
     uint64_t payload{}, rgba{};
     uint32_t levels{};
     assets::Encoding encoding{};
@@ -47,6 +48,7 @@ struct Image : Allocation {
     void reset();
 };
 struct Mesh {
+    engine::GeometryId geometry_id{};
     Buffer vertices;
     VkDeviceSize indexOffset{};
     std::vector<std::byte> pending;
@@ -73,21 +75,21 @@ struct Batch {
     bool enabled = false, individual = false;
     VkBuffer indirect{};
     VkDeviceSize offset = 0;
-    uint32_t cascade    = 0;
+    uint32_t selector   = 0;  // Shadow split, material ID or instanced model/LOD index.
     bool defaultSurface = false;
+};
+// Views into the graph pool remain valid until resize or a scene boundary.
+struct FrameTargets {
+    const Image *depth{}, *hdr{}, *resolved{}, *shadow{}, *previous{};
+    bool operator==(const FrameTargets&) const = default;
 };
 // Everything writable by the host or renderer for a specific frame slot.
 struct FrameResources {
     Buffer camera, staging;
     VkDeviceSize stagingCapacity{};
     bool transientStaging{};
-    Image depth, hdr, resolved, shadow;
+    FrameTargets targets;
     VkDescriptorSet frameSet{};
-    void resetTargets() {
-        depth.reset();
-        hdr.reset();
-        resolved.reset();
-    }
     void resetStaging() {
         staging.reset();
         stagingCapacity  = 0;
@@ -110,7 +112,7 @@ struct Resources {
     VkSampler nearest{};
     VkDescriptorSetLayout frameLayout{};
     VkResult initFrame(FrameResources& frame);
-    VkResult createTargets(FrameResources& frame, VkExtent2D size, VkFormat format);
+    void bindFrame(FrameResources& frame, FrameTargets targets);
     VkSampler sampler{};
     VkDescriptorSetLayout layout{};
     VkDescriptorPool framePool{};
@@ -130,6 +132,9 @@ struct Resources {
     }
     void freeRetired(uint64_t completed);
     bool holds(uint32_t id) const { return id && id <= meshes.size() && meshes[id - 1]; }
+    engine::Mesh handle(uint32_t id, uint32_t generation) const {
+        return {id, generation, meshes[id - 1]->geometry_id};
+    }
     engine::profile::ResidentAssets resident() const {
         return {meshes.size(), images.size(), textures.size()};
     }
@@ -139,7 +144,8 @@ struct Resources {
     VkResult upload(const std::shared_ptr<const assets::TextureData>& pixels);
     VkResult bindTexture(const ImageSlots& slots);
     VkResult updateCamera(Buffer& camera, const engine::Camera& eye, float aspect,
-                          engine::PointLight light, const engine::Lighting& lighting);
+                          engine::PointLight light, const engine::Lighting& lighting,
+                          bool historyValid);
     const Mesh& mesh(engine::Mesh handle) const { return *meshes[handle.id - 1]; }
     VkResult makeStream(Buffer& buffer, VkDeviceSize bytes, VkBufferUsageFlags extra) {
         return makeBuffer(buffer, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | extra, true);

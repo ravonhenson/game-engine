@@ -25,11 +25,15 @@ public:
     const std::string& error() const { return error_; }
     bool owns(engine::Mesh mesh, engine::Texture texture) const {
         const auto count = gpu_.resident();
-        return mesh.generation == generation_ && texture.generation == generation_ &&
-               gpu_.holds(mesh.id) && texture.id && texture.id <= count.texture_sets;
+        return owns(mesh) && texture.generation == generation_ && texture.id &&
+               texture.id <= count.texture_sets;
     }
 
 private:
+    bool owns(engine::Mesh mesh) const {
+        return mesh.generation == generation_ && gpu_.holds(mesh.id) &&
+               gpu_.mesh(mesh).geometry_id == mesh.geometry_id;
+    }
     Resources& gpu_;
     assets::Catalog catalog_;
     std::string error_;
@@ -39,6 +43,7 @@ private:
     struct CachedModel {
         std::vector<engine::Draw> draws;
         engine::ModelInfo info;
+        std::vector<engine::Draw> instantiate(engine::ModelInfo* out) const;
     };
     std::map<std::string, CachedModel> models_;
     // External file or owning model ID, optional glTF image index, color space.

@@ -41,6 +41,7 @@ int main() {
         for (unsigned i = 0; i < live.size(); ++i) {
             CHECK(live[i].position.z == units[i].position.z && live[i].pose == units[i].pose);
             CHECK(live[i].yaw == units[i].yaw && live[i].model == i);
+            CHECK(live[i].object_id == units[i].object_id && units[i].object_id.value == i + 1);
         }
     }
     auto malformed              = *first;

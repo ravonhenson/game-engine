@@ -2,7 +2,10 @@
 
 This is the plan for the shared renderer. Each stage has an observable result and a way to check it. Use the [benchmark scenes](RENDER_BENCHMARKS.md), the globe's streaming route and the animated battlefield as different workloads. Keep one working comparison path while introducing each change.
 
-**Status** — Stage 1 is implemented and ready for review. See the [scheduling measurements](RENDER_BENCHMARKS.md#frame-scheduling-comparison), [frame lifecycle](../engine/renderer/README.md#frame-lifecycle), [animation comparison](../tests/frame_slots.cpp) and [recovery tests](../tests/frame_recovery.mm). Stage 2 is next. Stages 2 through 6 remain planned.
+**Status** — Stages 1 and 2 are implemented. Stage 2 is ready for review. The next stage is clustered forward rendering. Stages 3 through 6 remain planned.
+
+- Stage 1 has [scheduling measurements](RENDER_BENCHMARKS.md#frame-scheduling-comparison), [frame lifecycle notes](../engine/renderer/README.md#frame-lifecycle), an [animation comparison](../tests/frame_slots.cpp) and [recovery tests](../tests/frame_recovery.mm).
+- Stage 2 has [graph measurements](RENDER_BENCHMARKS.md#render-graph-measurements), [resource and history rules](../engine/renderer/README.md#render-graph) and [scene ID conventions](../engine/renderer/README.md#scene-identities).
 
 ## 1. Frame scheduling and synchronization
 
@@ -22,6 +25,10 @@ Describe pass reads and writes, compile their order, generate barriers, and trac
 Define stable object, geometry, material and light identities here. They must survive reordering of a visible draw list. Add resource inspection, pass timing and safe transient reuse.
 
 **Review** — Run today's passes through the graph with matching output. Check unused-pass elimination, dependency errors, resizing, history validity and peak memory. An animated test must read the last successfully rendered frame.
+
+**Implementation** — The [compiler](../engine/renderer/render_graph.cpp) validates dependencies, prunes unused work, assigns transient images and generates transitions. The [Vulkan implementation](../engine/renderer/vulkan/frame_graph.cpp) caches the plans, prepares per-slot bindings and tracks history by successful queue submission. History is an opt-in resolve input. Temporal filtering belongs to Stage 4.
+
+The [compiler test](../tests/render_graph.cpp) checks ordering and errors. The [storage test](../tests/graph_storage.cpp) reads back three logical images sharing two Vulkan allocations. The [history test](../tests/graph_history.cpp) compares animated pixels with the preceding pose and exercises invalidation, skipped frames and rejected submissions. The [ID test](../tests/scene_ids.cpp) shuffles draws, instances, models and lights across five submission paths.
 
 ## 3. Clustered forward rendering
 

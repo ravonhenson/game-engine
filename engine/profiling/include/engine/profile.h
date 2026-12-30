@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
+#include <vector>
 
 namespace engine::profile {
 using Clock = std::chrono::steady_clock;
@@ -57,7 +59,12 @@ struct InstanceStats {
     uint64_t buffer_bytes = 0;
 };
 // Detailed timestamps are opt-in because extra markers can perturb GPU scheduling.
-enum class Detail { frame, shadows, cpu };
+enum class Detail { frame, shadows, cpu, graph };
+struct PassTiming {
+    std::string name;
+    double record_ms = 0;
+    std::optional<double> gpu_ms;
+};
 struct ShadowCascade {
     uint32_t draws = 0, masked_draws = 0;
     uint64_t triangles = 0, masked_triangles = 0;
@@ -82,6 +89,11 @@ struct Frame {
     double fence_ms = 0, acquire_ms = 0, record_ms = 0, submit_ms = 0, present_ms = 0;
     std::optional<double> previous_gpu_ms;
     std::optional<ShadowStats> previous_shadows;
+    // In execution order, including each pass's incoming barriers. Graph detail only.
+    std::vector<PassTiming> previous_passes;
+    // The upload batch, then the interval to the first pass. Both can include queue waits.
+    uint64_t previous_upload_bytes = 0;
+    std::optional<double> previous_upload_gpu_ms, previous_before_graph_ms;
 };
 struct ResidentAssets {
     std::size_t meshes = 0, images = 0, texture_sets = 0;

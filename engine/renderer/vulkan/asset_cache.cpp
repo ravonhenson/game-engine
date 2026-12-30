@@ -70,24 +70,22 @@ engine::Mesh AssetCache::upload(const assets::Geometry& geometry) {
         error_ = "mesh upload failed (Vulkan " + std::to_string(result) + ")";
         return {};
     }
-    return {static_cast<uint32_t>(gpu_.resident().meshes), generation_};
+    return gpu_.handle(static_cast<uint32_t>(gpu_.resident().meshes), generation_);
 }
 
 bool AssetCache::setMesh(engine::Mesh& handle, const assets::Geometry& geometry) {
-    if (handle.id && (handle.generation != generation_ || !gpu_.holds(handle.id) ||
-                      !gpu_.mesh(handle).generated))
-        return false;
+    if (handle.id && (!owns(handle) || !gpu_.mesh(handle).generated)) return false;
     const bool reuse = !handle.id && !gpu_.vacant.empty();
     const auto place = reuse ? gpu_.vacant.back() : handle.id;
     if (gpu_.upload(geometry, true, place) != VK_SUCCESS) return false;
     if (reuse) gpu_.vacant.pop_back();
     if (!handle.id)
-        handle = {reuse ? place : static_cast<uint32_t>(gpu_.resident().meshes), generation_};
+        handle =
+            gpu_.handle(reuse ? place : static_cast<uint32_t>(gpu_.resident().meshes), generation_);
     return true;
 }
 bool AssetCache::releaseMesh(engine::Mesh& handle) {
-    if (handle.generation != generation_ || !gpu_.holds(handle.id) || !gpu_.mesh(handle).generated)
-        return false;
+    if (!owns(handle) || !gpu_.mesh(handle).generated) return false;
     gpu_.releaseMesh(handle.id);
     handle = {};
     return true;
@@ -192,13 +190,24 @@ engine::Texture AssetCache::loadTexture(const char* path) {
     return texture;
 }
 
+std::vector<engine::Draw> AssetCache::CachedModel::instantiate(engine::ModelInfo* out) const {
+    if (out) {
+        *out = info;
+        for (auto& light : out->points)
+            light.light_id = engine::LightId::create();
+        for (auto& light : out->directionals)
+            light.light_id = engine::LightId::create();
+    }
+    auto result = draws;
+    for (auto& draw : result)
+        draw.object_id = engine::ObjectId::create();
+    return result;
+}
+
 std::vector<engine::Draw> AssetCache::loadModel(const char* path, engine::ModelInfo* info) {
     const auto file = resolve(path);
     if (!file) return {};
-    if (auto it = models_.find(file->id); it != models_.end()) {
-        if (info) *info = it->second.info;
-        return it->second.draws;
-    }
+    if (auto it = models_.find(file->id); it != models_.end()) return it->second.instantiate(info);
     assets::Model parts;
     if (!assets::load_model(file->filename.c_str(), parts, &error_, &catalog_)) return {};
 
@@ -210,8 +219,9 @@ std::vector<engine::Draw> AssetCache::loadModel(const char* path, engine::ModelI
     unique.reserve(parts.size());
     for (const auto& part : parts) {
         engine::Draw draw{};
-        draw.mesh = merged != meshes_.end() ? merged->second : upload(part.geometry);
-        auto& mat = draw.material;
+        draw.mesh       = merged != meshes_.end() ? merged->second : upload(part.geometry);
+        auto& mat       = draw.material;
+        mat.material_id = engine::MaterialId::create();
         if (draw.mesh.id) mat.texture = bind(part.maps, part.embedded, file->id, part.prepared);
         if (!mat.texture.id) {
             error_ = file->id + ", primitive " + std::to_string(unique.size()) +
@@ -255,8 +265,7 @@ std::vector<engine::Draw> AssetCache::loadModel(const char* path, engine::ModelI
         }
     }
     if (shared) meshes_.emplace(file->id, draws.front().mesh);
-    if (info) *info = model.info;
-    return models_.emplace(file->id, std::move(model)).first->second.draws;
+    return models_.emplace(file->id, std::move(model)).first->second.instantiate(info);
 }
 
 bool AssetCache::release() {

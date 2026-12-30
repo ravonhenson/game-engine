@@ -73,6 +73,7 @@ int main() {
     engine::Input input;
     CHECK(app.poll(input));
     CHECK(bake(catalog, "camera.gltf", "camera.emodel"));
+    engine::LightId previousLight{};
     for (const auto& file : {root / "camera.gltf", prepared / "camera.emodel"}) {
         for (int iteration = 0; iteration < 2; ++iteration) {
             engine::ModelInfo info;
@@ -81,6 +82,8 @@ int main() {
             CHECK(info.points.size() == 1 && info.points[0].intensity == engine::Vec3{4, 8, 0} &&
                   info.points[0].range == 5);
             CHECK(info.points[0].position == info.views[0].camera.position);
+            CHECK(info.points[0].light_id && info.points[0].light_id != previousLight);
+            previousLight   = info.points[0].light_id;
             const auto& eye = info.views[0].camera;
             CHECK(eye.position == engine::Vec3{-1.6f, 0, -5} && eye.nearest == .125f &&
                   eye.farthest == 80);

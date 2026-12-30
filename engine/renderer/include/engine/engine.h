@@ -8,6 +8,7 @@
 #include "engine/camera.h"
 #include "engine/input.h"
 #include "engine/profile.h"
+#include "engine/render_graph.h"
 #include "engine/scene.h"
 
 namespace engine {
@@ -25,6 +26,7 @@ struct ModelInfo {
     };
     struct Directional {
         Vec3 direction, radiance;
+        LightId light_id{};
     };
     std::vector<View> views;
     std::vector<PointLight> points;
@@ -54,6 +56,10 @@ public:
     // Enable before drawing. Use frame.completed_submission to match delayed results.
     [[nodiscard]] bool enable_profiling(profile::Detail detail = profile::Detail::frame);
     [[nodiscard]] profile::RendererStats stats() const;
+    // Copy the last submitted graph, including physical storage and dependencies.
+    [[nodiscard]] graph::Inspection inspect_graph() const;
+    // Call on a camera cut. The next history-enabled resolve starts without history.
+    void reset_history();
     // Block for any outstanding profiling results in submission order without presenting.
     // Replaces the output with completed_submission and previous_* fields only.
     [[nodiscard]] bool drain_profiles(std::vector<profile::Frame>& completed);
@@ -64,7 +70,7 @@ public:
     [[nodiscard]] bool poll(Input& input);
     void cancel_close();
     void minimum_size(int width, int height);
-    // Each call returns independent draws backed by shared GPU resources.
+    // Each call returns new object and light IDs and shares geometry and material IDs.
     // One draw per active scene node and primitive. Non-identity node transforms
     // are in Draw::world_matrix. Compose a parent with draw.matrix() to place a model.
     [[nodiscard]] std::vector<Draw> load_model(const char* path, ModelInfo* info = nullptr);
@@ -80,7 +86,7 @@ public:
     // Neutral texture for procedural geometry. Released with all other scene assets.
     [[nodiscard]] Texture white_texture();
     // Scene boundary. Wait for queued work, free all loaded assets and invalidate
-    // their handles. The window, render targets and built-in resources stay alive.
+    // their handles. Release graph attachments and history, keeping the window and built-ins.
     [[nodiscard]] bool release_assets();
     // Replace the default surface between frames. Supply trusted SPIR-V for
     // surface.glsl, or an empty path to restore the built-in shader. Keep

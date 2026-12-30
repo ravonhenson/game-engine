@@ -34,6 +34,72 @@ Each timing run also reports CPU command recording for the same 120 frames. That
 - `--no-validation` omits the application's request for the Khronos API validation layer and debug messenger for this launch. Use it for performance measurements. Keep the default for correctness checks. Always compare runs with the same validation setting.
 - `--no-shadow-culling` restores all eligible caster draws to every tile, preserving lighting, filtering and shadow resolution. `--no-shadows` disables shadow rendering and sampling.
 - `--profile-shadows` implies `--benchmark`. It adds GPU timestamps before the first tile and after each tile, and reports the submitted geometry, including the alpha-masked subset. The total comes from the outermost timestamps on each frame. It excludes shadow lookups in the main lighting pass. The per-tile readings are intervals between completion markers, so GPU overlap can affect attribution. Use ordinary `--benchmark` for whole-frame comparisons.
+- `--profile-graph` implies `--benchmark`. It reports the first upload, timing before the first pass, per-pass GPU and CPU times, generated barrier counts, removed passes, resource lifetimes and physical attachment memory. Choose one of the two detailed profiling modes per run.
+
+## Render graph measurements
+
+Stage 2 runs the [render graph](../engine/renderer/README.md#render-graph) on the same scenes. To inspect one frame configuration and run the regression tests, use these commands from the repository root.
+
+```powershell
+.\build\win\render_bench.exe bistro --profile-graph --no-validation
+.\build\win\render_bench.exe helmet --profile-graph --no-aa --no-shadows
+.\build\win\globe.exe --zoom-bench --profile-graph --no-validation --frames-in-flight 2
+$env:VK_LAYER_VALIDATE_SYNC = "1"
+ctest --test-dir build\win --output-on-failure -R "^(render_graph|graph_storage|graph_history|scene_ids|frame_slots|frame_recovery)_test$"
+```
+
+### Frame pacing
+
+These runs used the Windows Release working tree based on `641bfb8` with MSVC 19.44.35222, GeForce RTX 4070 SUPER and NVIDIA 596.49. Each workload used four pairs of launches with validation disabled, alternating which slot count went first. Bistro exterior and Sponza used view 1, 1280×720, default lighting, shadows and spatial AA, with `--benchmark`. Globe used `--zoom-bench --gpu-timing` at 1280×800 with seed 37. Each launch skipped 30 warmup frames and measured 120 fixed-view or 510 zoom frames. Times are milliseconds. Each percentile is the median of four per-launch nearest-rank percentiles. Worst and over-33 counts cover all samples per row. The last column is the median peak of all renderer allocations, including upload staging.
+
+| Scene | Slots | Frame p50 | p95 | p99 | Worst | Over 33 ms | GPU p50 | CPU record p50 | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Bistro | 1 | 13.33 | 13.84 | 14.45 | 15.97 | 0 | 2.72 | 1.21 | 2,372.5 |
+| Bistro | 2 | 13.34 | 13.91 | 14.33 | 15.33 | 0 | 2.33 | 1.35 | 2,403.5 |
+| Sponza | 1 | 13.33 | 13.86 | 14.35 | 15.88 | 0 | 3.56 | 0.35 | 8,863.7 |
+| Sponza | 2 | 13.33 | 13.83 | 14.63 | 16.32 | 0 | 3.53 | 0.34 | 8,894.7 |
+| Globe | 1 | 13.33 | 14.00 | 14.58 | 15.99 | 0 | 4.63 | 0.13 | 405.5 |
+| Globe | 2 | 13.33 | 14.04 | 14.53 | 36.50 | 2 | 4.64 | 0.13 | 477.0 |
+
+Frame intervals were close to [Stage 1](#frame-scheduling-comparison) at the median. Every zoom run reached 5.47 m with zero stalled descent frames. Both over-33 ms frames were in one two-slot run. Its p50 was 7.79 ms and its p95 was 24.90 ms. On its slowest frame the CPU spent 35.11 ms waiting for a reused slot, 0.016 ms streaming and 0.15 ms recording. The prior submission in that slot measured 36.82 ms on the GPU timeline. The new submission measured 3.36 ms. GPU intervals can include waits. The cause of that outlier remains open.
+
+### Pass timing and image storage
+
+`--profile-graph` adds completion markers, so the following results use separate launches. The per-pass numbers include incoming barriers and any device-side delays between markers. The presentation step only transitions the image and exposes readback data when needed. The CPU presentation call has its own timer.
+
+One detailed launch per scene and slot count gave the following median intervals in milliseconds at the same resolution and camera with validation disabled. Each pair is GPU interval / CPU command recording. The presentation transition rounded to 0.000 ms on the GPU. Per-pass medians cannot be added to obtain a frame median.
+
+| Scene | Slots | Shadows | Scene color | Resolve | Spatial AA |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Bistro | 1 | 1.330 / 0.793 | 0.802 / 0.268 | 0.011 / 0.004 | 0.028 / 0.002 |
+| Bistro | 2 | 1.329 / 0.802 | 0.801 / 0.274 | 0.011 / 0.004 | 0.028 / 0.003 |
+| Sponza | 1 | 1.948 / 0.211 | 1.369 / 0.087 | 0.016 / 0.004 | 0.053 / 0.003 |
+| Sponza | 2 | 1.944 / 0.211 | 1.320 / 0.084 | 0.016 / 0.004 | 0.050 / 0.003 |
+
+Six additional zoom launches used `--profile-graph`. In `globe-split-1-2.log`, the CPU waited 34.91 ms for submission 993 during a 36.49 ms frame. That submission and the current submission 995 both measured about 3.4 ms of GPU time and had no upload. In the same run, submission 688 spent 0.17 ms in the upload batch and 23.49 ms between upload completion and the first graphics boundary. These are separate events. The application markers do not identify the source of the delay outside the measured GPU intervals.
+
+A final check after sizing timestamp pools per frame slot caught a different hitch in `globe-review-1-2.log`. Frame 352 took 37.645 ms at 348 m. The CPU spent 35.99 ms in the streaming interval around [`Landscape::follow`](../engine/planet/view/landscape.cpp) and 0.011 ms waiting for the slot. The GPU measured 1.70 ms for this frame. The streaming timer includes mesh preparation and scheduling, so it cannot identify a specific operation. The paired one-slot launch peaked at 15.12 ms. These isolated events do not establish a consistent difference between slot counts.
+
+For cold launches of Flight Helmet under synchronization validation at 1280×720 with two slots, the profiler reported the following device allocation sizes. The counts include the presentation transition and exclude uploads. These runs used no history. The reported memory covers graph attachments across both slots. It excludes the swapchain, imported assets, streams and staging.
+
+| Shadows | Spatial AA | Passes | Transients per slot | Attachment MiB |
+| --- | --- | ---: | ---: | ---: |
+| On | On | 5 | 4 | 62 |
+| On | Off | 4 | 3 | 54.5 |
+| Off | On | 4 | 3 | 30 |
+| Off | Off | 3 | 2 | 22.5 |
+
+The unused shadow pass disappears with its atlas. Turning AA off lets resolve write directly to the swapchain. Toggling either feature off after use leaves the pool warm until an extent or format change or asset release.
+
+The default scene's attachment lifetimes overlap or require different formats. The [GPU storage test](../tests/graph_storage.cpp) constructs a case with genuine reuse. Three 64×64 RGBA16F images need two physical allocations, reducing the logical texel footprint from 96 to 64 KiB before device padding. The test reads back red and blue from the same storage on opposite sides of the lifetime boundary, with green alive across both. It rotates readback buffers and checks all nine samples.
+
+### Image and identity checks
+
+Under Vulkan synchronization validation, Bistro exterior, Bistro interior and Sponza view 1 matched their pre-graph PNGs byte for byte with one and two slots. The other five Sponza cameras and seven material views also matched with two slots. A [custom resolve](../tests/shaders/history.frag) compared the prior submitted pose against independent current-frame references through uncaptured frames, slot reuse and rejected submissions. The [identity shader](../tests/shaders/identities.frag) verified stable output after input permutations and changed pixels when individual IDs changed.
+
+The [8,192-player replay](#animated-visibility-check) used the same options as Stage 1. Both slot counts matched the Stage 1 capture at 2.5 s. All 180 measured visible and detailed counts matched the CPU reference, draw counts matched across modes and neither loop made new device allocations. The one- and two-slot renderers held 31,433,952 and 55,225,312 bytes respectively.
+
+Local artifacts under `build/benchmarks/graph/` include `*-whole-*` for ordinary fixed views, `globe-zoom-*` and `globe-repeat-*` for the eight ordinary zoom runs, `*-split-*` for detailed timing, `*-review-*` for the final profiler and image checks, `*-validated-*` and `control-*` for image checks, and `crowd-*` for the replay. Existing assets and reference PNGs remain in their original directories.
 
 ## Frame scheduling comparison
 
@@ -187,9 +253,10 @@ The change from disabling spatial anti-aliasing falls within the observed run-to
 ```powershell
 .\build\win\globe.exe --zoom-bench
 .\build\win\globe.exe --zoom-bench --gpu-timing --no-validation
+.\build\win\globe.exe --zoom-bench --profile-graph --no-validation
 ```
 
-This separate 1280×800 test runs a 540-frame zoom in and out with seed 37 by default. Use `--seed N` for other worlds. The camera advances in real time, so the exact frame at a particular altitude can vary. The default benchmark collects CPU timing without adding GPU queries. `--gpu-timing` adds a timestamp pair. The validation switch also works for interactive flight.
+This separate 1280×800 test runs a 540-frame zoom in and out with seed 37 by default. Use `--seed N` for other worlds. The camera advances in real time, so the exact frame at a particular altitude can vary. The default benchmark collects CPU timing without adding GPU queries. `--gpu-timing` adds a timestamp pair. `--profile-graph` adds a breakdown of the slowest frame, the prior use of its slot and the longest GPU interval when distinct. The report includes the upload payload, GPU upload timing when present, the gap to the first pass and the peak size of graph attachments. The validation switch also works for interactive flight.
 
 The report covers 510 measured frame intervals. It gives the slowest frame's camera distance, shadow pass count, streaming, slot wait, image acquisition, upload and graphics recording, submission and presentation. The optional GPU result for this iteration is matched by submission ID. The separate reused-slot GPU reading is for the earlier work whose slot the CPU waited to reuse. See the [scheduling comparison](#frame-scheduling-comparison) for the paired runs.
 

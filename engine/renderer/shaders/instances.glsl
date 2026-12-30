@@ -3,7 +3,7 @@ struct Instance {
     float yaw;
     uint model, pose;
     float scale;
-    uint reserved;
+    uint objectId;
 };
 
 #ifdef CULL_STAGE
@@ -18,12 +18,16 @@ layout(location=5) in vec4 weights;
 layout(push_constant) uniform Object {
     mat4 model;
     vec4 tint, parameters, maps;
-    uvec4 batch;  // flags (instancing, BC5, vertex color, emission, unlit), base index, joints per pose, shadow split
+    // flags, object/instance base, geometry/joint count, material/model index.
+    // The last word is the split index in the shadow pass.
+    uvec4 batch;
 };
 
-mat4 objectTransform() {
+mat4 objectTransform(out uint objectId) {
+    objectId = batch.y;
     if ((batch.x & 1u) == 0u) return model;
     Instance inst = instances[indices[batch.y + gl_InstanceIndex]];
+    objectId = inst.objectId;
     float s = sin(inst.yaw) * inst.scale, c = cos(inst.yaw) * inst.scale;
     mat4 placement = mat4(vec4(c,0,-s,0),vec4(0,inst.scale,0,0),
                           vec4(s,0,c,0),vec4(inst.position,1));
@@ -37,5 +41,9 @@ mat4 objectTransform() {
         m *= skin;
     }
     return m;
+}
+mat4 objectTransform() {
+    uint ignored;
+    return objectTransform(ignored);
 }
 #endif

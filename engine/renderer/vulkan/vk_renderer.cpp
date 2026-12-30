@@ -61,14 +61,12 @@ VkResult VulkanState::rebuild() {
     if (target.handle) {
         VK_TRY(vkDeviceWaitIdle(device));
         target.clear(device);
-        for (auto& slot : frames)
-            slot.data.resetTargets();
     }
     const auto frameCount = stats.frames_in_flight;
     VK_TRY(target.init(context, scene_, frameCount));
-    if (scene_)
-        for (uint32_t i = 0; i < frameCount; ++i)
-            VK_TRY(resources.createTargets(frames[i].data, target.extent, target.format));
+    if (graph.resize(target.extent, target.format))
+        for (auto& slot : frames)
+            slot.data.targets = {};
     if (pipelines.format != target.format) {
         pipelines.clear(device);
         VK_TRY(pipelines.init(device, target.format, scene_, resources, culling, stats));
@@ -78,9 +76,12 @@ VkResult VulkanState::rebuild() {
 }
 
 bool VulkanState::releaseAssets() {
-    if (!assets.release()) return false;
-    for (auto& slot : frames)
+    if (context.wait(stats.submitted) != VK_SUCCESS || !assets.release()) return false;
+    graph.clear();
+    for (auto& slot : frames) {
+        slot.data.targets = {};
         slot.data.resetStaging();
+    }
     return true;
 }
 
@@ -162,15 +163,27 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
     }
     if (scene_) {
         const float aspect = float(target.extent.width) / target.extent.height;
-        VK_TRY(resources.updateCamera(data.camera, camera, aspect, light, lighting));
         engine::profile::Scope timer(timing, frame.instances_ms);
         VK_TRY(instances.prepare(resources, population, camera, aspect, lighting.shadow_passes()));
+    }
+    {
+        engine::profile::Scope timer(timing, frame.record_ms);
+        const bool history = scene_ && pipelines.effects[lighting.effect.slot].program.history;
+        VK_TRY(graph.prepare(resources, data, instances, target, slot, imageIndex, readback,
+                             lighting, scene_, history));
+        VK_TRY(profiler.preparePasses(device, slot, graph.steps().size()));
+        if (scene_) {
+            const float aspect = float(target.extent.width) / target.extent.height;
+            VK_TRY(resources.updateCamera(data.camera, camera, aspect, light, lighting,
+                                          data.targets.previous != nullptr));
+        }
     }
     if (resources.uploadsPending) {
         engine::profile::Scope timer(timing, frame.upload_record_ms);
         VK_TRY(beginCommands(commands.upload));
         profiler.begin(commands.upload, slot);
         VK_TRY(resources.recordUploads(commands.upload, data));
+        if (resources.uploadsPending) profiler.endUpload(commands.upload);
         VK_TRY(vkEndCommandBuffer(commands.upload));
     }
     {
@@ -179,7 +192,7 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
         if (!resources.uploadsPending) profiler.begin(commands.graphics, slot);
         gpu::Passes passes{commands.graphics, target,   pipelines, resources, data,   instances,
                            profiler,          lighting, camera,    scene_,    overlay};
-        passes.record(imageIndex, draws, readback.handle);
+        passes.record(graph, imageIndex, draws, readback.handle);
         profiler.end(commands.graphics);
         VK_TRY(vkEndCommandBuffer(commands.graphics));
         if (timing) instances.setDrawCount(passes.drawCount);
@@ -191,10 +204,12 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
                              resources.uploadsPending));
     }
     // Commit the slot only after the queue accepts both batches. Profiling is optional.
-    commands.submission = submission;
-    stats.submitted     = submission;
+    commands.submission   = submission;
+    stats.submitted       = submission;
+    const auto priorBytes = resources.uploads.bytes;
     resources.submitted(submission);
-    profiler.submitted(submission);
+    graph.submitted(submission, slot);
+    profiler.submitted(submission, resources.uploads.bytes - priorBytes);
 
     VkResult presented;
     {

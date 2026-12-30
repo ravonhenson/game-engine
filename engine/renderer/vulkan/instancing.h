@@ -20,6 +20,19 @@ public:
                      const engine::Camera& camera, float aspect, uint32_t shadowPasses);
     void setDrawCount(uint32_t count) { stats_.draws = count; }
     void dispatch(VkCommandBuffer cmd) const;
+    // Only expose streams read or written by this submission.
+    struct Streams {
+        const Buffer *items{}, *ids{}, *palette{}, *commands{}, *volumes{}, *modelIds{};
+    };
+    Streams streams() const {
+        if (!modelCount_) return {};
+        return {&buffers_[population],
+                &buffers_[indices],
+                joints_ ? &buffers_[poses] : nullptr,
+                indirect_ ? &buffers_[arguments] : nullptr,
+                compute_ ? &buffers_[bounds] : nullptr,
+                &buffers_[identities]};
+    }
 
     template <class Emit>
     void draw(bool shadow, Emit emit) const {
@@ -30,6 +43,7 @@ public:
             if (!command.args.instanceCount && (shadow || !compute_)) continue;
             const auto& model = models_[shadow ? slot - first : slot / 2];
             Batch batch{command.args.instanceCount, command.base, joints_, true, individual_};
+            batch.selector = slot;
             if (indirect_ && !shadow) {
                 batch.indirect = buffers_[arguments].handle;
                 batch.offset   = slot * sizeof(Command);
@@ -39,7 +53,7 @@ public:
     }
 
 private:
-    enum Slot { population, indices, poses, arguments, bounds, slots };
+    enum Slot { population, indices, poses, arguments, bounds, identities, slots };
     struct Command {
         VkDrawIndexedIndirectCommand args;
         uint32_t base;
@@ -61,6 +75,7 @@ private:
     std::vector<uint32_t> counts_, ids_;
     std::vector<std::array<float, 4>> bounds_;
     std::vector<engine::Mat4> palette_;
+    std::vector<std::array<uint32_t, 2>> modelIds_;
     std::optional<View> view_;
     engine::profile::InstanceStats stats_{};
     uint32_t modelCount_ = 0, joints_ = 0;

@@ -204,8 +204,9 @@ const engine::animation::Clip& Rig::clip(std::string_view name) const {
 Rig load_rig(const Catalog& catalog, std::string_view id) {
     const auto file = catalog.resolve(id);
     if (!file) throw std::invalid_argument("missing animation asset: " + std::string(id));
-    const auto data = gltf::open(file->filename.c_str());
-    if (!data) throw std::invalid_argument("invalid glTF: " + file->id);
+    std::string error;
+    const auto data = gltf::open(file->filename.c_str(), &error, &catalog);
+    if (!data) throw std::invalid_argument(error);
     const auto* skin = gltf::skin(*data);
     if (!skin || !skin->joints_count)
         throw std::invalid_argument("first mesh has no skin: " + file->id);

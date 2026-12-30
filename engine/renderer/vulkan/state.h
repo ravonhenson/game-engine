@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <functional>
 #include <utility>
 
@@ -12,14 +13,24 @@ struct VulkanState {
     gpu::Context context;
     gpu::Swapchain target;
     gpu::Pipelines pipelines;
-    gpu::FrameProfiler profiler;
+    engine::profile::RendererStats stats;
+    gpu::FrameProfiler profiler{stats};
     gpu::Resources resources;
-    gpu::Instancing instances;
+    gpu::Instancing::Pipeline culling;
+    struct FrameSlot {
+        gpu::FrameCommands commands;
+        gpu::FrameResources data;
+        gpu::Instancing instances;
+    };
+    std::array<FrameSlot, gpu::maxFramesInFlight> frames;
     gpu::AssetCache assets;
     std::function<void(VkCommandBuffer)> overlay;
 
     ~VulkanState();
-    VkResult init(platform::Window* window, bool scene);
+    VkResult init(platform::Window* window, bool scene, const assets::Panorama* panorama = nullptr,
+                  bool validation = true, uint32_t frameCount = 2);
+    VkResult drainProfiles(std::vector<engine::profile::Frame>& completed);
+    bool releaseAssets();
     VkResult drawFrame(const engine::Camera& camera = {}, std::span<const engine::Draw> draws = {},
                        engine::PointLight light = {}, const engine::Lighting& lighting = {},
                        const char* capture = nullptr, const engine::InstanceScene& population = {});
@@ -27,6 +38,9 @@ struct VulkanState {
 private:
     bool scene_        = false;
     VkResult terminal_ = VK_SUCCESS;
+    uint32_t nextSlot() const {
+        return static_cast<uint32_t>(stats.submitted % stats.frames_in_flight);
+    }
     VkResult rebuild();
     VkResult render(const engine::Camera&, std::span<const engine::Draw>, engine::PointLight,
                     const engine::Lighting&, const char*, const engine::InstanceScene&);

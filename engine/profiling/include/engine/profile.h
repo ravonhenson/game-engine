@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -55,23 +56,58 @@ struct InstanceStats {
     uint32_t supplied = 0, visible = 0, detailed = 0, draws = 0;
     uint64_t buffer_bytes = 0;
 };
+// Detailed timestamps are opt-in because extra markers can perturb GPU scheduling.
+enum class Detail { frame, shadows, cpu };
+struct ShadowCascade {
+    uint32_t draws = 0, masked_draws = 0;
+    uint64_t triangles = 0, masked_triangles = 0;
+    std::optional<double> gpu_ms;
+};
+struct ShadowStats {
+    static constexpr uint32_t capacity = 3;
+    uint32_t count                     = 0;
+    std::array<ShadowCascade, capacity> cascades{};
+    std::optional<double> gpu_ms;
+};
 struct Frame {
+    // One-based ID for all previous_* values. Zero when there was no result to collect.
+    uint64_t completed_submission = 0;
+    // CPU times belong to the current render call. fence_ms measures slot reuse.
+    // Counted after image acquisition, just before updating the camera and instance streams.
+    uint32_t outstanding_at_prepare = 0;
+    double upload_record_ms         = 0;
+    std::optional<double> poll_to_present_ms;
     double instances_ms = 0;
     std::optional<InstanceStats> previous_instances;
     double fence_ms = 0, acquire_ms = 0, record_ms = 0, submit_ms = 0, present_ms = 0;
     std::optional<double> previous_gpu_ms;
+    std::optional<ShadowStats> previous_shadows;
 };
 struct ResidentAssets {
     std::size_t meshes = 0, images = 0, texture_sets = 0;
     bool operator==(const ResidentAssets&) const = default;
 };
+// Imported texture allocations only. Excludes render targets, staging, and
+// the built-in environment. Payload includes all levels before device padding.
+struct TextureMemory {
+    uint64_t bytes = 0, peak_bytes = 0, budget = UINT64_MAX;
+    uint64_t payload_bytes = 0, rgba_bytes = 0;
+    uint32_t levels = 0, compressed_images = 0;
+};
+// Cumulative transfers in successfully submitted frames, excluding built-ins.
+struct Uploads {
+    uint64_t batches = 0, meshes = 0, images = 0, bytes = 0;
+};
 struct RendererStats {
+    uint32_t frames_in_flight  = 0;
     uint64_t submitted         = 0;
     uint32_t pipelines_created = 0;
     uint32_t width = 0, height = 0, timestamp_bits = 0;
     double timestamp_period_ns = 0;
     Allocations device_memory;
     ResidentAssets assets;
+    TextureMemory textures;
+    Uploads uploads;
     Frame frame;
 };
 }  // namespace engine::profile

@@ -1,6 +1,10 @@
 #include "vulkan/passes.h"
 
-#include "vulkan/check.h"
+#include <algorithm>
+#include <vector>
+
+#include "engine/affine.h"
+#include "vulkan/shadow_tile.h"
 
 namespace gpu {
 namespace {
@@ -33,7 +37,7 @@ void transitionImage(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkI
 }  // namespace
 void Passes::drawShadow(std::span<const engine::Draw> draws) {
     constexpr auto size = gpu::shadowSize;
-    const auto image    = resources.shadow.handle;
+    const auto image    = frame.shadow.handle;
     constexpr auto tests =
         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
     transitionImage(commandBuffer, image, VK_IMAGE_LAYOUT_UNDEFINED,
@@ -44,7 +48,7 @@ void Passes::drawShadow(std::span<const engine::Draw> draws) {
                     VK_IMAGE_ASPECT_DEPTH_BIT);
     const VkRenderingAttachmentInfo depth{
         .sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-        .imageView   = resources.shadow.view,
+        .imageView   = frame.shadow.view,
         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
         .loadOp      = VK_ATTACHMENT_LOAD_OP_CLEAR,
         .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
@@ -55,23 +59,54 @@ void Passes::drawShadow(std::span<const engine::Draw> draws) {
                                .layerCount       = 1,
                                .pDepthAttachment = &depth};
     vkCmdBeginRendering(commandBuffer, &info);
-    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines.shadow);
-    // Reuse the depth allocation and unculled caster list. The atlas is cleared
+    VkPipeline bound{};
+    // Reuse the depth allocation for every cascade. The atlas is cleared
     // once and made readable only after the last tile has finished.
     const auto passes = lighting.shadow_passes();
     const auto tile   = passes > 1 ? size / 2 : size;
+    auto* measured    = profiler.beginShadows(commandBuffer, passes);
     for (uint32_t i = 0; i < passes; ++i) {
+        const ShadowTile footprint(lighting, camera, i, tile);
         const VkOffset2D origin{int32_t((i % 2) * tile), int32_t((i / 2) * tile)};
         const VkRect2D bounds{origin, {tile, tile}};
         const VkViewport viewport{float(origin.x), float(origin.y), float(tile), float(tile), 0, 1};
         vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
         vkCmdSetScissor(commandBuffer, 0, 1, &bounds);
-        for (const auto& item : draws)
-            if (item.cast_shadows) resources.draw(pipelines.layout, item, {.cascade = i});
-        instances.draw(true, [&](const engine::Draw& item, gpu::Batch batch) {
+        auto issue = [&](const engine::Draw& item, gpu::Batch batch) {
+            if (!item.cast_shadows) return;
+            // An instance batch shares a mesh, but each placement and pose
+            // has a different world bound. Keep its full shadow range.
+            if (lighting.cull_shadow_casters && !batch.enabled) {
+                const auto& mesh = resources.mesh(item.mesh);
+                if (footprint.excludes(item.matrix(), mesh.center, mesh.extent)) return;
+            }
+            const auto pipeline = item.material.alpha.mode == engine::AlphaMode::mask
+                                      ? pipelines.maskedShadow
+                                      : pipelines.shadow;
+            if (pipeline != bound) {
+                vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+                bound = pipeline;
+            }
+            const auto commands = batch.individual ? batch.count : 1u;
+            drawCount += commands;
+            if (measured) {
+                auto& counters = measured->cascades[i];
+                const uint64_t triangles =
+                    uint64_t(resources.mesh(item.mesh).count / 3) * batch.count;
+                counters.draws += commands;
+                counters.triangles += triangles;
+                if (item.material.alpha.mode == engine::AlphaMode::mask) {
+                    counters.masked_draws += commands;
+                    counters.masked_triangles += triangles;
+                }
+            }
             batch.cascade = i;
-            if (item.cast_shadows) resources.draw(pipelines.layout, item, batch);
-        });
+            resources.draw(commandBuffer, pipelines.layout, item, batch);
+        };
+        for (const auto& item : draws)
+            issue(item, {});
+        instances.draw(true, issue);
+        if (measured) profiler.endCascade(commandBuffer, i);
     }
     vkCmdEndRendering(commandBuffer);
     transitionImage(commandBuffer, image, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
@@ -82,16 +117,28 @@ void Passes::drawShadow(std::span<const engine::Draw> draws) {
 }
 
 void Passes::toneMap(uint32_t index) {
-    transitionImage(commandBuffer, resources.hdr.handle, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    transitionImage(
+        commandBuffer, frame.depth.handle, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
+    transitionImage(commandBuffer, frame.hdr.handle, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                     VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    const VkRenderingAttachmentInfo color{.sType     = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-                                          .imageView = target.views[index],
-                                          .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                          .loadOp      = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-                                          .storeOp     = VK_ATTACHMENT_STORE_OP_STORE};
+    if (lighting.antialiasing)
+        transitionImage(commandBuffer, frame.resolved.handle, VK_IMAGE_LAYOUT_UNDEFINED,
+                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_NONE, 0,
+                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    VkRenderingAttachmentInfo color{
+        .sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView   = lighting.antialiasing ? frame.resolved.view : target.views[index],
+        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .loadOp      = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        .storeOp     = VK_ATTACHMENT_STORE_OP_STORE};
     const VkRenderingInfo info{.sType                = VK_STRUCTURE_TYPE_RENDERING_INFO,
                                .renderArea           = {{0, 0}, target.extent},
                                .layerCount           = 1,
@@ -102,13 +149,27 @@ void Passes::toneMap(uint32_t index) {
     vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
                       resolve ? resolve : pipelines.effects.front().resolve);
     vkCmdDraw(commandBuffer, 3, 1, 0, 0);
+    ++drawCount;
+    if (lighting.antialiasing) {
+        vkCmdEndRendering(commandBuffer);
+        transitionImage(
+            commandBuffer, frame.resolved.handle, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        color.imageView = target.views[index];
+        vkCmdBeginRendering(commandBuffer, &info);
+        vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines.antialias);
+        vkCmdDraw(commandBuffer, 3, 1, 0, 0);
+        ++drawCount;
+    }
     if (overlay) overlay(commandBuffer);
     vkCmdEndRendering(commandBuffer);
 }
 
 void Passes::drawScene(uint32_t imageIndex, std::span<const engine::Draw> draws) {
     if (scene)
-        transitionImage(commandBuffer, resources.depth.handle, VK_IMAGE_LAYOUT_UNDEFINED,
+        transitionImage(commandBuffer, frame.depth.handle, VK_IMAGE_LAYOUT_UNDEFINED,
                         VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_NONE,
                         0,
                         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
@@ -118,18 +179,19 @@ void Passes::drawScene(uint32_t imageIndex, std::span<const engine::Draw> draws)
                         VK_IMAGE_ASPECT_DEPTH_BIT);
     const VkRenderingAttachmentInfo depthAttachment{
         .sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-        .imageView   = resources.depth.view,
+        .imageView   = frame.depth.view,
         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
         .loadOp      = VK_ATTACHMENT_LOAD_OP_CLEAR,
-        .storeOp     = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
         .clearValue  = {.depthStencil = {1, 0}}};
     const VkRenderingAttachmentInfo colorAttachment{
         .sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-        .imageView   = scene ? resources.hdr.view : target.views[imageIndex],
+        .imageView   = scene ? frame.hdr.view : target.views[imageIndex],
         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
         .loadOp      = VK_ATTACHMENT_LOAD_OP_CLEAR,   // start by clearing to clearValue
         .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,  // keep the result so it can be shown
-        .clearValue  = {.color = {.float32 = {0.1f, 0.1f, 0.12f, scene ? 0.f : 1.f}}},
+        .clearValue  = {.color = {.float32 = {scene ? 0.f : .1f, scene ? 0.f : .1f,
+                                             scene ? 0.f : .12f, scene ? 0.f : 1.f}}},
     };
     const VkRenderingInfo renderingInfo{
         .sType                = VK_STRUCTURE_TYPE_RENDERING_INFO,
@@ -156,45 +218,63 @@ void Passes::drawScene(uint32_t imageIndex, std::span<const engine::Draw> draws)
 
     if (scene) {
         VkPipeline bound{};
-        auto issue = [&](const engine::Draw& item, gpu::Batch batch) {
-            const auto slot = item.material.effect.value_or(lighting.effect).slot;
-            auto surface    = pipelines.effects[slot].surface;
-            if (!surface) surface = pipelines.effects.front().surface;
+        auto issue = [&](const engine::Draw& item, gpu::Batch batch, bool blend) {
+            auto slot = item.material.effect.value_or(lighting.effect).slot;
+            if (!pipelines.effects[slot].surface) slot = 0;
+            const auto& effect = pipelines.effects[slot];
+            const auto surface = blend ? effect.blended : effect.surface;
             if (surface != bound) {
                 vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, surface);
                 bound = surface;
             }
-            resources.draw(pipelines.layout, item, batch);
+            drawCount += batch.individual ? batch.count : 1u;
+            batch.defaultSurface = slot == 0;
+            resources.draw(commandBuffer, pipelines.layout, item, batch);
+        };
+        // Transparent primitives test against opaque depth but do not write it.
+        // Sort by projected depth of their transformed bounds, preserving ties.
+        struct Pending {
+            const engine::Draw* item;
+            gpu::Batch batch;
+            float depth;
+        };
+        std::vector<Pending> transparent;
+        auto collect = [&](const engine::Draw& item, gpu::Batch batch) {
+            if (item.material.alpha.mode != engine::AlphaMode::blend) {
+                issue(item, batch, false);
+                return;
+            }
+            const auto center =
+                engine::affine::point(item.matrix(), resources.mesh(item.mesh).center);
+            transparent.push_back(
+                {&item, batch,
+                 engine::dot(center, engine::camera_basis(camera.yaw, camera.pitch).forward)});
         };
         for (const auto& item : draws)
-            issue(item, {});
-        instances.draw(false, issue);
+            collect(item, {});
+        instances.draw(false, collect);
+        std::stable_sort(transparent.begin(), transparent.end(),
+                         [](const auto& a, const auto& b) { return a.depth > b.depth; });
+        for (const auto& next : transparent)
+            issue(*next.item, next.batch, true);
     } else {
         vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
                           pipelines.effects.front().surface);
         vkCmdDraw(commandBuffer, 3, 1, 0, 0);
+        ++drawCount;
     }
     vkCmdEndRendering(commandBuffer);
 }
 
-VkResult Passes::record(uint32_t imageIndex, std::span<const engine::Draw> draws,
-                        VkBuffer readback) {
-    VK_TRY(vkResetCommandBuffer(commandBuffer, 0));
-    const VkCommandBufferBeginInfo beginInfo{
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-    };
-    VK_TRY(vkBeginCommandBuffer(commandBuffer, &beginInfo));
-    profiler.begin(commandBuffer);
-
+void Passes::record(uint32_t imageIndex, std::span<const engine::Draw> draws, VkBuffer readback) {
     if (scene) {
         vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines.layout, 0,
-                                1, &resources.frameSet, 0, nullptr);
+                                1, &frame.frameSet, 0, nullptr);
         instances.dispatch(commandBuffer);
         vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines.layout, 2,
                                 1, &instances.set, 0, nullptr);
         drawShadow(draws);
-        transitionImage(commandBuffer, resources.hdr.handle, VK_IMAGE_LAYOUT_UNDEFINED,
+        transitionImage(commandBuffer, frame.hdr.handle, VK_IMAGE_LAYOUT_UNDEFINED,
                         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_NONE, 0,
                         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
@@ -228,10 +308,6 @@ VkResult Passes::record(uint32_t imageIndex, std::span<const engine::Draw> draws
                         VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE, 0);
-
-    profiler.end(commandBuffer);
-    VK_TRY(vkEndCommandBuffer(commandBuffer));
-    return VK_SUCCESS;
 }
 
 }  // namespace gpu

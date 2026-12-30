@@ -22,7 +22,8 @@ endfunction()
 set(shader_output "${PROJECT_BINARY_DIR}/shaders")
 engine_compile_shaders(shaders "${shader_output}"
     shaders/triangle.vert shaders/triangle.frag shaders/scene.vert shaders/scene.frag
-    shaders/shadow.vert shaders/fullscreen.vert shaders/tone.frag shaders/cull.comp)
+    shaders/shadow.vert shaders/shadow_mask.vert shaders/shadow_mask.frag
+    shaders/fullscreen.vert shaders/tone.frag shaders/antialias.frag shaders/cull.comp)
 
 add_library(engine STATIC
     engine.cpp
@@ -40,7 +41,7 @@ add_library(engine STATIC
 target_include_directories(engine PUBLIC include PRIVATE .)
 target_compile_definitions(engine PRIVATE SHADER_DIR="${shader_output}")
 target_link_libraries(engine PUBLIC engine_scene engine_input engine_profiling
-    PRIVATE engine_assets engine_platform Vulkan::Vulkan)
+    PRIVATE engine_asset_io engine_platform Vulkan::Vulkan)
 add_dependencies(engine shaders)
 
 # Low-level triangle and lifecycle tests opt into the backend API.

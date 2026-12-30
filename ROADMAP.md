@@ -1,5 +1,7 @@
 # Engine and castle siege roadmap
 
+The [six-stage renderer roadmap](docs/RENDERER_ROADMAP.md) covers the shared rendering architecture, from frame scheduling through a reference path tracer. Its stages are independent of the Siege research numbering below.
+
 Engine development starts with the [scene editor](#scene-editor), followed by [character systems](#11-character-systems). The ten Siege research milestones below track the multiplayer study separately. Their open experiments can continue independently.
 
 **Research question** — On fixed hardware, what is the largest sustainable player count N at a castle breach with server dispatch p99 strictly below 25 ms?
@@ -98,7 +100,8 @@ The siege is the first demo for an engine shared by our games. Review each chang
 
 - [x] Make [seeded input reads](games/siege/include/siege/breach.h) repeatable, including on target-change ticks.
 - [x] [Publish one immutable snapshot per requested tick](research/SIMULATION.md#snapshot-ownership) and verify reader lifetimes.
-- [x] [Recover from rejected GPU submissions](tests/frame_recovery.mm) without waiting on an unsignaled fence or counting a failed submission.
+- [x] [Recover from rejected GPU submissions](tests/frame_recovery.mm) without waiting on an unsignaled timeline value or counting a failed submission.
+- [x] [Schedule one or two frames in flight](docs/RENDER_BENCHMARKS.md#frame-scheduling-comparison) with independent upload commands and submission-indexed profiling.
 - [x] [Separate the Vulkan frame loop](engine/renderer/README.md#frame-lifecycle) from device setup, presentation, pipelines, draw passes and profiling.
 - [x] Add [CI builds](.github/workflows/ci.yml), local desktop regression tests and [per-frame CPU visibility checks](research/BATTLEFIELD.md#live-presentation-and-benchmark-checks).
 - [x] [Review the handoff to networking](research/SIMULATION.md#handoff-to-networking). Support interpolation from two consecutive ticks without looking ahead in a recording.

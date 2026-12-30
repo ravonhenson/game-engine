@@ -2,10 +2,12 @@
 
 #include <map>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include "assets/library.h"
+#include "engine/engine.h"
 #include "vulkan/resources.h"
 
 namespace gpu {
@@ -15,27 +17,38 @@ public:
     explicit AssetCache(Resources& resources, assets::Catalog catalog = {});
     engine::Mesh loadMesh(const char* path);
     bool setMesh(engine::Mesh& handle, const assets::Geometry& geometry);
+    bool releaseMesh(engine::Mesh& handle);
     engine::Texture loadTexture(const char* path);
     engine::Texture whiteTexture() { return bind({}); }
-    std::vector<engine::Draw> loadModel(const char* path);
+    std::vector<engine::Draw> loadModel(const char* path, engine::ModelInfo* info = nullptr);
     bool release();
+    const std::string& error() const { return error_; }
     bool owns(engine::Mesh mesh, engine::Texture texture) const {
         const auto count = gpu_.resident();
-        return mesh.generation == generation_ && texture.generation == generation_ && mesh.id &&
-               mesh.id <= count.meshes && texture.id && texture.id <= count.texture_sets;
+        return mesh.generation == generation_ && texture.generation == generation_ &&
+               gpu_.holds(mesh.id) && texture.id && texture.id <= count.texture_sets;
     }
 
 private:
     Resources& gpu_;
     assets::Catalog catalog_;
+    std::string error_;
+    std::optional<assets::Source> resolve(const char* path);
     uint32_t generation_;
     std::map<std::string, engine::Mesh> meshes_;
-    std::map<std::string, std::vector<engine::Draw>> models_;
-    std::map<std::pair<std::string, VkFormat>, uint32_t> images_;
+    struct CachedModel {
+        std::vector<engine::Draw> draws;
+        engine::ModelInfo info;
+    };
+    std::map<std::string, CachedModel> models_;
+    // External file or owning model ID, optional glTF image index, color space.
+    std::map<std::tuple<std::string, std::optional<size_t>, assets::TextureUse>, uint32_t> images_;
     std::map<ImageSlots, engine::Texture> textures_;
 
     engine::Mesh upload(const assets::Geometry& geometry);
-    engine::Texture bind(const std::array<std::string, 4>& paths);
+    engine::Texture bind(const assets::TexturePaths& paths,
+                         const assets::EmbeddedMaps& embedded = {}, const std::string& model = {},
+                         const assets::PreparedMaps& prepared = {});
     bool discardAfter(engine::profile::ResidentAssets keep);
 };
 }  // namespace gpu

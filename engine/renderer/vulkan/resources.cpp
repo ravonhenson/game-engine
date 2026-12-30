@@ -1,6 +1,8 @@
 #include "vulkan/resources.h"
 
 #include <array>
+#include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -15,8 +17,12 @@ struct FrameUniforms {
     engine::Mat4 viewProjection;
     float eye[4], lightPosition[4], intensity[4], sun[4], radiance[4], options[4];
     engine::EffectParameters parameters;
+    std::array<std::array<float, 4>, 2 * engine::Lighting::max_points> points{};
+    float shadowCenter[4];
 };
-static_assert(offsetof(FrameUniforms, parameters) == 160 && sizeof(FrameUniforms) == 288);
+static_assert(offsetof(FrameUniforms, parameters) == 160 &&
+              offsetof(FrameUniforms, points) == 288 &&
+              offsetof(FrameUniforms, shadowCenter) == 800 && sizeof(FrameUniforms) == 816);
 static_assert(sizeof(Object) == 128);
 
 void Allocation::release(VkDevice device) {
@@ -84,20 +90,29 @@ VkResult Resources::makeBuffer(Buffer& buffer, VkDeviceSize size, VkBufferUsageF
     VK_TRY(vkCreateBuffer(device, &info, nullptr, &buffer.handle));
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(device, buffer.handle, &req);
-    VK_TRY(allocate(buffer, req,
-                    host
-                        ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-                        : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+    constexpr auto mapped =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    // Large staging writes can stall for seconds on uncached host memory.
+    // Prefer cached coherent pages when available, keeping the portable fallback.
+    if (host && (usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
+        const auto result = allocate(buffer, req, mapped | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (result == VK_SUCCESS)
+            return vkBindBufferMemory(device, buffer.handle, buffer.memory, 0);
+        if (result != VK_ERROR_FEATURE_NOT_PRESENT && result != VK_ERROR_OUT_OF_DEVICE_MEMORY &&
+            result != VK_ERROR_OUT_OF_HOST_MEMORY)
+            return result;
+    }
+    VK_TRY(allocate(buffer, req, host ? mapped : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
     return vkBindBufferMemory(device, buffer.handle, buffer.memory, 0);
 }
 VkResult Resources::makeImage(Image& image, VkExtent2D extent, VkFormat format,
-                              VkImageUsageFlags usage) {
+                              VkImageUsageFlags usage, uint32_t levels, bool imported) {
     image.device = device;
     const VkImageCreateInfo info{.sType       = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
                                  .imageType   = VK_IMAGE_TYPE_2D,
                                  .format      = format,
                                  .extent      = {extent.width, extent.height, 1},
-                                 .mipLevels   = 1,
+                                 .mipLevels   = levels,
                                  .arrayLayers = 1,
                                  .samples     = VK_SAMPLE_COUNT_1_BIT,
                                  .tiling      = VK_IMAGE_TILING_OPTIMAL,
@@ -105,6 +120,10 @@ VkResult Resources::makeImage(Image& image, VkExtent2D extent, VkFormat format,
     VK_TRY(vkCreateImage(device, &info, nullptr, &image.handle));
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(device, image.handle, &req);
+    if (imported && req.size > textureMemory.budget - textureMemory.bytes) {
+        rejectedBytes = req.size;
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
     VK_TRY(allocate(image, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
     VK_TRY(vkBindImageMemory(device, image.handle, image.memory, 0));
     VkImageAspectFlags aspect = usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
@@ -114,58 +133,101 @@ VkResult Resources::makeImage(Image& image, VkExtent2D extent, VkFormat format,
                                      .image            = image.handle,
                                      .viewType         = VK_IMAGE_VIEW_TYPE_2D,
                                      .format           = format,
-                                     .subresourceRange = {aspect, 0, 1, 0, 1}};
+                                     .subresourceRange = {aspect, 0, levels, 0, 1}};
     return vkCreateImageView(device, &view, nullptr, &image.view);
 }
 
-VkResult Resources::init() {
-    VK_TRY(makeBuffer(camera, sizeof(FrameUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true));
-    VkDescriptorSetLayoutBinding bindings[4]{};
-    for (unsigned i = 0; i < 4; ++i)
+VkResult Resources::init(VkCommandBuffer cmd, uint32_t frameCount,
+                         const assets::Panorama* panorama) {
+    VkPhysicalDeviceFeatures features{};
+    vkGetPhysicalDeviceFeatures(physical, &features);
+    bcSupported = features.textureCompressionBC;
+    VkDescriptorSetLayoutBinding bindings[6]{};
+    for (unsigned i = 0; i < 6; ++i)
         bindings[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
                        VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-    const VkDescriptorSetLayoutCreateInfo layoutInfo{
+    VkDescriptorSetLayoutCreateInfo layoutInfo{
         .sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = 4,
+        .bindingCount = assets::map_count,
         .pBindings    = bindings};
     VK_TRY(vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &layout));
-    bindings[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
-                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    // The frame binds the uniform plus five images.
+    layoutInfo.bindingCount = 6;
+    bindings[0]             = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
+                               VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     VK_TRY(vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &frameLayout));
     const VkDescriptorPoolSize sizes[] = {
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 * capacity + 3}};
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, frameCount},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, frameCount * 5}};
     const VkDescriptorPoolCreateInfo poolInfo{
         .sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .flags         = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
-        .maxSets       = capacity + 1,
+        .maxSets       = frameCount,
         .poolSizeCount = 2,
         .pPoolSizes    = sizes};
-    VK_TRY(vkCreateDescriptorPool(device, &poolInfo, nullptr, &pool));
-    const VkDescriptorSetAllocateInfo alloc{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-                                            .descriptorPool     = pool,
-                                            .descriptorSetCount = 1,
-                                            .pSetLayouts        = &frameLayout};
-    VK_TRY(vkAllocateDescriptorSets(device, &alloc, &frameSet));
-    VkSamplerCreateInfo sampleInfo{.sType     = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-                                   .magFilter = VK_FILTER_LINEAR,
-                                   .minFilter = VK_FILTER_LINEAR};
+    VK_TRY(vkCreateDescriptorPool(device, &poolInfo, nullptr, &framePool));
+    VkSamplerCreateInfo sampleInfo{.sType      = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+                                   .magFilter  = VK_FILTER_LINEAR,
+                                   .minFilter  = VK_FILTER_LINEAR,
+                                   .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+                                   .maxLod     = VK_LOD_CLAMP_NONE};
+    // Oblique surfaces cover many texels along one axis. Keep the other
+    // axis sharp on devices with anisotropic texture filtering.
+    if (features.samplerAnisotropy) {
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(physical, &props);
+        sampleInfo.anisotropyEnable = VK_TRUE;
+        sampleInfo.maxAnisotropy    = std::min(8.f, props.limits.maxSamplerAnisotropy);
+    }
     VK_TRY(vkCreateSampler(device, &sampleInfo, nullptr, &sampler));
+    sampleInfo.anisotropyEnable = VK_FALSE;
     sampleInfo.magFilter = sampleInfo.minFilter = VK_FILTER_NEAREST;
+    sampleInfo.mipmapMode                       = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sampleInfo.maxLod                           = 0;
     sampleInfo.addressModeU = sampleInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     VK_TRY(vkCreateSampler(device, &sampleInfo, nullptr, &nearest));
-    VK_TRY(makeImage(shadow, {shadowSize, shadowSize}, VK_FORMAT_D32_SFLOAT,
-                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT));
+
+    // The two built-in images are ready when open returns. Neither touches the draw buffer.
+    const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    VK_TRY(vkBeginCommandBuffer(cmd, &begin));
+    Buffer whiteSource, skySource;
     const uint32_t pixel = 0xffffffff;
-    VK_TRY(uploadImage(white, {1, 1}, VK_FORMAT_R8G8B8A8_UNORM, &pixel, sizeof(pixel)));
-    auto sky = bake_environment();
-    return uploadImage(environment, {skyWidth, skyHeight * skyBands}, hdrFormat, sky.data(),
-                       sky.size() * sizeof(uint16_t));
+    VK_TRY(stageImage(cmd, whiteSource, white, {1, 1}, VK_FORMAT_R8G8B8A8_UNORM, &pixel,
+                      sizeof(pixel)));
+    auto sky = bake_environment(panorama);
+    VK_TRY(stageImage(cmd, skySource, environment,
+                      {skyWidth(panorama), skyWidth(panorama) / 2 * skyBands}, hdrFormat,
+                      sky.data(), sky.size() * sizeof(uint16_t)));
+    VK_TRY(vkEndCommandBuffer(cmd));
+    const VkCommandBufferSubmitInfo copy{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+                                         .commandBuffer = cmd};
+    const VkSubmitInfo2 submit{.sType                  = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+                               .commandBufferInfoCount = 1,
+                               .pCommandBufferInfos    = &copy};
+    const VkFenceCreateInfo info{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence ready{};
+    VK_TRY(vkCreateFence(device, &info, nullptr, &ready));
+    auto result = vkQueueSubmit2(queue, 1, &submit, ready);
+    if (result == VK_SUCCESS) result = vkWaitForFences(device, 1, &ready, VK_TRUE, UINT64_MAX);
+    vkDestroyFence(device, ready, nullptr);
+    return result;
+}
+
+VkResult Resources::initFrame(FrameResources& frame) {
+    VK_TRY(
+        makeBuffer(frame.camera, sizeof(FrameUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true));
+    VK_TRY(makeImage(frame.shadow, {shadowSize, shadowSize}, VK_FORMAT_D32_SFLOAT,
+                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT));
+    const VkDescriptorSetAllocateInfo alloc{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                            .descriptorPool     = framePool,
+                                            .descriptorSetCount = 1,
+                                            .pSetLayouts        = &frameLayout};
+    return vkAllocateDescriptorSets(device, &alloc, &frame.frameSet);
 }
 
 static void bindImages(VkDevice device, VkDescriptorSet set, uint32_t first,
                        std::span<const VkDescriptorImageInfo> images) {
-    std::array<VkWriteDescriptorSet, 4> writes{};
+    std::array<VkWriteDescriptorSet, 5> writes{};
     for (uint32_t i = 0; i < images.size(); ++i) {
         writes[i] = {.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                      .dstSet          = set,
@@ -177,103 +239,104 @@ static void bindImages(VkDevice device, VkDescriptorSet set, uint32_t first,
     vkUpdateDescriptorSets(device, images.size(), writes.data(), 0, nullptr);
 }
 
-VkResult Resources::createTargets(VkExtent2D extent) {
-    VK_TRY(makeImage(depth, extent, VK_FORMAT_D32_SFLOAT,
-                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT));
-    VK_TRY(makeImage(hdr, extent, hdrFormat,
+VkResult Resources::createTargets(FrameResources& frame, VkExtent2D extent, VkFormat format) {
+    VK_TRY(makeImage(frame.resolved, extent, format,
                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT));
-    const VkDescriptorBufferInfo uniform{camera.handle, 0, sizeof(FrameUniforms)};
+    VK_TRY(makeImage(frame.depth, extent, VK_FORMAT_D32_SFLOAT,
+                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT));
+    VK_TRY(makeImage(frame.hdr, extent, hdrFormat,
+                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT));
+    const VkDescriptorBufferInfo uniform{frame.camera.handle, 0, sizeof(FrameUniforms)};
     const VkWriteDescriptorSet write{.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                                     .dstSet          = frameSet,
+                                     .dstSet          = frame.frameSet,
                                      .dstBinding      = 0,
                                      .descriptorCount = 1,
                                      .descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
                                      .pBufferInfo     = &uniform};
     vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
     const VkDescriptorImageInfo images[] = {
-        {nearest, shadow.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
+        {nearest, frame.shadow.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
         {sampler, environment.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-        {nearest, hdr.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
-    bindImages(device, frameSet, 1, images);
+        {nearest, frame.hdr.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {nearest, frame.depth.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
+        {sampler, frame.resolved.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+    bindImages(device, frame.frameSet, 1, images);
     return VK_SUCCESS;
 }
 void Resources::clear() {
-    if (pool) vkDestroyDescriptorPool(device, pool, nullptr);
+    for (auto pool : texturePools)
+        vkDestroyDescriptorPool(device, pool, nullptr);
+    texturePools.clear();
+    vkDestroyDescriptorPool(device, framePool, nullptr);
+    framePool = {};
     if (layout) vkDestroyDescriptorSetLayout(device, layout, nullptr);
     if (frameLayout) vkDestroyDescriptorSetLayout(device, frameLayout, nullptr);
     if (sampler) vkDestroySampler(device, sampler, nullptr);
     if (nearest) vkDestroySampler(device, nearest, nullptr);
     white.reset();
-    shadow.reset();
     environment.reset();
-    hdr.reset();
     textures.clear();
     images.clear();
     meshes.clear();
-    depth.reset();
-    camera.reset();
+    vacant.clear();
+    retired.clear();
+    uploadsPending = false;
 }
 
-// Startup uploads share the frame command buffer. Wait before reusing it or freeing staging data.
-VkResult Resources::beginUpload() {
-    VK_TRY(vkQueueWaitIdle(queue));
-    VK_TRY(vkResetCommandBuffer(cmd, 0));
-    const VkCommandBufferBeginInfo info{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-                                        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-    return vkBeginCommandBuffer(cmd, &info);
+void Resources::retire(std::unique_ptr<Mesh>& mesh) {
+    if (!mesh) return;
+    // No submitted commands reference a mesh whose upload is still pending.
+    if (!mesh->pending.empty())
+        mesh.reset();
+    else
+        retired.push_back({lastSubmission, std::move(mesh)});
 }
-VkResult Resources::finishUpload() {
-    VK_TRY(vkEndCommandBuffer(cmd));
-    const VkSubmitInfo submit{
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
-    VK_TRY(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
-    return vkQueueWaitIdle(queue);
-}
+
 VkResult Resources::upload(const assets::Geometry& geometry, bool generated, uint32_t replace) {
     auto mesh       = std::make_unique<Mesh>();
     mesh->generated = generated;
     mesh->count     = geometry.indices.size();
-    for (const auto& v : geometry.vertices)
+    std::array<float, 3> lo{}, hi{};
+    if (!geometry.vertices.empty()) {
+        std::copy_n(geometry.vertices.front().position, 3, lo.begin());
+        hi = lo;
+    }
+    for (const auto& v : geometry.vertices) {
         for (const auto joint : v.joints)
             mesh->maxJoint = std::max(mesh->maxJoint, uint32_t(joint));
+        for (size_t i = 0; i < 3; ++i) {
+            lo[i] = std::min(lo[i], v.position[i]);
+            hi[i] = std::max(hi[i], v.position[i]);
+        }
+    }
+    mesh->center  = {(lo[0] + hi[0]) * .5f, (lo[1] + hi[1]) * .5f, (lo[2] + hi[2]) * .5f};
+    mesh->extent  = {(hi[0] - lo[0]) * .5f, (hi[1] - lo[1]) * .5f, (hi[2] - lo[2]) * .5f};
     const auto vb = geometry.vertices.size() * sizeof(assets::Vertex);
     const auto ib = geometry.indices.size() * sizeof(uint32_t);
-    Buffer vertices, indices;
-    VK_TRY(makeBuffer(vertices, vb, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true));
-    VK_TRY(makeBuffer(indices, ib, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true));
-    VK_TRY(vertices.write(geometry.vertices.data(), vb));
-    VK_TRY(indices.write(geometry.indices.data(), ib));
-    VK_TRY(makeBuffer(mesh->vertices, vb,
-                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false));
-    VK_TRY(makeBuffer(mesh->indices, ib,
-                      VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false));
-    VK_TRY(beginUpload());
-    VkBufferCopy v{0, 0, vb}, i{0, 0, ib};
-    vkCmdCopyBuffer(cmd, vertices.handle, mesh->vertices.handle, 1, &v);
-    vkCmdCopyBuffer(cmd, indices.handle, mesh->indices.handle, 1, &i);
-    const VkMemoryBarrier barrier{
-        .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT};
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0,
-                         1, &barrier, 0, nullptr, 0, nullptr);
-    VK_TRY(finishUpload());
-    // finishUpload waits for the queue. Keep the old buffers alive until success.
-    if (replace)
-        meshes[replace - 1] = std::move(mesh);
-    else
+    // Both imported and generated geometry use the next frame's transfer batch.
+    // Only generated mesh handles can be replaced by the caller.
+    static_assert(sizeof(assets::Vertex) % sizeof(uint32_t) == 0);
+    mesh->indexOffset = vb;
+    VK_TRY(makeBuffer(mesh->vertices, vb + ib,
+                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                          VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                      false));
+    mesh->pending.resize(vb + ib);
+    std::memcpy(mesh->pending.data(), geometry.vertices.data(), vb);
+    std::memcpy(mesh->pending.data() + vb, geometry.indices.data(), ib);
+    if (replace) {
+        auto& old = meshes[replace - 1];
+        retire(old);
+        old = std::move(mesh);
+    } else
         meshes.push_back(std::move(mesh));
+    uploadsPending = true;
     return VK_SUCCESS;
 }
 
-VkResult Resources::uploadImage(Image& image, VkExtent2D extent, VkFormat format, const void* bytes,
-                                size_t size) {
-    Buffer staging;
-    VK_TRY(makeBuffer(staging, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true));
-    VK_TRY(staging.write(bytes, size));
-    VK_TRY(makeImage(image, extent, format,
-                     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT));
-    VK_TRY(beginUpload());
+static void copyImage(VkCommandBuffer cmd, const Buffer& staging, const Image& image,
+                      VkDeviceSize offset, std::span<const assets::Mip> levels) {
+    const auto count = uint32_t(levels.size());
     VkImageMemoryBarrier barrier{.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                                  .dstAccessMask       = VK_ACCESS_TRANSFER_WRITE_BIT,
                                  .oldLayout           = VK_IMAGE_LAYOUT_UNDEFINED,
@@ -281,91 +344,301 @@ VkResult Resources::uploadImage(Image& image, VkExtent2D extent, VkFormat format
                                  .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                                  .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                                  .image               = image.handle,
-                                 .subresourceRange    = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+                                 .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, count, 0, 1}};
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
                          0, nullptr, 0, nullptr, 1, &barrier);
-    const VkBufferImageCopy copy{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                                 .imageExtent      = {extent.width, extent.height, 1}};
-    vkCmdCopyBufferToImage(cmd, staging.handle, image.handle, barrier.newLayout, 1, &copy);
+    std::vector<VkBufferImageCopy> copies(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        auto& copy            = copies[i];
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i, 0, 1};
+        copy.bufferOffset     = offset + levels[i].offset;
+        copy.imageExtent      = {levels[i].width, levels[i].height, 1};
+    }
+    vkCmdCopyBufferToImage(cmd, staging.handle, image.handle, barrier.newLayout, count,
+                           copies.data());
     barrier.srcAccessMask = barrier.dstAccessMask;
     barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
     barrier.oldLayout     = barrier.newLayout;
     barrier.newLayout     = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                          0, 0, nullptr, 0, nullptr, 1, &barrier);
-    return finishUpload();
 }
 
-VkResult Resources::upload(const platform::Pixels& pixels, VkFormat format) {
-    auto image = std::make_unique<Image>();
-    VK_TRY(uploadImage(*image, {pixels.width, pixels.height}, format, pixels.rgba.data(),
-                       pixels.rgba.size()));
+// Only the renderer's two built-in images are submitted during initialization.
+VkResult Resources::stageImage(VkCommandBuffer cmd, Buffer& source, Image& image, VkExtent2D extent,
+                               VkFormat format, const void* bytes, size_t size) {
+    VK_TRY(makeImage(image, extent, format,
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT));
+    VK_TRY(makeBuffer(source, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true));
+    VK_TRY(source.write(bytes, size));
+    const assets::Mip mip{extent.width, extent.height, 0, size};
+    copyImage(cmd, source, image, 0, {&mip, 1});
+    return VK_SUCCESS;
+}
+
+VkResult Resources::upload(const std::shared_ptr<const assets::TextureData>& pixels) {
+    const auto& texture = *pixels;
+    rejectedBytes       = 0;
+    if (!texture.valid()) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    VkFormat format = texture.use == assets::TextureUse::color ? VK_FORMAT_R8G8B8A8_SRGB
+                                                               : VK_FORMAT_R8G8B8A8_UNORM;
+    switch (texture.encoding) {
+        case assets::Encoding::bc1:
+            format = texture.use == assets::TextureUse::color ? VK_FORMAT_BC1_RGB_SRGB_BLOCK
+                                                              : VK_FORMAT_BC1_RGB_UNORM_BLOCK;
+            break;
+        case assets::Encoding::bc3:
+            format = texture.use == assets::TextureUse::color ? VK_FORMAT_BC3_SRGB_BLOCK
+                                                              : VK_FORMAT_BC3_UNORM_BLOCK;
+            break;
+        case assets::Encoding::bc5: format = VK_FORMAT_BC5_UNORM_BLOCK; break;
+        case assets::Encoding::rgba8: break;
+    }
+    if (texture.encoding != assets::Encoding::rgba8) {
+        VkFormatProperties props{};
+        vkGetPhysicalDeviceFormatProperties(physical, format, &props);
+        constexpr auto required = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                  VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                                  VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        if (!bcSupported || (props.optimalTilingFeatures & required) != required)
+            return upload(std::make_shared<assets::TextureData>(assets::decompress(texture)));
+    }
+    auto image  = std::make_unique<Image>();
+    image->mips = texture.layout();
+    VK_TRY(makeImage(*image, {texture.width, texture.height}, format,
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                     uint32_t(image->mips.size()), true));
+    image->pending  = pixels;
+    uploadsPending  = true;
+    image->payload  = texture.bytes.size();
+    image->levels   = uint32_t(image->mips.size());
+    image->encoding = texture.encoding;
+    for (const auto& mip : image->mips)
+        image->rgba += uint64_t(mip.width) * mip.height * 4;
+    auto& stats = textureMemory;
+    stats.bytes += image->size;
+    stats.peak_bytes = std::max(stats.peak_bytes, stats.bytes);
+    stats.payload_bytes += image->payload;
+    stats.rgba_bytes += image->rgba;
+    stats.levels += image->levels;
+    stats.compressed_images += image->encoding != assets::Encoding::rgba8;
     images.push_back(std::move(image));
     return VK_SUCCESS;
 }
 
 VkResult Resources::bindTexture(const ImageSlots& slots) {
-    if (textures.size() >= capacity) return VK_ERROR_OUT_OF_POOL_MEMORY;
-    VkDescriptorImageInfo bindings[4]{};
+    const size_t page = textures.size() / pageSize;
+    if (page == texturePools.size()) {
+        const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                        pageSize * assets::map_count};
+        const VkDescriptorPoolCreateInfo info{
+            .sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            .flags         = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+            .maxSets       = pageSize,
+            .poolSizeCount = 1,
+            .pPoolSizes    = &size};
+        VkDescriptorPool pool{};
+        VK_TRY(vkCreateDescriptorPool(device, &info, nullptr, &pool));
+        texturePools.push_back(pool);
+    }
+    VkDescriptorImageInfo bindings[assets::map_count]{};
     for (size_t i = 0; i < slots.size(); ++i) {
         const auto view = slots[i] ? images[slots[i] - 1]->view : white.view;
         bindings[i]     = {sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     }
     const VkDescriptorSetAllocateInfo alloc{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-                                            .descriptorPool     = pool,
+                                            .descriptorPool     = texturePools[page],
                                             .descriptorSetCount = 1,
                                             .pSetLayouts        = &layout};
     VkDescriptorSet set{};
     VK_TRY(vkAllocateDescriptorSets(device, &alloc, &set));
     bindImages(device, set, 0, bindings);
-    textures.push_back({set, slots[1] != 0});
+    const bool normalXY = slots[1] && images[slots[1] - 1]->encoding == assets::Encoding::bc5;
+    textures.push_back({set, slots[1] != 0, normalXY});
     return VK_SUCCESS;
 }
 
-VkResult Resources::discardAfter(engine::profile::ResidentAssets keep) {
-    if (keep.texture_sets < textures.size()) {
-        std::array<VkDescriptorSet, capacity> sets;
-        uint32_t count = 0;
-        for (size_t i = keep.texture_sets; i < textures.size(); ++i)
-            sets[count++] = textures[i].set;
-        VK_TRY(vkFreeDescriptorSets(device, pool, count, sets.data()));
-        textures.resize(keep.texture_sets);
+// Meshes and images share the current slot's upload buffer.
+// Staging offsets must be aligned to the texel block size, up to 16 bytes for BC.
+static VkDeviceSize imageOffset(VkDeviceSize bytes) {
+    return (bytes + 15) & ~VkDeviceSize(15);
+}
+VkResult Resources::recordUploads(VkCommandBuffer cmd, FrameResources& frame) {
+    auto& staging         = frame.staging;
+    auto& stagingCapacity = frame.stagingCapacity;
+    if (!uploadsPending) return VK_SUCCESS;
+    VkDeviceSize bytes = 0;
+    bool imported      = false;
+    for (const auto& mesh : meshes)
+        if (mesh && !mesh->pending.empty()) {
+            bytes += mesh->pending.size();
+            imported |= !mesh->generated;
+        }
+    for (const auto& image : images)
+        if (image->pending) {
+            bytes    = imageOffset(bytes) + image->payload;
+            imported = true;
+        }
+    if (!bytes) {
+        uploadsPending = false;
+        return VK_SUCCESS;
     }
-    images.resize(keep.images);
+    if (bytes > stagingCapacity) {
+        Buffer next;
+        const auto size = imported ? bytes : std::bit_ceil(bytes);
+        VK_TRY(makeBuffer(next, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true));
+        staging.swap(next);
+        stagingCapacity = size;
+        // Do not retain a potentially scene-sized allocation after loading.
+        frame.transientStaging = imported;
+    }
+    void* mapped = nullptr;
+    VK_TRY(vkMapMemory(device, staging.memory, 0, bytes, 0, &mapped));
+    VkDeviceSize offset = 0;
+    for (const auto& mesh : meshes) {
+        if (!mesh || mesh->pending.empty()) continue;
+        const auto size = mesh->pending.size();
+        std::memcpy(static_cast<std::byte*>(mapped) + offset, mesh->pending.data(), size);
+        VkBufferCopy copy{offset, 0, size};
+        vkCmdCopyBuffer(cmd, staging.handle, mesh->vertices.handle, 1, &copy);
+        offset += size;
+    }
+    for (const auto& image : images) {
+        if (!image->pending) continue;
+        offset = imageOffset(offset);
+        std::memcpy(static_cast<std::byte*>(mapped) + offset, image->pending->bytes.data(),
+                    image->payload);
+        copyImage(cmd, staging, *image, offset, image->mips);
+        offset += image->payload;
+    }
+    vkUnmapMemory(device, staging.memory);
+    const VkMemoryBarrier barrier{
+        .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT};
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0,
+                         1, &barrier, 0, nullptr, 0, nullptr);
+    return VK_SUCCESS;
+}
+void Resources::submitted(uint64_t submission) {
+    lastSubmission = submission;
+    if (!uploadsPending) return;
+    uploadsPending = false;
+    ++uploads.batches;
+    for (auto& mesh : meshes)
+        if (mesh && !mesh->pending.empty()) {
+            ++uploads.meshes;
+            uploads.bytes += mesh->pending.size();
+            std::vector<std::byte>().swap(mesh->pending);
+        }
+    for (auto& image : images)
+        if (image->pending) {
+            ++uploads.images;
+            uploads.bytes += image->payload;
+            image->pending.reset();
+            std::vector<assets::Mip>().swap(image->mips);
+        }
+}
+
+void Resources::freeRetired(uint64_t completed) {
+    // Limit driver deallocation work during a terrain streaming burst.
+    using Clock      = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    while (!retired.empty() && retired.front().after <= completed &&
+           Clock::now() - start < std::chrono::milliseconds(1))
+        retired.pop_front();
+}
+
+VkResult Resources::discardAfter(engine::profile::ResidentAssets keep) {
+    // Imports only append handles. Drop whole trailing pools and release
+    // the suffix of the one page that can still contain live materials.
+    const size_t pages = (keep.texture_sets + pageSize - 1) / pageSize;
+    while (texturePools.size() > pages) {
+        vkDestroyDescriptorPool(device, texturePools.back(), nullptr);
+        texturePools.pop_back();
+    }
+    const auto end = std::min(textures.size(), pages * pageSize);
+    if (keep.texture_sets < end) {
+        std::array<VkDescriptorSet, pageSize> sets;
+        uint32_t count = 0;
+        for (size_t i = keep.texture_sets; i < end; ++i)
+            sets[count++] = textures[i].set;
+        VK_TRY(vkFreeDescriptorSets(device, texturePools.back(), count, sets.data()));
+    }
+    textures.resize(keep.texture_sets);
+    if (keep == engine::profile::ResidentAssets{}) {
+        retired.clear();
+        uploadsPending = false;
+    }
+    while (images.size() > keep.images) {
+        const auto& image = *images.back();
+        textureMemory.bytes -= image.size;
+        textureMemory.payload_bytes -= image.payload;
+        textureMemory.rgba_bytes -= image.rgba;
+        textureMemory.levels -= image.levels;
+        textureMemory.compressed_images -= image.encoding != assets::Encoding::rgba8;
+        images.pop_back();
+    }
     meshes.resize(keep.meshes);
+    std::erase_if(vacant, [&](auto id) { return id > keep.meshes; });
     return VK_SUCCESS;
 }
 
 // Column-major projection * view. Vulkan depth is [0,1], screen Y points down.
-VkResult Resources::updateCamera(const engine::Camera& eye, float aspect, engine::PointLight light,
-                                 const engine::Lighting& lighting) {
-    const FrameUniforms frame{engine::view_projection(eye.position, eye.yaw, eye.pitch, aspect),
-                              {eye.position.x, eye.position.y, eye.position.z, 1},
-                              {light.position.x, light.position.y, light.position.z, 1},
-                              {light.intensity.x, light.intensity.y, light.intensity.z, 0},
-                              {lighting.sun_direction.x, lighting.sun_direction.y,
-                               lighting.sun_direction.z, lighting.environment},
-                              {lighting.sun_radiance.x, lighting.sun_radiance.y,
-                               lighting.sun_radiance.z, lighting.exposure},
-                              {lighting.shadows ? 1.f : 0.f, lighting.shadow_extent,
-                               lighting.shadow_extent * (48.f / 13.f),
-                               lighting.shadow_passes() > 1 ? shadowSize * .5f : 0.f},
-                              lighting.parameters};
+VkResult Resources::updateCamera(Buffer& camera, const engine::Camera& eye, float aspect,
+                                 engine::PointLight light, const engine::Lighting& lighting) {
+    FrameUniforms frame{
+        engine::view_projection(eye.position, eye.yaw, eye.pitch, aspect, eye.nearest, eye.farthest,
+                                eye.focal_length),
+        {eye.position.x, eye.position.y, eye.position.z, 1},
+        {light.position.x, light.position.y, light.position.z, light.range},
+        {light.intensity.x, light.intensity.y, light.intensity.z, float(lighting.points.size())},
+        {lighting.sun_direction.x, lighting.sun_direction.y, lighting.sun_direction.z,
+         lighting.environment},
+        {lighting.sun_radiance.x, lighting.sun_radiance.y, lighting.sun_radiance.z,
+         lighting.exposure},
+        {lighting.shadows ? 1.f : 0.f, lighting.shadow_extent,
+         lighting.shadow_extent * (48.f / 13.f),
+         lighting.shadow_passes() > 1 ? shadowSize * .5f : 0.f},
+        lighting.parameters,
+        {},
+        {lighting.shadow_center.x, lighting.shadow_center.y, lighting.shadow_center.z, 0.f}};
+    if (lighting.points.size() > engine::Lighting::max_points)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    for (size_t i = 0; i < lighting.points.size(); ++i) {
+        const auto& l           = lighting.points[i];
+        frame.points[2 * i]     = {l.position.x, l.position.y, l.position.z, l.range};
+        frame.points[2 * i + 1] = {l.intensity.x, l.intensity.y, l.intensity.z, 0.f};
+    }
     return camera.write(&frame, sizeof(frame));
 }
-void Resources::draw(VkPipelineLayout pipelineLayout, const engine::Draw& item, Batch batch) {
+void Resources::draw(VkCommandBuffer cmd, VkPipelineLayout pipelineLayout, const engine::Draw& item,
+                     Batch batch) {
     const auto& mesh    = *meshes[item.mesh.id - 1];
     const auto& mat     = item.material;
     const auto& texture = textures[mat.texture.id - 1];
+    // Keep the object within Vulkan's 128-byte push constant guarantee. The
+    // built-in PBR pass uses its three material parameters for emissive RGB.
+    const bool glow   = batch.defaultSurface && mat.emissive != engine::Vec3{};
+    const auto params = glow ? mat.emissive : mat.parameters;
+    auto flags        = uint32_t(batch.enabled) | (uint32_t(texture.normalXY) << 1) |
+                 (uint32_t(mat.vertex_colors) << 2) | (uint32_t(glow) << 3) |
+                 (uint32_t(mat.unlit) << 4);
+    // The upper 24 bits hold two 12-bit UNORMs, shared with opacity.glsl.
+    // 4094 represents one exactly and 4095 means a cutoff above one.
+    if (mat.alpha.mode != engine::AlphaMode::opaque) {
+        const auto encode = [](float v) { return v > 1.f ? 4095u : uint32_t(v * 4094.f + .5f); };
+        flags |= uint32_t(mat.alpha.mode) << 5 | encode(mat.alpha.factor) << 8 |
+                 encode(mat.alpha.cutoff) << 20;
+    }
     const Object object{item.matrix(),
                         {mat.tint.x, mat.tint.y, mat.tint.z, mat.emission},
                         {mat.tiling, mat.metallic, mat.roughness, mat.occlusion_strength},
-                        {texture.hasNormal ? mat.normal_scale : 0.f, mat.parameters.x,
-                         mat.parameters.y, mat.parameters.z},
-                        {batch.enabled, batch.base, batch.joints, batch.cascade}};
+                        {texture.hasNormal ? mat.normal_scale : 0.f, params.x, params.y, params.z},
+                        {flags, batch.base, batch.joints, batch.cascade}};
     VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &mesh.vertices.handle, &offset);
-    vkCmdBindIndexBuffer(cmd, mesh.indices.handle, 0, VK_INDEX_TYPE_UINT32);
+    vkCmdBindIndexBuffer(cmd, mesh.vertices.handle, mesh.indexOffset, VK_INDEX_TYPE_UINT32);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 1, 1,
                             &texture.set, 0, nullptr);
     vkCmdPushConstants(cmd, pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(object), &object);

@@ -80,7 +80,7 @@ std::optional<ImVec2> DebugView::project(Vec3 world) const {
     const auto basis = camera_basis(camera.yaw, camera.pitch);
     const auto delta = world + camera.position * -1;
     const auto z     = dot(delta, basis.forward);
-    if (z < view_near || z > view_far) return {};
+    if (z < camera.nearest || z > camera.farthest) return {};
     const float scale = .5f * size.y * view_focal_length / z;
     return ImVec2{.5f * size.x + scale * dot(delta, basis.right),
                   .5f * size.y - scale * dot(delta, basis.up)};

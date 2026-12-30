@@ -9,12 +9,13 @@
 
 namespace gpu {
 namespace {
-enum class Pass { triangle, surface, shadow, resolve };
+enum class Pass { triangle, surface, blend, shadow, maskedShadow, resolve };
 
 VkResult build(VkDevice device, VkPipelineLayout layout, VkFormat swapchainFormat, Pass pass,
                VkShaderModule vertex, VkShaderModule fragment, VkPipeline& target) {
-    const bool mesh   = pass == Pass::surface || pass == Pass::shadow;
-    const bool shadow = pass == Pass::shadow;
+    const bool shadow = pass == Pass::shadow || pass == Pass::maskedShadow;
+    const bool blend  = pass == Pass::blend;
+    const bool mesh   = pass == Pass::surface || blend || shadow;
     std::array stages = {
         VkPipelineShaderStageCreateInfo{
             .sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -36,20 +37,21 @@ VkResult build(VkDevice device, VkPipelineLayout layout, VkFormat swapchainForma
         {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(assets::Vertex, position)},
         {4, 0, VK_FORMAT_R16G16B16A16_UINT, offsetof(assets::Vertex, joints)},
         {5, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(assets::Vertex, weights)},
-        {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(assets::Vertex, normal)},
         {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(assets::Vertex, uv)},
+        {6, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(assets::Vertex, color)},
+        {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(assets::Vertex, normal)},
         {3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(assets::Vertex, tangent)}};
     const VkPipelineDepthStencilStateCreateInfo depth{
         .sType            = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
         .depthTestEnable  = VK_TRUE,
-        .depthWriteEnable = VK_TRUE,
+        .depthWriteEnable = blend ? VK_FALSE : VK_TRUE,
         .depthCompareOp   = VK_COMPARE_OP_LESS};
     VkPipelineVertexInputStateCreateInfo vertexInput{
         .sType                         = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
         .vertexBindingDescriptionCount = mesh ? 1u : 0u,
         .pVertexBindingDescriptions    = &binding,
-        .vertexAttributeDescriptionCount = shadow ? 3u
-                                           : mesh ? 6u
+        .vertexAttributeDescriptionCount = shadow ? (pass == Pass::shadow ? 3u : 5u)
+                                           : mesh ? 7u
                                                   : 0u,
         .pVertexAttributeDescriptions    = attributes,
     };
@@ -78,9 +80,16 @@ VkResult build(VkDevice device, VkPipelineLayout layout, VkFormat swapchainForma
         .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,  // no MSAA
     };
 
-    // Blending off: fragment color overwrites the pixel
+    // Accumulate coverage as well as radiance. Tone mapping adds uncovered sky.
     const VkPipelineColorBlendAttachmentState blendAttachment{
-        .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+        .blendEnable         = blend ? VK_TRUE : VK_FALSE,
+        .srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
+        .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        .colorBlendOp        = VK_BLEND_OP_ADD,
+        .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+        .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        .alphaBlendOp        = VK_BLEND_OP_ADD,
+        .colorWriteMask      = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                           VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
     };
     VkPipelineColorBlendStateCreateInfo colorBlending{
@@ -107,7 +116,7 @@ VkResult build(VkDevice device, VkPipelineLayout layout, VkFormat swapchainForma
     VkGraphicsPipelineCreateInfo createInfo{
         .sType               = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .pNext               = &renderingInfo,
-        .stageCount          = shadow ? 1u : 2u,
+        .stageCount          = pass == Pass::shadow ? 1u : 2u,
         .pStages             = stages.data(),
         .pVertexInputState   = &vertexInput,
         .pInputAssemblyState = &inputAssembly,
@@ -124,7 +133,7 @@ VkResult build(VkDevice device, VkPipelineLayout layout, VkFormat swapchainForma
 }  // namespace
 
 VkResult Pipelines::init(VkDevice device, VkFormat swapchainFormat, bool scene,
-                         const Resources& resources, const Instancing& instances,
+                         const Resources& resources, const Instancing::Pipeline& instances,
                          engine::profile::RendererStats& stats) {
     const VkPushConstantRange object{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(gpu::Object)};
     const VkDescriptorSetLayout layouts[] = {resources.frameLayout, resources.layout,
@@ -151,6 +160,11 @@ VkResult Pipelines::init(VkDevice device, VkFormat swapchainFormat, bool scene,
             VK_TRY(build(device, layout, swapchainFormat, pass, vertex.module, fragment.module,
                          target));
             ++stats.pipelines_created;
+            if (pass == Pass::surface) {
+                VK_TRY(build(device, layout, swapchainFormat, Pass::blend, vertex.module,
+                             fragment.module, effect.blended));
+                ++stats.pipelines_created;
+            }
         }
         return VK_SUCCESS;
     };
@@ -160,7 +174,19 @@ VkResult Pipelines::init(VkDevice device, VkFormat swapchainFormat, bool scene,
         VK_TRY(vertex.load("shadow.vert.spv"));
         VK_TRY(build(device, layout, swapchainFormat, Pass::shadow, vertex.module, {}, shadow));
         ++stats.pipelines_created;
+        Shader maskVertex{device}, maskFragment{device};
+        VK_TRY(maskVertex.load("shadow_mask.vert.spv"));
+        VK_TRY(maskFragment.load("shadow_mask.frag.spv"));
+        VK_TRY(build(device, layout, swapchainFormat, Pass::maskedShadow, maskVertex.module,
+                     maskFragment.module, maskedShadow));
+        ++stats.pipelines_created;
         VK_TRY(buildVariants(Pass::resolve, "fullscreen.vert.spv", "tone.frag.spv"));
+        Shader fullscreen{device}, edges{device};
+        VK_TRY(fullscreen.load("fullscreen.vert.spv"));
+        VK_TRY(edges.load("antialias.frag.spv"));
+        VK_TRY(build(device, layout, swapchainFormat, Pass::resolve, fullscreen.module,
+                     edges.module, antialias));
+        ++stats.pipelines_created;
     } else {
         VK_TRY(buildVariants(Pass::triangle, "triangle.vert.spv", "triangle.frag.spv"));
     }
@@ -172,28 +198,34 @@ VkResult Pipelines::reloadSurface(VkDevice device, std::string path) {
     Shader vertex{device}, fragment{device};
     VK_TRY(vertex.load("scene.vert.spv"));
     VK_TRY(path.empty() ? fragment.load("scene.frag.spv") : fragment.loadFile(path));
-    VkPipeline candidate{};
+    VkPipeline candidate{}, blended{};
     VK_TRY(build(device, layout, format, Pass::surface, vertex.module, fragment.module, candidate));
-    // Submitted frames can still reference the old pipeline. Also retain the
-    // successful path for rebuilds when the swapchain format changes.
-    const auto result = vkDeviceWaitIdle(device);
+    auto result =
+        build(device, layout, format, Pass::blend, vertex.module, fragment.module, blended);
+    // Replace the pair atomically, after all submitted draws have completed.
+    if (result == VK_SUCCESS) result = vkDeviceWaitIdle(device);
     if (result == VK_SUCCESS) {
         auto& active           = effects.front();
         active.program.surface = std::move(path);
         std::swap(active.surface, candidate);
+        std::swap(active.blended, blended);
     }
     vkDestroyPipeline(device, candidate, nullptr);
+    vkDestroyPipeline(device, blended, nullptr);
     return result;
 }
 
 void Pipelines::clear(VkDevice device) {
     format = VK_FORMAT_UNDEFINED;
     vkDestroyPipeline(device, shadow, nullptr);
-    shadow = VK_NULL_HANDLE;
+    vkDestroyPipeline(device, maskedShadow, nullptr);
+    vkDestroyPipeline(device, antialias, nullptr);
+    maskedShadow = shadow = antialias = VK_NULL_HANDLE;
     for (auto& effect : effects) {
         vkDestroyPipeline(device, effect.surface, nullptr);
+        vkDestroyPipeline(device, effect.blended, nullptr);
         vkDestroyPipeline(device, effect.resolve, nullptr);
-        effect.surface = effect.resolve = VK_NULL_HANDLE;
+        effect.blended = effect.surface = effect.resolve = VK_NULL_HANDLE;
     }
     vkDestroyPipelineLayout(device, layout, nullptr);
     layout = {};

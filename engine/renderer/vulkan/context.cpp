@@ -25,26 +25,36 @@ VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(VkDebugUtilsMessageSeverityFlagBits
 
 }  // namespace
 
-VkResult Context::init(platform::Window* owner, bool scene, engine::profile::RendererStats& stats) {
+VkResult Context::init(platform::Window* owner, bool scene, engine::profile::RendererStats& stats,
+                       bool validation) {
     window = owner;
-    VK_TRY(createInstance());
+    VK_TRY(createInstance(validation));
     surface = platform::create_surface(window, instance);
     if (!surface) return VK_ERROR_SURFACE_LOST_KHR;
     VK_TRY(pickPhysicalDevice(scene, stats));
     VK_TRY(createLogicalDevice());
-    return createCommandBuffer();
+    const VkSemaphoreTypeCreateInfo type{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                                         .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
+    const VkSemaphoreCreateInfo semaphore{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+                                          .pNext = &type};
+    VK_TRY(vkCreateSemaphore(device, &semaphore, nullptr, &completed));
+    const VkCommandPoolCreateInfo pool{.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                                       .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+                                       .queueFamilyIndex = queueFamily};
+    return vkCreateCommandPool(device, &pool, nullptr, &commandPool);
 }
 
 Context::~Context() {
     if (device) {
         vkDestroyCommandPool(device, commandPool, nullptr);
+        vkDestroySemaphore(device, completed, nullptr);
         vkDestroyDevice(device, nullptr);
     }
     if (surface) vkDestroySurfaceKHR(instance, surface, nullptr);
     if (messenger) destroyMessenger(instance, messenger, nullptr);
     if (instance) vkDestroyInstance(instance, nullptr);
 }
-VkResult Context::createInstance() {
+VkResult Context::createInstance(bool validation) {
     const VkApplicationInfo appInfo{
         .sType              = VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pApplicationName   = "Game Engine",
@@ -57,7 +67,7 @@ VkResult Context::createInstance() {
     const auto platformExtensions = platform::required_instance_extensions();
     std::vector<const char*> extensions(platformExtensions.begin(), platformExtensions.end());
 
-    extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+    if (validation) extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
     VkInstanceCreateFlags flags = 0;
 #ifdef __APPLE__
     extensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
@@ -81,15 +91,16 @@ VkResult Context::createInstance() {
 
     const VkInstanceCreateInfo createInfo{
         .sType                   = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-        .pNext                   = &debugInfo,
+        .pNext                   = validation ? &debugInfo : nullptr,
         .flags                   = flags,
         .pApplicationInfo        = &appInfo,
-        .enabledLayerCount       = static_cast<uint32_t>(layers.size()),
-        .ppEnabledLayerNames     = layers.data(),
+        .enabledLayerCount       = validation ? static_cast<uint32_t>(layers.size()) : 0u,
+        .ppEnabledLayerNames     = validation ? layers.data() : nullptr,
         .enabledExtensionCount   = static_cast<uint32_t>(extensions.size()),
         .ppEnabledExtensionNames = extensions.data(),
     };
     VK_TRY(vkCreateInstance(&createInfo, nullptr, &instance));
+    if (!validation) return VK_SUCCESS;
     const auto createMessenger = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(
         vkGetInstanceProcAddr(instance, "vkCreateDebugUtilsMessengerEXT"));
     destroyMessenger = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
@@ -112,21 +123,27 @@ VkResult Context::pickPhysicalDevice(bool scene, engine::profile::RendererStats&
         vkGetPhysicalDeviceProperties2(candidate, &properties);
 
         if (properties.properties.apiVersion < VK_API_VERSION_1_3) continue;
+        VkPhysicalDeviceTimelineSemaphoreFeatures timeline{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES};
         VkPhysicalDeviceVulkan13Features features13{
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+            .pNext = &timeline,
         };
         VkPhysicalDeviceFeatures2 features{
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
             .pNext = &features13,
         };
         vkGetPhysicalDeviceFeatures2(candidate, &features);
-        if (!features13.synchronization2 || !features13.dynamicRendering) continue;
+        if (!timeline.timelineSemaphore || !features13.synchronization2 ||
+            !features13.dynamicRendering)
+            continue;
 
         std::vector<VkExtensionProperties> available;
         VK_TRY(enumerate(available, vkEnumerateDeviceExtensionProperties, candidate, nullptr));
         if (!std::ranges::any_of(available, [](const auto& e) {
                 return std::string_view(e.extensionName) == VK_KHR_SWAPCHAIN_EXTENSION_NAME;
-            })) continue;
+            }))
+            continue;
 
         uint32_t count = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(candidate, &count, nullptr);
@@ -136,10 +153,11 @@ VkResult Context::pickPhysicalDevice(bool scene, engine::profile::RendererStats&
             VkBool32 canPresent = VK_FALSE;
             VK_TRY(vkGetPhysicalDeviceSurfaceSupportKHR(candidate, i, surface, &canPresent));
             if (!canPresent || !(families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) ||
-                (scene && !(families[i].queueFlags & VK_QUEUE_COMPUTE_BIT))) continue;
-            physicalDevice = candidate;
-            queueFamily = i;
-            stats.timestamp_bits = families[i].timestampValidBits;
+                (scene && !(families[i].queueFlags & VK_QUEUE_COMPUTE_BIT)))
+                continue;
+            physicalDevice            = candidate;
+            queueFamily               = i;
+            stats.timestamp_bits      = families[i].timestampValidBits;
             stats.timestamp_period_ns = properties.properties.limits.timestampPeriod;
             std::cout << std::format("GPU: {} ({} {})\n", properties.properties.deviceName,
                                      driver.driverName, driver.driverInfo);
@@ -162,13 +180,22 @@ VkResult Context::createLogicalDevice() {
         extensions.push_back(kPortabilitySubset.data());
     }
 
+    VkPhysicalDeviceTimelineSemaphoreFeatures timeline{
+        .sType             = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+        .timelineSemaphore = VK_TRUE};
     VkPhysicalDeviceVulkan13Features features13{
         .sType            = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+        .pNext            = &timeline,
         .synchronization2 = VK_TRUE,  // simpler barriers and submits
         .dynamicRendering = VK_TRUE,  // no VkRenderPass / VkFramebuffer objects
     };
 
-    const float priority = 1.0f;
+    // BC uploads are optional. Unsupported devices receive decoded mip levels.
+    VkPhysicalDeviceFeatures availableFeatures{}, enabled{};
+    vkGetPhysicalDeviceFeatures(physicalDevice, &availableFeatures);
+    enabled.textureCompressionBC = availableFeatures.textureCompressionBC;
+    enabled.samplerAnisotropy    = availableFeatures.samplerAnisotropy;
+    const float priority         = 1.0f;
     const VkDeviceQueueCreateInfo queueInfo{
         .sType            = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
         .queueFamilyIndex = queueFamily,
@@ -183,27 +210,31 @@ VkResult Context::createLogicalDevice() {
         .pQueueCreateInfos       = &queueInfo,
         .enabledExtensionCount   = static_cast<uint32_t>(extensions.size()),
         .ppEnabledExtensionNames = extensions.data(),
+        .pEnabledFeatures        = &enabled,
     };
     VK_TRY(vkCreateDevice(physicalDevice, &createInfo, nullptr, &device));
     vkGetDeviceQueue(device, queueFamily, 0, &queue);
     return VK_SUCCESS;
 }
-VkResult Context::createCommandBuffer() {
-    const VkCommandPoolCreateInfo poolInfo{
-        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,  // re-record every frame
-        .queueFamilyIndex = queueFamily,
-    };
-    VK_TRY(vkCreateCommandPool(device, &poolInfo, nullptr, &commandPool));
-
-    const VkCommandBufferAllocateInfo allocInfo{
-        .sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-        .commandPool        = commandPool,
-        .level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-        .commandBufferCount = 1,
-    };
-    VK_TRY(vkAllocateCommandBuffers(device, &allocInfo, &commandBuffer));
+VkResult Context::allocate(FrameCommands& commands) {
+    const VkCommandBufferAllocateInfo alloc{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                            .commandPool        = commandPool,
+                                            .level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                            .commandBufferCount = 2};
+    VkCommandBuffer buffers[2];
+    VK_TRY(vkAllocateCommandBuffers(device, &alloc, buffers));
+    commands.graphics = buffers[0];
+    commands.upload   = buffers[1];
     return VK_SUCCESS;
+}
+
+VkResult Context::wait(uint64_t submission) const {
+    if (!submission) return VK_SUCCESS;
+    const VkSemaphoreWaitInfo info{.sType          = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+                                   .semaphoreCount = 1,
+                                   .pSemaphores    = &completed,
+                                   .pValues        = &submission};
+    return vkWaitSemaphores(device, &info, UINT64_MAX);
 }
 
 }  // namespace gpu

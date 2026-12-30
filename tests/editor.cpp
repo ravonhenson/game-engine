@@ -50,7 +50,8 @@ int main() try {
         project_view::camera_pose(project_view::home, Hierarchy(stage).at(rig_id).inverse);
     verify_camera("align parented camera");
     Engine app;
-    require(app.open(1280, 780, "Scene editor test", {}, (project.root / "assets").generic_string().c_str()),
+    require(app.open(1280, 780, "Scene editor test", {},
+                     (project.root / "assets").generic_string().c_str()),
             "open editor");
     editor::Workspace editor(app, schema, doc);
     Input input;
@@ -242,7 +243,7 @@ void main() { pixel = vec4(tint, 1.); }
     const auto initial = editor.scene().find(4)->pose().rotation.y;
     poll_files();
     require(editor.playing() && editor.scene().find(4)->pose().rotation.y > initial &&
-                editor.shader_error().empty() && app.stats().pipelines_created == count + 1,
+                editor.shader_error().empty() && app.stats().pipelines_created == count + 2,
             "load shader without restarting Play");
     click(558, 27);
     const auto frozen = editor.scene().find(4)->pose().rotation.y;
@@ -250,8 +251,9 @@ void main() { pixel = vec4(tint, 1.); }
     // Freeze time and hide the overlay so only the shader can change the PNG.
     auto capture = [&] {
         auto path = project.root / "frame.png";
-        require(editor.frame(input, 17ms, false, path.generic_string().c_str()) == editor::Next::frame,
-                "capture game camera");
+        require(
+            editor.frame(input, 17ms, false, path.generic_string().c_str()) == editor::Next::frame,
+            "capture game camera");
         input.begin_frame();
         return read_file(path);
     };
@@ -283,7 +285,7 @@ void main() { pixel = vec4(tint, 1.); }
     fs::remove(shader);
     poll_files();
     require(editor.shader_error().empty() && capture() != red &&
-                app.stats().pipelines_created == count + 4,
+                app.stats().pipelines_created == count + 8,
             "removal restores built-in shader");
     require(editor.playing() && editor.paused() && editor.camera().position == moved &&
                 editor.scene().find(4)->pose().rotation.y == frozen && doc.dirty() &&

@@ -57,7 +57,21 @@ void measure(engine::Engine& app, const Recording& recording, const Workload& ru
     auto allocated   = first.device_memory.count;
     std::vector<Sample> samples(run.frames);
     Input input;
-    for (unsigned i = 0; i <= run.warmup + run.frames; ++i) {
+    uint64_t completed = first.submitted;
+    auto record        = [&](const profile::Frame& result) {
+        if (!result.completed_submission) return;
+        if (result.completed_submission != ++completed)
+            throw std::runtime_error("missing or out-of-order frame timings");
+        const auto i = completed - first.submitted - 1;
+        if (i < run.warmup) return;
+        if (!result.previous_gpu_ms || !result.previous_instances ||
+            result.previous_instances->supplied != recording.players())
+            throw std::runtime_error("missing GPU or population sample");
+        auto& frame              = samples[i - run.warmup].frame;
+        frame.previous_gpu_ms    = result.previous_gpu_ms;
+        frame.previous_instances = result.previous_instances;
+    };
+    for (unsigned i = 0; i < run.warmup + run.frames; ++i) {
         const auto begin = profile::Clock::now();
         if (!app.poll(input) || input.pressed(Key::Escape))
             throw std::runtime_error("benchmark interrupted");
@@ -71,26 +85,25 @@ void measure(engine::Engine& app, const Recording& recording, const Workload& ru
         if (i < run.warmup) allocated = stats.device_memory.count;
         if (i >= run.warmup && i < run.warmup + run.frames)
             samples[i - run.warmup] = {wall_ms, sample_ms, stats.frame};
-        // One final submission retires the last measured frame through its normal fence.
-        if (i > run.warmup) {
-            auto& frame              = samples[i - run.warmup - 1].frame;
-            frame.previous_gpu_ms    = stats.frame.previous_gpu_ms;
-            frame.previous_instances = stats.frame.previous_instances;
-            if (!frame.previous_gpu_ms || !frame.previous_instances ||
-                frame.previous_instances->supplied != recording.players())
-                throw std::runtime_error("missing GPU or population sample");
-        }
+        record(stats.frame);
     }
+    std::vector<profile::Frame> remaining;
+    if (!app.drain_profiles(remaining)) throw std::runtime_error("timing drain failed");
+    for (const auto& result : remaining)
+        record(result);
+    if (completed != first.submitted + run.warmup + run.frames)
+        throw std::runtime_error("incomplete frame timings");
     const auto stats = app.stats();
     const auto& mem  = stats.device_memory;
     std::cout
         << std::format(
-               R"({{"event":"run","mode":"{}","camera":"{}","scene":"{}","build":"{}","compiler":"{}","width":{},"height":{},"players":{},"seed":{},"ticks":{},"checksum":"{:016x}","start":{},"fps":{},"warmup":{},"frames":{},"snapshot_bytes":{},"device_bytes":{},"instance_bytes":{},"loop_allocations":{},"timestamp_bits":{},"period_ns":{}}})",
+               R"({{"event":"run","mode":"{}","camera":"{}","scene":"{}","build":"{}","compiler":"{}","width":{},"height":{},"players":{},"seed":{},"ticks":{},"checksum":"{:016x}","start":{},"fps":{},"warmup":{},"frames":{},"snapshot_bytes":{},"device_bytes":{},"instance_bytes":{},"loop_allocations":{},"frames_in_flight":{},"timestamp_bits":{},"period_ns":{}}})",
                run.mode, run.camera, run.scene, BUILD_CONFIG, BUILD_COMPILER, stats.width,
                stats.height, recording.players(), recording.seed(), recording.ticks(),
                recording.checksum(), run.start, run.fps, run.warmup, run.frames, recording.bytes(),
                mem.bytes, samples.front().frame.previous_instances->buffer_bytes,
-               mem.count - allocated, stats.timestamp_bits, stats.timestamp_period_ns)
+               mem.count - allocated, stats.frames_in_flight, stats.timestamp_bits,
+               stats.timestamp_period_ns)
         << '\n';
     // Keep reference work out of all timed frames and avoid changing the caller's scene.
     const Frustum frustum(view_projection(camera.position, camera.yaw, camera.pitch,

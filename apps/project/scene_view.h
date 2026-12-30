@@ -27,8 +27,14 @@ private:
     Texture white_;
     Mesh grid_;
     std::array<Mesh, 3> shapes_;
-    std::map<std::string, Mesh> meshes_;
-    std::map<std::string, Texture> textures_;
+    template <typename T>
+    struct Cached {
+        T value{};
+        std::string error;
+    };
+    std::map<std::string, Cached<Mesh>> meshes_;
+    std::map<std::string, Cached<Texture>> textures_;
+    std::map<std::string, Cached<std::vector<Draw>>> models_;
     std::vector<Draw> items_;
     std::string warning_;
 };

@@ -1,0 +1,54 @@
+# Renderer roadmap
+
+This is the plan for the shared renderer. Each stage has an observable result and a way to check it. Use the [benchmark scenes](RENDER_BENCHMARKS.md), the globe's streaming route and the animated battlefield as different workloads. Keep one working comparison path while introducing each change.
+
+**Status** — Stage 1 is implemented and ready for review. See the [scheduling measurements](RENDER_BENCHMARKS.md#frame-scheduling-comparison), [frame lifecycle](../engine/renderer/README.md#frame-lifecycle), [animation comparison](../tests/frame_slots.cpp) and [recovery tests](../tests/frame_recovery.mm). Stage 2 is next. Stages 2 through 6 remain planned.
+
+## 1. Frame scheduling and synchronization
+
+Let the CPU prepare a second frame while the GPU consumes the first. Retain a single-frame option for debugging and comparison.
+
+- Give each frame slot its own command storage, acquisition semaphore, mutable camera and lighting data, descriptors, instance streams, pose buffers, render targets and profiling storage. Share immutable assets and pipelines. Keep the presentation wait semaphore with its swapchain image.
+- Identify successful submissions by monotonically increasing values. Reuse a slot or free a replaced resource only once its last submission has completed. Handle a skipped frame, rejected submission, window resize, asset reset and synchronous capture without advancing the wrong slot.
+- Record uploads separately from graphics. Batch copies, track completion, wait at the first consuming work and preserve pending CPU payloads if submission fails. A separate physical transfer queue is optional.
+- Attribute CPU and GPU timings to the correct submission. Measure frame intervals, queue waits, input sampling through presentation submission and the cost in memory. Distinguish application latency from physical display latency.
+
+**Review** — Compare one and two frames in flight under validation and with validation disabled. Match fixed-view PNGs, verify moving cameras and animated poses, change meshes while both slots are busy, and check failure recovery. Report p50, p95, p99 and long frames during streaming. Two slots alone do not guarantee elimination of a hitch.
+
+## 2. Render graph and resource management
+
+Describe pass reads and writes, compile their order, generate barriers, and track lifetime and memory use. Start with transient attachments, persistent resources and explicit previous-frame history. A reused slot may contain frame N−2 while the required history is N−1. Keep history valid across normal slot reuse, and invalidate it on discontinuities.
+
+Define stable object, geometry, material and light identities here. They must survive reordering of a visible draw list. Add resource inspection, pass timing and safe transient reuse.
+
+**Review** — Run today's passes through the graph with matching output. Check unused-pass elimination, dependency errors, resizing, history validity and peak memory. An animated test must read the last successfully rendered frame.
+
+## 3. Clustered forward rendering
+
+Add a depth prepass with matching cutout coverage. Use that depth for a hierarchical depth pyramid and future ambient occlusion. Build camera-space clusters, assign finite-range point and spot lights on the GPU and expose the light list to built-in and custom surfaces. Preserve lighting for transparent fragments, including those in front of or beyond the first opaque hit. Support unbounded lights and handle list overflow explicitly.
+
+Remove the project editor's single-point-light restriction and the fixed per-frame light array limit. Keep an all-lights shader as a reference.
+
+**Review** — Compare linear HDR results before tone mapping with a stated numerical tolerance. Test sparse, dense and overlapping light distributions, animated lights, transparency and cluster boundaries. Measure assignment cost, lighting cost, occupancy, overflow and memory separately.
+
+## 4. Temporal rendering and anti-aliasing
+
+Generate motion vectors from current and previous camera transforms, object transforms and skinning poses. Preserve the prior pose of each animated soldier through instance reordering. Handle procedural motion, camera cuts, teleports, new objects, disocclusion, LOD changes, resizing and dynamic resolution. Add jitter, history reprojection, rejection and a spatial fallback.
+
+**Review** — Compare repeatable moving views and animation sequences for shimmer, ghosting and edge stability. Include a static camera, moving actors, fast turns and an abrupt cut. Inspect motion and rejection buffers.
+
+## 5. GPU-driven geometry
+
+Build shared geometry and material tables. Generate visibility, LOD selection and indirect draw lists on the GPU for ordinary meshes and instances. Use separate light-space visibility for shadow casters, including off-camera casters. A current-frame depth pyramid can reduce later shading work. To reduce the prepass itself, evaluate previous-depth prediction with conservative recovery.
+
+**Review** — Compare visibility and shadows with an unculled reference while moving through dense scenes. Measure CPU submission, GPU culling, emitted draws and triangles for both camera and shadow passes. Watch for disappearing geometry when occluders move.
+
+## 6. Reference path tracer
+
+Start with progressive offline rendering of a fixed scene. Share geometry, transforms, material and light definitions, camera and exposure. Build acceleration structures, implement traversal and material and light sampling, multiple importance sampling, direct and indirect bounces, accumulation and invalidation. Keep the reference in linear HDR and report unsupported material behavior.
+
+**Review** — Verify convergence on controlled lighting scenes, save repeatable high-sample references and compare real-time bounce lighting against them. Keep any later interactive denoising separate from the reference.
+
+## Measurement record
+
+For every stage, retain a reproducible command, scene and camera, source and build settings, hardware, validation mode, warmup and sample counts, frame timings, image comparisons and known gaps. The [renderer implementation guide](../engine/renderer/README.md) describes current behavior. Later stages above are planned work.

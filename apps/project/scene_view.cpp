@@ -80,13 +80,16 @@ Mesh mesh(Engine& app, int shape) {
 }
 
 template <class T>
-T resolve(const char* path, T fallback, std::map<std::string, T>& cache, auto load,
-          std::string& warning) {
+T resolve(Engine& app, const char* path, T fallback, auto& cache, auto load, std::string& warning) {
     if (!*path) return fallback;
     auto [it, fresh] = cache.try_emplace(path);
-    if (fresh) it->second = load(path);
-    if (it->second.id) return it->second;
-    warning = std::string("Cannot load assets/") + path;
+    auto& entry      = it->second;
+    if (fresh) {
+        entry.value = load(path);
+        if (!entry.value.id) entry.error = app.asset_error();
+    }
+    if (entry.value.id) return entry.value;
+    if (warning.empty()) warning = entry.error;
     return fallback;
 }
 // The engine's fly camera keeps a level horizon. Transform its forward axis into
@@ -130,6 +133,7 @@ void View::initialize() {
 void View::refresh() {
     if (!app_.release_assets()) throw std::runtime_error("Cannot release assets");
     meshes_.clear();
+    models_.clear();
     textures_.clear();
     grid_ = {};
     initialize();
@@ -160,13 +164,30 @@ bool View::draw(const Scene& scene, const Hierarchy& tree, Camera camera, const 
         }
         const auto* model = o.get<MeshRenderer>("Mesh");
         if (!model || !model->visible) continue;
+        if (model->materials && *model->model.path) {
+            auto [it, fresh] = models_.try_emplace(model->model.path);
+            auto& entry      = it->second;
+            if (fresh) {
+                entry.value = app_.load_model(model->model.path);
+                if (entry.value.empty()) entry.error = app_.asset_error();
+            }
+            if (!entry.value.empty()) {
+                for (const auto& part : entry.value) {
+                    auto& draw        = items_.emplace_back(part);
+                    draw.world_matrix = affine::compose(world, part.matrix());
+                }
+                continue;
+            }
+            // Keep the scene editable even if a material dependency is broken.
+            if (warning_.empty()) warning_ = o.name + " / " + entry.error;
+        }
         Draw d{};
         d.mesh = resolve(
-            model->model.path, shapes_[std::clamp(model->shape, 0, 2)], meshes_,
+            app_, model->model.path, shapes_[std::clamp(model->shape, 0, 2)], meshes_,
             [&](auto path) { return app_.load_mesh(path); }, warning_);
         d.world_matrix     = world;
         d.material.texture = resolve(
-            model->texture.path, white_, textures_,
+            app_, model->texture.path, white_, textures_,
             [&](auto path) { return app_.load_texture(path); }, warning_);
         d.material.tint      = model->color;
         d.material.metallic  = model->metallic;

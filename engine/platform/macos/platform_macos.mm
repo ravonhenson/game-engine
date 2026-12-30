@@ -3,7 +3,6 @@
 
 #import <Carbon/Carbon.h>
 #import <Cocoa/Cocoa.h>
-#import <ImageIO/ImageIO.h>
 #include <array>
 #import <QuartzCore/CAMetalLayer.h>
 
@@ -208,63 +207,6 @@ void framebuffer_size(const Window* window, int& width, int& height) {
     if (!CGSizeEqualToSize(window->layer.drawableSize, pixels.size)) {
         window->layer.contentsScale = window->window.backingScaleFactor;
         window->layer.drawableSize = pixels.size;
-    }
-}
-
-bool save_bgra(const char* path, uint32_t width, uint32_t height, void* pixels) {
-    @autoreleasepool {
-        auto space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        auto context = CGBitmapContextCreate(
-            pixels, width, height, 8, width * 4, space,
-            static_cast<CGBitmapInfo>(kCGImageAlphaNoneSkipFirst) | kCGBitmapByteOrder32Little);
-        CGColorSpaceRelease(space);
-        if (!context) return false;
-        auto image = CGBitmapContextCreateImage(context);
-        CGContextRelease(context);
-        if (!image) return false;
-        NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
-        auto dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)url, CFSTR("public.png"), 1,
-                                                    nullptr);
-        bool ok = false;
-        if (dest) {
-            CGImageDestinationAddImage(dest, image, nullptr);
-            ok = CGImageDestinationFinalize(dest);
-            CFRelease(dest);
-        }
-        CGImageRelease(image);
-        return ok;
-    }
-}
-
-bool load_image(const char* path, Pixels& pixels, bool data) {
-    @autoreleasepool {
-        NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
-        auto source = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
-        if (!source) return false;
-        auto image = CGImageSourceCreateImageAtIndex(source, 0, nullptr);
-        CFRelease(source);
-        if (!image) return false;
-        const auto w = CGImageGetWidth(image), h = CGImageGetHeight(image);
-        if (!w || !h || w > 8192 || h > 8192) {
-            CGImageRelease(image);
-            return false;
-        }
-        pixels.width = w;
-        pixels.height = h;
-        pixels.rgba.resize(w * h * 4);
-        auto original = CGImageGetColorSpace(image);
-        auto space = data && original && CGColorSpaceGetModel(original) == kCGColorSpaceModelRGB
-                         ? CGColorSpaceRetain(original)
-                         : CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        auto ctx = CGBitmapContextCreate(pixels.rgba.data(), w, h, 8, 4 * w, space,
-                                         kCGImageAlphaPremultipliedLast);
-        CGColorSpaceRelease(space);
-        if (ctx) {
-            CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), image);
-            CGContextRelease(ctx);
-        }
-        CGImageRelease(image);
-        return ctx != nullptr;
     }
 }
 

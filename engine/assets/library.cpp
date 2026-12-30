@@ -29,33 +29,49 @@ std::optional<Source> Catalog::identify(const fs::path& file) const {
 }
 
 std::shared_ptr<const Geometry> Library::mesh(std::string_view id) {
+    error_.clear();
     const auto file = catalog_.resolve(id);
-    if (!file) return {};
+    if (!file) {
+        error_ = std::string(id) + ": file missing or outside the asset root";
+        return {};
+    }
     if (auto it = meshes_.find(file->id); it != meshes_.end()) return it->second;
     auto data = std::make_shared<Geometry>();
-    if (!load_mesh(file->filename.c_str(), *data)) return {};
+    if (!load_mesh(file->filename.c_str(), *data, &error_, &catalog_)) return {};
     meshes_.emplace(file->id, data);
     return data;
 }
 
 std::shared_ptr<const Library::Model> Library::model(std::string_view id) {
+    error_.clear();
     const auto file = catalog_.resolve(id);
-    if (!file) return {};
+    if (!file) {
+        error_ = std::string(id) + ": file missing or outside the asset root";
+        return {};
+    }
     if (auto it = models_.find(file->id); it != models_.end()) return it->second;
     auto data = std::make_shared<Model>();
-    if (!load_model(file->filename.c_str(), *data)) return {};
-    for (auto& part : *data)
-        for (auto& map : part.maps) {
+    if (!load_model(file->filename.c_str(), *data, &error_, &catalog_)) return {};
+    for (size_t i = 0; i < data->size(); ++i) {
+        auto& part = data->primitives[i];
+        for (size_t slot = 0; slot < part.maps.size(); ++slot) {
+            auto& map = part.maps[slot];
             if (map.empty()) continue;
             const auto image = catalog_.identify(map);
-            if (!image) return {};
+            if (!image) {
+                error_ = file->id + ", primitive " + std::to_string(i) + ", " + map_names[slot] +
+                         ": missing image or path outside the asset root: " + map;
+                return {};
+            }
             map = image->id;
         }
+    }
     models_.emplace(file->id, data);
     return data;
 }
 
 void Library::clear() {
+    error_.clear();
     meshes_.clear();
     models_.clear();
 }

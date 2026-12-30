@@ -33,6 +33,8 @@ struct MeshRenderer {
     float roughness = .45f, metallic = 0, emission = 0;
     bool visible = true;
     Asset model{}, texture{};
+    // Existing scenes use inspector settings. New model selections choose glTF materials.
+    int materials = 0;  // 0 inspector, 1 imported
 };
 struct Sun {
     Vec3 color{1, .87f, .7f};

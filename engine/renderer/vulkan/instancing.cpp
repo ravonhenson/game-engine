@@ -28,8 +28,8 @@ VkResult Instancing::reserve(Resources& r, Slot slot, size_t bytes) {
     return VK_SUCCESS;
 }
 
-VkResult Instancing::init(Resources& r) {
-    Shader shader{r.device};
+VkResult Instancing::Pipeline::init(VkDevice device) {
+    Shader shader{device};
     VK_TRY(shader.load("cull.comp.spv"));
     VkDescriptorSetLayoutBinding bindings[slots]{};
     for (unsigned i = 0; i < slots; ++i) {
@@ -42,7 +42,32 @@ VkResult Instancing::init(Resources& r) {
         .sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
         .bindingCount = slots,
         .pBindings    = bindings};
-    VK_TRY(vkCreateDescriptorSetLayout(r.device, &layoutInfo, nullptr, &layout));
+    VK_TRY(vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &layout));
+    const VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(View)};
+    const VkPipelineLayoutCreateInfo spec{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                                          .setLayoutCount         = 1,
+                                          .pSetLayouts            = &layout,
+                                          .pushConstantRangeCount = 1,
+                                          .pPushConstantRanges    = &range};
+    VK_TRY(vkCreatePipelineLayout(device, &spec, nullptr, &computeLayout));
+    const VkComputePipelineCreateInfo pipeline{
+        .sType  = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage  = {.sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                   .stage  = VK_SHADER_STAGE_COMPUTE_BIT,
+                   .module = shader.module,
+                   .pName  = "main"},
+        .layout = computeLayout};
+    return vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipeline, nullptr, &handle);
+}
+
+void Instancing::Pipeline::clear(VkDevice device) {
+    vkDestroyPipeline(device, handle, nullptr);
+    vkDestroyPipelineLayout(device, computeLayout, nullptr);
+    vkDestroyDescriptorSetLayout(device, layout, nullptr);
+}
+
+VkResult Instancing::init(Resources& r, const Pipeline& pipeline) {
+    pipeline_ = &pipeline;
     const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, slots};
     const VkDescriptorPoolCreateInfo pool{.sType   = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
                                           .maxSets = 1,
@@ -52,33 +77,15 @@ VkResult Instancing::init(Resources& r) {
     const VkDescriptorSetAllocateInfo alloc{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
                                             .descriptorPool     = pool_,
                                             .descriptorSetCount = 1,
-                                            .pSetLayouts        = &layout};
+                                            .pSetLayouts        = &pipeline.layout};
     VK_TRY(vkAllocateDescriptorSets(r.device, &alloc, &set));
     // Ordinary single-object draws share the vertex shaders and require valid descriptors.
     for (unsigned i = 0; i < slots; ++i)
         VK_TRY(reserve(r, Slot(i), 64));
-    const VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(View)};
-    const VkPipelineLayoutCreateInfo spec{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-                                          .setLayoutCount         = 1,
-                                          .pSetLayouts            = &layout,
-                                          .pushConstantRangeCount = 1,
-                                          .pPushConstantRanges    = &range};
-    VK_TRY(vkCreatePipelineLayout(r.device, &spec, nullptr, &computeLayout_));
-    const VkComputePipelineCreateInfo pipeline{
-        .sType  = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-        .stage  = {.sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                   .stage  = VK_SHADER_STAGE_COMPUTE_BIT,
-                   .module = shader.module,
-                   .pName  = "main"},
-        .layout = computeLayout_};
-    return vkCreateComputePipelines(r.device, VK_NULL_HANDLE, 1, &pipeline, nullptr, &pipeline_);
+    return VK_SUCCESS;
 }
-
 void Instancing::clear(VkDevice device) {
-    vkDestroyPipeline(device, pipeline_, nullptr);
-    vkDestroyPipelineLayout(device, computeLayout_, nullptr);
     vkDestroyDescriptorPool(device, pool_, nullptr);
-    vkDestroyDescriptorSetLayout(device, layout, nullptr);
     for (auto& buffer : buffers_)
         buffer.reset();
 }
@@ -101,8 +108,7 @@ VkResult Instancing::collect(VkDevice device, engine::profile::Frame& frame) {
 }
 
 VkResult Instancing::prepare(Resources& r, const engine::InstanceScene& scene,
-                             const engine::Camera& camera, float aspect, uint32_t shadowPasses,
-                             uint32_t staticDraws) {
+                             const engine::Camera& camera, float aspect, uint32_t shadowPasses) {
     using engine::Submission;
     const auto n = static_cast<uint32_t>(scene.instances.size());
     modelCount_  = n ? static_cast<uint32_t>(scene.models.size()) : 0;
@@ -115,9 +121,11 @@ VkResult Instancing::prepare(Resources& r, const engine::InstanceScene& scene,
     const bool occlusion = scene.submission == Submission::GpuOcclusion;
     compute_             = occlusion || scene.submission == Submission::GpuCull;
     indirect_            = compute_ || scene.submission == Submission::Indirect;
-    const auto matrix = engine::view_projection(camera.position, camera.yaw, camera.pitch, aspect);
-    const auto walls  = occlusion ? uint32_t(scene.occluders.size()) : 0u;
-    view_             = View{engine::Frustum(matrix), camera.position, 0, n, modelCount_, walls, 0};
+    const auto matrix =
+        engine::view_projection(camera.position, camera.yaw, camera.pitch, aspect, camera.nearest,
+                                camera.farthest, camera.focal_length);
+    const auto walls = occlusion ? uint32_t(scene.occluders.size()) : 0u;
+    view_            = View{engine::Frustum(matrix), camera.position, 0, n, modelCount_, walls, 0};
     counts_.assign(modelCount_, 0);
     for (const auto& inst : scene.instances)
         ++counts_[inst.model];
@@ -177,13 +185,6 @@ VkResult Instancing::prepare(Resources& r, const engine::InstanceScene& scene,
         palette_.assign(scene.poses.begin(), scene.poses.end());
     }
     stats_.supplied = n;
-    stats_.draws    = staticDraws * (shadowPasses + 1) + 1;
-    for (uint32_t i = 0; i < commands_.size(); ++i) {
-        if (compute_ && i < modelCount_ * 2)
-            ++stats_.draws;
-        else if (const auto count = commands_[i].args.instanceCount)
-            stats_.draws += (individual_ ? count : 1) * (i < modelCount_ * 2 ? 1 : shadowPasses);
-    }
     for (auto& b : buffers_)
         stats_.buffer_bytes += b.size;
     return VK_SUCCESS;
@@ -191,10 +192,11 @@ VkResult Instancing::prepare(Resources& r, const engine::InstanceScene& scene,
 
 void Instancing::dispatch(VkCommandBuffer cmd) const {
     if (!compute_) return;
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, computeLayout_, 0, 1, &set, 0,
-                            nullptr);
-    vkCmdPushConstants(cmd, computeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(View), &*view_);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_->handle);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_->computeLayout, 0, 1,
+                            &set, 0, nullptr);
+    vkCmdPushConstants(cmd, pipeline_->computeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(View),
+                       &*view_);
     vkCmdDispatch(cmd, (view_->count + 63) / 64, 1, 1);
     const VkMemoryBarrier barrier{.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                                   .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,

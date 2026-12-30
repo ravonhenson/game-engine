@@ -10,6 +10,9 @@ namespace engine {
 struct Camera {
     Vec3 position;
     float yaw = 0, pitch = 0;  // radians, zero looks down -Z
+    // Raise both together. Depth is precise near the first and coarse near the second.
+    float nearest = view_near, farthest = view_far;
+    float focal_length = view_focal_length;  // cotangent of half the vertical field of view
 };
 
 // Directional axes are rates. Look deltas are accumulated over the frame.
@@ -34,7 +37,7 @@ struct FlyCamera {
         float distance   = (motion.fast ? fast_speed : speed) * seconds;
         if (normalize_diagonal) distance /= std::max(1.f, std::hypot(motion.forward, motion.right));
         auto& p = eye.position;
-        p = p +
+        p       = p +
             (basis.forward * motion.forward + basis.right * motion.right + Vec3{0, motion.up, 0}) *
                 distance;
         p.x = std::clamp(p.x, min.x, max.x);

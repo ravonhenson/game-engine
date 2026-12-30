@@ -5,6 +5,8 @@ layout(set=0,binding=0) uniform Frame {
     vec4 radiance;  // sun radiance, exposure
     vec4 options;   // shadows enabled, half-width, depth range, atlas tile size (0 for single)
     vec4 effectParams[8]; // application parameters shared by both fragment stages
+    vec4 pointLights[32]; // position/range, RGB intensity. Count in intensity.w
+    vec4 shadowCenter;
 };
 
 const float PI=3.14159265;
@@ -12,10 +14,11 @@ vec3 lightSpace(vec3 p) {
     vec3 z=normalize(sun.xyz);
     vec3 x=normalize(cross(abs(z.y)>.99?vec3(0,0,1):vec3(0,1,0),z));
     vec3 y=cross(z,x);
-    p-=vec3(0,2,0);
+    p-=shadowCenter.xyz;
     return vec3(dot(p,x)/options.y,dot(p,y)/options.y,.5-dot(p,z)/options.z);
 }
 
+// Keep tile scales, offset and light axes in sync with vulkan/shadow_tile.h.
 // The outer split covers the original world bounds. Keep its full depth range
 // for all three tiles so distant buildings can still shadow nearby receivers.
 float splitScale(uint split) {

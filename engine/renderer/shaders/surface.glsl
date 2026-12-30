@@ -10,17 +10,20 @@ layout(set=1,binding=0) uniform sampler2D albedo;
 layout(set=1,binding=1) uniform sampler2D normals;
 layout(set=1,binding=2) uniform sampler2D metalRough;
 layout(set=1,binding=3) uniform sampler2D occlusion;
+layout(set=1,binding=4) uniform sampler2D emissiveMap;
 layout(location=6) flat in vec3 materialParams;
+layout(location=7) flat in uint surfaceFlags;
+layout(location=8) in float vertexOpacity;
 layout(location=0) out vec4 pixel;
 
 vec3 mappedNormal(vec3 n) {
+    vec2 a=dFdx(texCoord),b=dFdy(texCoord);
     if(surface.w==0.) return n;
     vec3 t=worldTangent.xyz;
     float handed=worldTangent.w;
     if(handed==0.) {
         // UV derivatives supply a frame for assets without exported tangents.
         vec3 dx=dFdx(world),dy=dFdy(world);
-        vec2 a=dFdx(texCoord),b=dFdy(texCoord);
         float det=a.x*b.y-a.y*b.x;
         t=(dx*b.y-dy*a.y)*sign(det);
         handed=sign(dot(cross(dx,dy),n)*det);
@@ -28,7 +31,8 @@ vec3 mappedNormal(vec3 n) {
     t-=n*dot(t,n);
     if(dot(t,t)<1e-18) return n;
     t=normalize(t);
-    vec3 local=textureLod(normals,texCoord,0.).xyz*2.-1.;
+    vec3 local=textureGrad(normals,texCoord,a,b).xyz*2.-1.;
+    if((surfaceFlags&2u)!=0u) local.z=sqrt(max(0.,1.-dot(local.xy,local.xy)));
     local.xy*=surface.w;
     return normalize(mat3(t,cross(n,t)*handed,n)*local);
 }

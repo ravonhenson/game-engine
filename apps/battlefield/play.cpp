@@ -1,5 +1,6 @@
 #include "play.h"
 
+#include <deque>
 #include <filesystem>
 #include <iostream>
 
@@ -103,6 +104,7 @@ struct Session {
     PlayControls controls;
     bool hud = true, paused = false;
     std::vector<double> gpu;
+    std::deque<uint64_t> measured;
     std::uint64_t dropped = 0;
 #ifdef ENGINE_TOOLS
     Overlay overlay{app};
@@ -126,6 +128,7 @@ struct Session {
         previous = current = match->snapshot();
         controls           = {};
         gpu.clear();
+        measured.clear();
         dropped = 0;
     }
     Command input(runtime::Elapsed dt) {
@@ -190,12 +193,23 @@ struct Session {
 #endif
         return app.render(eye, melee.draws, {}, lighting, path, melee.field.scene(units));
     }
+    void record(const profile::Frame& result) {
+        // Initial, paused and pre-restart work can finish during a measured frame.
+        if (measured.empty() || measured.front() != result.completed_submission) return;
+        if (result.previous_gpu_ms) gpu.push_back(*result.previous_gpu_ms);
+        measured.pop_front();
+    }
     Result present(const runtime::Frame& frame) {
         paused           = frame.batch.paused;
         const bool ended = current->movement->tick == Match::duration;
         if (!draw(paused || ended ? 1. : frame.batch.alpha,
                   std::chrono::duration<float>(frame.elapsed).count()))
             return Result::failed;
+        if (opt.demo) {
+            const auto stats = app.stats();
+            record(stats.frame);
+            if (!paused && stats.frame.poll_to_present_ms) measured.push_back(stats.submitted);
+        }
         if (opt.demo && !paused) {
             dropped += frame.batch.dropped;
             if (frame.batch.dropped)
@@ -203,9 +217,11 @@ struct Session {
                           << " elapsed_ms="
                           << std::chrono::duration<double, std::milli>(frame.elapsed).count()
                           << " dropped=" << frame.batch.dropped << '\n';
-            if (const auto ms = app.stats().frame.previous_gpu_ms; frame.index && ms)
-                gpu.push_back(*ms);
             if (ended) {
+                std::vector<profile::Frame> remaining;
+                if (app.drain_profiles(remaining))
+                    for (const auto& result : remaining)
+                        record(result);
                 std::cout << "melee fighters=" << opt.players << " dropped_ticks=" << dropped
                           << " gpu_samples=" << gpu.size();
                 if (!gpu.empty()) {

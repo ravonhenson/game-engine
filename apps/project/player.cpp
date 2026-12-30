@@ -16,6 +16,7 @@ struct Player {
     PlaySession& game;
     project_view::View view{app};
     Input keys{};
+    std::string lastWarning;
 
     runtime::Command input(runtime::Elapsed) {
         Input frame;
@@ -31,7 +32,12 @@ struct Player {
         keys.begin_frame();
     }
     runtime::Result present(const runtime::Frame&) {
-        return view.play(game.scene()) ? runtime::Result::next : runtime::Result::failed;
+        const bool rendered = view.play(game.scene());
+        if (lastWarning != view.warning()) {
+            lastWarning = view.warning();
+            if (!lastWarning.empty()) std::cerr << "player: " << lastWarning << '\n';
+        }
+        return rendered ? runtime::Result::next : runtime::Result::failed;
     }
 };
 }  // namespace
@@ -47,14 +53,18 @@ int main(int argc, char** argv) try {
     register_game(schema);
     PlaySession game(schema, decode(read_file(p.scene), schema));
     Engine app;
-    if (!app.open(1280, 780, p.name.c_str(), {}, (p.root / "assets").generic_string().c_str())) return 1;
+    if (!app.open(1280, 780, p.name.c_str(), {}, (p.root / "assets").generic_string().c_str()))
+        return 1;
     if (preview) {
         const auto output = argv[argc - 1];
         if (fs::path(output).extension() != ".png" || fs::exists(output))
             throw std::invalid_argument("Choose a new .png file");
         for (int i = 0; i < 60; ++i)
             game.step();
-        return project_view::View(app).play(game.scene(), output) ? 0 : 1;
+        project_view::View view(app);
+        const bool rendered = view.play(game.scene(), output);
+        if (!view.warning().empty()) std::cerr << "player: " << view.warning() << '\n';
+        return rendered ? 0 : 1;
     }
     auto result = runtime::run({60, 4}, [&] { return Player{app, game}; });
     return result == runtime::Result::failed ? 1 : 0;

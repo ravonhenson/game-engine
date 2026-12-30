@@ -2,17 +2,16 @@
 #include <vulkan/vulkan.h>
 
 #include <array>
+#include <deque>
 #include <memory>
 #include <vector>
 
+#include "assets/mesh.h"
+#include "assets/panorama.h"
 #include "engine/camera.h"
 #include "engine/profile.h"
 #include "engine/scene.h"
 #include "platform/platform.h"
-
-namespace assets {
-struct Geometry;
-}
 
 namespace gpu {
 struct Allocation {
@@ -36,6 +35,11 @@ struct Image : Allocation {
     VkDevice device{};
     VkImage handle{};
     VkImageView view{};
+    uint64_t payload{}, rgba{};
+    uint32_t levels{};
+    assets::Encoding encoding{};
+    std::shared_ptr<const assets::TextureData> pending;
+    std::vector<assets::Mip> mips;
     Image()                        = default;
     Image(const Image&)            = delete;
     Image& operator=(const Image&) = delete;
@@ -43,17 +47,21 @@ struct Image : Allocation {
     void reset();
 };
 struct Mesh {
-    Buffer vertices, indices;
+    Buffer vertices;
+    VkDeviceSize indexOffset{};
+    std::vector<std::byte> pending;
     bool generated = false;
     uint32_t count{}, maxJoint{};
+    engine::Vec3 center{}, extent{};
 };
 constexpr VkFormat hdrFormat  = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr uint32_t shadowSize = 2048;
 struct Texture {
     VkDescriptorSet set{};
-    bool hasNormal{};
+    bool hasNormal{}, normalXY{};
 };
-using ImageSlots = std::array<uint32_t, 4>;  // Zero selects the built-in white image.
+using ImageSlots =
+    std::array<uint32_t, assets::map_count>;  // Zero selects the built-in white image.
 struct Object {
     engine::Mat4 model;
     float tint[4];
@@ -66,56 +74,97 @@ struct Batch {
     VkBuffer indirect{};
     VkDeviceSize offset = 0;
     uint32_t cascade    = 0;
+    bool defaultSurface = false;
+};
+// Everything writable by the host or renderer for a specific frame slot.
+struct FrameResources {
+    Buffer camera, staging;
+    VkDeviceSize stagingCapacity{};
+    bool transientStaging{};
+    Image depth, hdr, resolved, shadow;
+    VkDescriptorSet frameSet{};
+    void resetTargets() {
+        depth.reset();
+        hdr.reset();
+        resolved.reset();
+    }
+    void resetStaging() {
+        staging.reset();
+        stagingCapacity  = 0;
+        transientStaging = false;
+    }
 };
 struct Resources {
     engine::profile::Allocations allocations;
+    engine::profile::TextureMemory textureMemory;
+    uint64_t rejectedBytes{};
+    bool bcSupported{};
     VkPhysicalDevice physical{};
     VkDevice device{};
     VkQueue queue{};
-    VkCommandBuffer cmd{};
-    Buffer camera;
-    Image depth, hdr, shadow, environment, white;
+    bool uploadsPending{};
+    engine::profile::Uploads uploads;
+    VkResult recordUploads(VkCommandBuffer cmd, FrameResources& frame);
+    void submitted(uint64_t submission);
+    Image environment, white;
     VkSampler nearest{};
     VkDescriptorSetLayout frameLayout{};
-    VkDescriptorSet frameSet{};
-    VkResult createTargets(VkExtent2D size);
+    VkResult initFrame(FrameResources& frame);
+    VkResult createTargets(FrameResources& frame, VkExtent2D size, VkFormat format);
     VkSampler sampler{};
     VkDescriptorSetLayout layout{};
-    VkDescriptorPool pool{};
+    VkDescriptorPool framePool{};
     VkResult makeReadback(Buffer& target, VkDeviceSize bytes) {
         return makeBuffer(target, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
     }
-    VkResult init();
+    VkResult init(VkCommandBuffer upload, uint32_t frameCount, const assets::Panorama* panorama);
     void clear();
-    VkResult makeImage(Image& image, VkExtent2D extent, VkFormat format, VkImageUsageFlags usage);
+    VkResult makeImage(Image& image, VkExtent2D extent, VkFormat format, VkImageUsageFlags usage,
+                       uint32_t levels = 1, bool imported = false);
+    // Meshes include the vacant places of released ones, by their position from one.
+    std::vector<uint32_t> vacant;
+    // A handle can be reused immediately. Keep the old storage through its last possible draw.
+    void releaseMesh(uint32_t id) {
+        retire(meshes[id - 1]);
+        vacant.push_back(id);
+    }
+    void freeRetired(uint64_t completed);
+    bool holds(uint32_t id) const { return id && id <= meshes.size() && meshes[id - 1]; }
     engine::profile::ResidentAssets resident() const {
         return {meshes.size(), images.size(), textures.size()};
     }
     // Only discard assets that have never been submitted or whose draws have completed.
     VkResult discardAfter(engine::profile::ResidentAssets keep);
     VkResult upload(const assets::Geometry& geometry, bool generated = false, uint32_t replace = 0);
-    VkResult upload(const platform::Pixels& pixels, VkFormat format);
+    VkResult upload(const std::shared_ptr<const assets::TextureData>& pixels);
     VkResult bindTexture(const ImageSlots& slots);
-    VkResult updateCamera(const engine::Camera& camera, float aspect, engine::PointLight light,
-                          const engine::Lighting& lighting);
+    VkResult updateCamera(Buffer& camera, const engine::Camera& eye, float aspect,
+                          engine::PointLight light, const engine::Lighting& lighting);
     const Mesh& mesh(engine::Mesh handle) const { return *meshes[handle.id - 1]; }
     VkResult makeStream(Buffer& buffer, VkDeviceSize bytes, VkBufferUsageFlags extra) {
         return makeBuffer(buffer, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | extra, true);
     }
-    void draw(VkPipelineLayout pipelineLayout, const engine::Draw& object, Batch batch = {});
+    void draw(VkCommandBuffer cmd, VkPipelineLayout pipelineLayout, const engine::Draw& object,
+              Batch batch = {});
 
 private:
-    static constexpr uint32_t capacity = 128;
+    static constexpr uint32_t pageSize = 128;
+    std::vector<VkDescriptorPool> texturePools;
     std::vector<std::unique_ptr<Mesh>> meshes;
+    struct RetiredMesh {
+        uint64_t after;
+        std::unique_ptr<Mesh> mesh;
+    };
+    uint64_t lastSubmission{};
+    std::deque<RetiredMesh> retired;
+    void retire(std::unique_ptr<Mesh>& mesh);
     std::vector<std::unique_ptr<Image>> images;
     std::vector<Texture> textures;
 
     VkResult allocate(Allocation& allocation, VkMemoryRequirements requirements,
                       VkMemoryPropertyFlags flags);
     VkResult makeBuffer(Buffer& buffer, VkDeviceSize size, VkBufferUsageFlags usage, bool host);
-    VkResult uploadImage(Image& image, VkExtent2D extent, VkFormat format, const void* bytes,
-                         size_t size);
-    VkResult beginUpload();
-    VkResult finishUpload();
+    VkResult stageImage(VkCommandBuffer cmd, Buffer& source, Image& image, VkExtent2D extent,
+                        VkFormat format, const void* bytes, size_t size);
 };
 }  // namespace gpu

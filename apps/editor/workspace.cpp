@@ -39,6 +39,10 @@ void Workspace::change(const std::string& key, const Property& prop, const Value
     prop.validate(value);
     if (auto o = edit_object()) {
         prop.write(o->components.at(key), value);
+        if (key == "Mesh" && prop.name == "Model") {
+            auto& mesh     = *o->get<MeshRenderer>("Mesh");
+            mesh.materials = *mesh.model.path ? 1 : 0;
+        }
         write(key);
     }
 }
@@ -164,7 +168,7 @@ void Workspace::scan() {
         if (!entry.is_regular_file()) continue;
         const auto ext = entry.path().extension();
         if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".gltf" || ext == ".glb" ||
-            ext == ".bin")
+            ext == ".bin" || ext == ".emodel" || ext == ".etex")
             files.emplace(entry.path().lexically_relative(root).generic_string(),
                           entry.last_write_time());
     }

@@ -36,8 +36,10 @@ values from 1 inclusive to 90 exclusive. Invalid settings, nonfinite inputs
 and nonzero desired Y velocity throw `std::invalid_argument`.
 
 The world updates virtual characters in creation order before advancing rigid
-bodies. Characters test against world bodies. They do not occupy rigid-body
-slots or collide with one another. Call `world.remove_character(hero)` when
+bodies. Characters test against world bodies. By default they use no rigid-body
+slots and pass through one another. With `Settings::solid_characters` enabled,
+each character uses one slot for a kinematic body that other characters and
+rigid bodies can hit. Planet regions enable this option. Call `world.remove_character(hero)` when
 despawning. Default, removed and foreign handles return an empty state and
 fail velocity changes or removal. Keep handles on the simulation thread.
 

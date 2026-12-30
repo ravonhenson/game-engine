@@ -5,14 +5,17 @@
 #include <utility>
 
 #include "assets/mesh.h"
+#include "assets/panorama.h"
 #include "implementation.h"
 
 namespace engine {
 Engine::Engine()  = default;
 Engine::~Engine() = default;
 bool Engine::open(int width, int height, const char* title, std::span<const EffectProgram> effects,
-                  const char* asset_root) {
-    if (impl || width <= 0 || height <= 0 || !title) return false;
+                  const char* asset_root, const char* environment, RendererOptions options) {
+    if (impl || width <= 0 || height <= 0 || !title || !options.frames_in_flight ||
+        options.frames_in_flight > gpu::maxFramesInFlight)
+        return false;
     for (const auto& program : effects) {
         if (program.surface.empty() && program.resolve.empty()) return false;
         if (program.packed && (program.surface.empty() || program.resolve.empty())) return false;
@@ -25,13 +28,26 @@ bool Engine::open(int width, int height, const char* title, std::span<const Effe
             return false;
         }
     }
+    assets::Panorama sky;
+    if (environment) {
+        const auto file = catalog.resolve(environment);
+        std::string error;
+        if (!file || !assets::load_panorama(file->filename, sky, error)) {
+            std::cerr << (file ? error
+                               : "Missing environment or path outside asset root: " +
+                                     std::string(environment))
+                      << "\n";
+            return false;
+        }
+    }
     auto next    = std::make_unique<Impl>();
     next->window = platform::create_window(width, height, title);
     if (!next->window) return false;
     next->state = std::make_unique<VulkanState>(std::move(catalog));
     for (const auto& program : effects)
         next->state->pipelines.effects.push_back({program});
-    const auto result = next->state->init(next->window, true);
+    const auto result = next->state->init(next->window, true, environment ? &sky : nullptr,
+                                          options.validation, options.frames_in_flight);
     if (result != VK_SUCCESS) {
         std::cerr << "Renderer initialization failed (" << result << ")\n";
         return false;
@@ -39,21 +55,34 @@ bool Engine::open(int width, int height, const char* title, std::span<const Effe
     impl = std::move(next);
     return true;
 }
-bool Engine::enable_profiling() {
-    return impl && impl->state->profiler.enable(impl->state->context.device) == VK_SUCCESS;
+bool Engine::enable_profiling(profile::Detail detail) {
+    return impl && impl->state->profiler.enable(impl->state->context.device, detail) == VK_SUCCESS;
 }
 profile::RendererStats Engine::stats() const {
     if (!impl) return {};
     const auto& state    = *impl->state;
-    auto result          = state.profiler.stats;
+    auto result          = state.stats;
     result.width         = state.target.extent.width;
     result.height        = state.target.extent.height;
     result.device_memory = state.resources.allocations;
     result.assets        = state.resources.resident();
+    result.assets.meshes -= state.resources.vacant.size();
+    result.textures = state.resources.textureMemory;
+    result.uploads  = state.resources.uploads;
     return result;
+}
+bool Engine::drain_profiles(std::vector<profile::Frame>& completed) {
+    completed.clear();
+    return impl && impl->state->drainProfiles(completed) == VK_SUCCESS;
+}
+bool Engine::set_texture_budget(uint64_t bytes) {
+    if (!impl || bytes < impl->state->resources.textureMemory.bytes) return false;
+    impl->state->resources.textureMemory.budget = bytes;
+    return true;
 }
 bool Engine::poll(Input& input) {
     if (!impl) return false;
+    impl->state->profiler.poll();
     platform::poll_events(impl->window, &input);
     return !platform::should_close(impl->window);
 }
@@ -84,18 +113,25 @@ bool Engine::set_mesh(Mesh& handle, std::span<const SurfaceVertex> vertices,
     geometry.indices.assign(indices.begin(), indices.end());
     return impl->state->assets.setMesh(handle, geometry);
 }
+bool Engine::release_mesh(Mesh& handle) {
+    return impl && impl->state->assets.releaseMesh(handle);
+}
 Texture Engine::load_texture(const char* path) {
     return impl ? impl->state->assets.loadTexture(path) : Texture{};
 }
 Texture Engine::white_texture() {
     return impl ? impl->state->assets.whiteTexture() : Texture{};
 }
-std::vector<Draw> Engine::load_model(const char* path) {
+std::vector<Draw> Engine::load_model(const char* path, ModelInfo* info) {
+    if (info) *info = {};
     if (!impl) return {};
-    return impl->state->assets.loadModel(path);
+    return impl->state->assets.loadModel(path, info);
+}
+std::string Engine::asset_error() const {
+    return impl ? impl->state->assets.error() : "Open the engine before loading assets";
 }
 bool Engine::release_assets() {
-    return impl && impl->state->assets.release();
+    return impl && impl->state->releaseAssets();
 }
 bool Engine::reload_surface(const std::string& path) {
     if (!impl) return false;
@@ -105,14 +141,27 @@ bool Engine::reload_surface(const std::string& path) {
         std::cerr << "Cannot replace surface shader " << path << " (" << result << ")\n";
         return false;
     }
-    ++state.profiler.stats.pipelines_created;
+    state.stats.pipelines_created += 2;
     return true;
 }
 bool Engine::render(const Camera& camera, std::span<const Draw> objects, PointLight light,
                     Lighting lighting, const char* capture, const InstanceScene& instances) {
     if (!impl) return false;
-    if (dot(lighting.sun_direction, lighting.sun_direction) < 1e-8f || lighting.exposure < 0 ||
-        !(lighting.shadow_extent > 0))
+    if (lighting.points.size() > Lighting::max_points) return false;
+    for (const auto& p : lighting.points) {
+        if (!std::isfinite(p.range) || p.range < 0 || !std::isfinite(p.position.x) ||
+            !std::isfinite(p.position.y) || !std::isfinite(p.position.z) ||
+            !std::isfinite(p.intensity.x) || !std::isfinite(p.intensity.y) ||
+            !std::isfinite(p.intensity.z))
+            return false;
+    }
+    const auto center = lighting.shadow_center;
+    if (!std::isfinite(center.x) || !std::isfinite(center.y) || !std::isfinite(center.z) ||
+        !std::isfinite(lighting.shadow_extent) ||
+        dot(lighting.sun_direction, lighting.sun_direction) < 1e-8f || lighting.exposure < 0 ||
+        !(lighting.shadow_extent > 0) || !(camera.nearest > 0) ||
+        !(camera.farthest > camera.nearest) || !(camera.focal_length > 0) ||
+        !std::isfinite(camera.focal_length))
         return false;
     const auto& effects = impl->state->pipelines.effects;
     if (lighting.effect.slot >= effects.size()) return false;
@@ -124,7 +173,8 @@ bool Engine::render(const Camera& camera, std::span<const Draw> objects, PointLi
                 effects[selected->slot].program.packed)
                 return false;
         }
-        return impl->state->assets.owns(item.mesh, item.material.texture) && item.scale.x &&
+        return item.material.alpha.valid() &&
+               impl->state->assets.owns(item.mesh, item.material.texture) && item.scale.x &&
                item.scale.y && item.scale.z;
     };
     for (const auto& item : objects)

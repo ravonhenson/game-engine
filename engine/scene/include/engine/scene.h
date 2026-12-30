@@ -6,6 +6,7 @@
 #include <span>
 #include <string>
 
+#include "engine/alpha.h"
 #include "engine/transform.h"
 #include "engine/visibility.h"
 
@@ -24,6 +25,11 @@ struct EffectProgram {
 };
 using EffectParameters = std::array<std::array<float, 4>, 8>;
 
+struct PointLight {
+    Vec3 position, intensity;
+    float range{};  // zero for no distance cutoff
+};
+
 struct Lighting {
     Vec3 sun_direction{-.6f, 1.f, .45f};
     Vec3 sun_radiance{3.8f, 3.25f, 2.65f};
@@ -33,12 +39,17 @@ struct Lighting {
     EffectParameters parameters{};
     float shadow_extent   = 13;     // world units on each side of the shadow map center
     bool cascaded_shadows = false;  // Two camera-relative splits and a world-space outer split.
+    bool antialiasing     = true;   // Smooth scene edges before the overlay.
+    // Borrowed through render(). The built-in forward pass uses inverse square
+    // falloff for glTF lights in addition to the legacy single light.
+    static constexpr size_t max_points = 16;
+    std::span<const PointLight> points{};
+    // Reject ordinary meshes outside each light tile. Disable for reference captures.
+    bool cull_shadow_casters = true;
+    Vec3 shadow_center{0, 2, 0};  // Center of the single map or outer cascade.
     uint32_t shadow_passes() const { return shadows ? (cascaded_shadows ? 3u : 1u) : 0u; }
 };
-struct PointLight {
-    Vec3 position;
-    Vec3 intensity;
-};
+
 // Borrowed handles. The generation identifies the engine and its current asset cache.
 struct Mesh {
     uint32_t id = 0, generation = 0;
@@ -58,6 +69,10 @@ struct Material {
     // Unset inherits the frame surface. An override changes only this draw.
     std::optional<EffectId> effect{};
     Vec3 parameters{};
+    // Imported glTF colors are linear. Emissive RGB is independent of the base tint.
+    Vec3 emissive{};
+    bool vertex_colors = false, unlit = false;
+    Alpha alpha{};
 };
 struct Draw {
     Mesh mesh;

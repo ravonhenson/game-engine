@@ -15,8 +15,9 @@
 int test() {
     using namespace engine;
     Engine app;
-    CHECK(app.open(320, 200, "Instance validation"));
-    CHECK(app.enable_profiling());
+    // Check successive draw modes against the directly preceding submission.
+    CHECK(app.open(320, 200, "Instance validation", {}, nullptr, nullptr, {.frames_in_flight = 1}));
+    CHECK(app.enable_profiling(profile::Detail::shadows));
     const auto mesh  = app.load_mesh(ASSET_DIR "battlefield/footman.gltf");
     const auto proxy = app.load_mesh(ASSET_DIR "battlefield/footman_far.gltf");
     const std::array textures{app.load_texture(ASSET_DIR "battlefield/lagoon.png"),
@@ -36,6 +37,7 @@ int test() {
     std::vector<Mat4> poses(10, model_matrix({}, {1, 1, 1}, 0));
     InstanceScene scene{models, units, poses, 10, Submission::Instanced, walls};
     Lighting light;
+    light.antialiasing = false; // Count just the scene, shadows and resolve.
     auto render = [&](const char* path = nullptr) {
         return app.render(eye, {}, {}, light, path, scene);
     };
@@ -81,17 +83,27 @@ int test() {
     scene.submission = Submission::Individual;
     CHECK(render(path));
     CHECK(checkPrevious(4, 3, 11)); // Four GPU main batches, six shadow batches, resolve.
+    const auto batched = app.stats().frame.previous_shadows;
+    CHECK(batched && batched->count == 3);
+    for (const auto& tile : batched->cascades)
+        CHECK(tile.draws == 2 && tile.triangles > 0);
     CHECK(platform::load_image(path, current));
     CHECK(current.rgba == reference.rgba);
     light.shadows    = false;
     scene.submission = Submission::GpuOcclusion;
     CHECK(render());
     CHECK(checkPrevious(4, 3, 23)); // Four visible, six casters per split and resolve.
+    const auto individual = app.stats().frame.previous_shadows;
+    CHECK(individual && individual->count == 3);
+    for (const auto& tile : individual->cascades)
+        CHECK(tile.draws == 6 && tile.triangles == batched->cascades[0].triangles);
     CHECK(walls[0].hides(eye.position, {0, 1, -5}, 1.28f));
     for (auto& unit : units)
         unit.position.z = 20;
     CHECK(render());
     CHECK(checkPrevious(3, 3, 5));
+    const auto disabled = app.stats().frame.previous_shadows;
+    CHECK(disabled && !disabled->count && !disabled->gpu_ms);
     scene.submission = Submission::Instanced;
     CHECK(render());
     CHECK(checkPrevious(0, 0, 5));
@@ -116,7 +128,10 @@ int test() {
 }
 
 int main() {
-    @autoreleasepool {
+#ifdef __OBJC__
+    @autoreleasepool
+#endif
+    {
         return test();
     }
 }

@@ -38,6 +38,20 @@ CharacterState advance(World& world, Character hero, int ticks) {
     return world.character_state(hero).value();
 }
 
+int solid_characters() {
+    World world({.max_bodies = 3, .solid_characters = true});
+    ground(world);
+    const auto walker  = world.create_character({.position = {-1, 0, 0}});
+    const auto blocker = world.create_character();
+    CHECK(throws<std::length_error>([&] { (void)world.create_character(); }));
+    CHECK(world.set_desired_velocity(walker, {3, 0, 0}));
+    const auto stopped = advance(world, walker, 30);
+    CHECK(stopped.grounded && stopped.position.x < -.59f && stopped.position.x > -.65f);
+    CHECK(world.remove_character(blocker));
+    CHECK(advance(world, walker, 30).position.x > .8f);
+    return 0;
+}
+
 int character_basics() {
     World world({.tick_rate = 30});
     ground(world);
@@ -158,6 +172,7 @@ int character_replay() {
 
 int main() {
     using namespace engine::physics;
+    CHECK(solid_characters() == 0);
     CHECK(character_basics() == 0);
     CHECK(character_obstacles() == 0);
     CHECK(character_replay() == 0);

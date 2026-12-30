@@ -71,7 +71,9 @@ Flat files keep the `scene 1` header. Saving a hierarchy writes `scene 2`. For e
 
 The editor checks the scene and assets about four times a second. A valid external edit to a clean scene clears undo history. If both copies changed, saving is blocked. Undo local changes to accept the disk version, or choose **Reload → Discard**. During Play, changed fields apply to the running world. Structural file edits such as new entities or components take effect on Stop.
 
-Put glTF or GLB geometry and PNG or JPEG textures under `assets/`. Select an object with a **Mesh** component and choose **Model** or **Texture**. The model supplies geometry and the inspector sets the material. Missing or invalid assets show a warning and fall back to the selected primitive or a white texture.
+Put glTF or GLB models and PNG or JPEG images under `assets/`. Cooked `.emodel` and `.etex` files also appear in the pickers. Select a **Mesh** and choose **Model**. Selecting a model sets **Materials** to **Imported**. Each primitive keeps its surface, and the entity's transform moves the imported hierarchy together. The hierarchy panel shows one project entity for the whole model. Use the [asset inspector](ASSETS.md) to examine individual nodes.
+
+**Inspector** uses a single material for the merged geometry. This is the default for existing scene files without a `Materials` field. Switch back to Inspector to edit **Texture**, tint, roughness, metallic and emission. The editor and player both try the inspector surface if a material fails. Missing geometry falls back to the selected primitive and missing inspector textures use white. Hover the status warning for the full error.
 
 ## Edit a surface shader during Play
 

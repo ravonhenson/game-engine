@@ -1,7 +1,8 @@
+#include "platform/image.h"
+
 #include <wincodec.h>
 
 #include "common.h"
-#include "platform/platform.h"
 
 namespace platform {
 namespace {
@@ -12,27 +13,46 @@ ComPtr<IWICImagingFactory> factory() {
 }
 }  // namespace
 
-bool load_image(const char* path, Pixels& pixels, bool data) {
-    Apartment apartment;
-    auto wic = factory();
-    ComPtr<IWICBitmapDecoder> decoder;
+static bool decode(IWICImagingFactory* wic, IWICBitmapDecoder* decoder, Pixels& pixels) {
     ComPtr<IWICBitmapFrameDecode> frame;
     ComPtr<IWICFormatConverter> converter;
     UINT w, h;
-    if (!wic ||
-        FAILED(wic->CreateDecoderFromFilename(wide(path).c_str(), nullptr, GENERIC_READ,
-                                              WICDecodeMetadataCacheOnDemand, &decoder)) ||
-        FAILED(decoder->GetFrame(0, &frame)) || FAILED(frame->GetSize(&w, &h)) || !w || !h ||
+    if (FAILED(decoder->GetFrame(0, &frame)) || FAILED(frame->GetSize(&w, &h)) || !w || !h ||
         w > 8192 || h > 8192 || FAILED(wic->CreateFormatConverter(&converter)) ||
-        FAILED(converter->Initialize(
-            frame.Get(), data ? GUID_WICPixelFormat32bppRGBA : GUID_WICPixelFormat32bppPRGBA,
-            WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)))
+        FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppRGBA,
+                                     WICBitmapDitherTypeNone, nullptr, 0,
+                                     WICBitmapPaletteTypeCustom)))
         return false;
     Pixels result{w, h};
     result.rgba.resize(w * h * 4);
     if (FAILED(converter->CopyPixels(nullptr, w * 4, w * h * 4, result.rgba.data()))) return false;
     pixels = std::move(result);
     return true;
+}
+
+bool load_image(const char* path, Pixels& pixels, bool) {
+    Apartment apartment;
+    auto wic = factory();
+    ComPtr<IWICBitmapDecoder> decoder;
+    return wic &&
+           SUCCEEDED(wic->CreateDecoderFromFilename(wide(path).c_str(), nullptr, GENERIC_READ,
+                                                    WICDecodeMetadataCacheOnDemand, &decoder)) &&
+           decode(wic.Get(), decoder.Get(), pixels);
+}
+
+bool load_image(std::span<const uint8_t> encoded, Pixels& pixels, bool) {
+    if (encoded.empty() || encoded.size() > MAXDWORD) return false;
+    Apartment apartment;
+    auto wic = factory();
+    ComPtr<IWICStream> stream;
+    ComPtr<IWICBitmapDecoder> decoder;
+    // WIC borrows the buffer for the lifetime of the read-only decode.
+    return wic && SUCCEEDED(wic->CreateStream(&stream)) &&
+           SUCCEEDED(stream->InitializeFromMemory(const_cast<BYTE*>(encoded.data()),
+                                                  DWORD(encoded.size()))) &&
+           SUCCEEDED(wic->CreateDecoderFromStream(stream.Get(), nullptr,
+                                                  WICDecodeMetadataCacheOnDemand, &decoder)) &&
+           decode(wic.Get(), decoder.Get(), pixels);
 }
 
 bool save_bgra(const char* path, uint32_t width, uint32_t height, void* pixels) {

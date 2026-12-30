@@ -32,14 +32,16 @@ private:
 // retain a read-only import after the library drops its copy or is destroyed.
 class Library {
 public:
-    using Model = std::vector<Primitive>;
+    using Model = assets::Model;
     explicit Library(const std::filesystem::path& root) : catalog_(root) {}
     [[nodiscard]] std::shared_ptr<const Geometry> mesh(std::string_view id);
     [[nodiscard]] std::shared_ptr<const Model> model(std::string_view id);
     void clear();
+    const std::string& last_error() const { return error_; }
 
 private:
     Catalog catalog_;
+    std::string error_;
     std::map<std::string, std::shared_ptr<const Geometry>> meshes_;
     std::map<std::string, std::shared_ptr<const Model>> models_;
 };

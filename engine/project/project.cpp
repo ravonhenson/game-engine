@@ -80,6 +80,7 @@ Schema::Schema() {
     component<MeshRenderer>("Mesh")
         .field("Shape", &MeshRenderer::shape, 0, 2, false, {"Cube", "Sphere", "Cylinder"})
         .field("Model", &MeshRenderer::model)
+        .field("Materials", &MeshRenderer::materials, 0, 1, false, {"Inspector", "Imported"})
         .field("Texture", &MeshRenderer::texture)
         .color("Color", &MeshRenderer::color)
         .field("Roughness", &MeshRenderer::roughness, .06f, 1)

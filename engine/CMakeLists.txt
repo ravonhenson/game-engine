@@ -44,8 +44,30 @@ if(ENGINE_BUILD_TERRAIN)
     target_link_libraries(engine_terrain PUBLIC engine_math)
 endif()
 
+if(ENGINE_BUILD_PLANET)
+    add_library(engine_planet STATIC planet/grid.cpp planet/generate.cpp planet/storage.cpp
+        planet/surface.cpp planet/forest.cpp planet/interaction.cpp)
+    target_include_directories(engine_planet PUBLIC planet/include)
+    target_link_libraries(engine_planet PUBLIC engine_math)
+    target_compile_features(engine_planet PUBLIC cxx_std_20)
+    # Fused multiply-adds round differently. Every platform must build the same planet.
+    if(MSVC)
+        target_compile_options(engine_planet PRIVATE /fp:precise)
+    else()
+        target_compile_options(engine_planet PRIVATE -ffp-contract=off)
+    endif()
+endif()
+
+if(TARGET engine_planet AND TARGET engine_physics)
+    add_library(engine_planet_region STATIC planet/region.cpp planet/regions.cpp)
+    target_include_directories(engine_planet_region PUBLIC planet/include)
+    target_link_libraries(engine_planet_region PUBLIC engine_planet engine_physics)
+endif()
+
 if(ENGINE_BUILD_GRAPHICS OR ENGINE_BUILD_ASSETS)
-    add_library(engine_assets STATIC assets/library.cpp assets/mesh.cpp)
+    add_library(engine_assets STATIC assets/library.cpp assets/mesh.cpp assets/model.cpp
+        assets/texture.cpp assets/blocks.cpp assets/cooked.cpp assets/panorama.cpp)
+    target_link_libraries(engine_assets PUBLIC engine_scene)
     target_include_directories(engine_assets PUBLIC assets/include PRIVATE "${PROJECT_SOURCE_DIR}/third_party")
 endif()
 
@@ -56,22 +78,52 @@ if(TARGET engine_assets AND TARGET engine_animation)
     target_link_libraries(engine_gltf_animation PUBLIC engine_assets engine_animation)
 endif()
 
+# Native image decoding and the offline cooker do not require Vulkan or a window.
+if(TARGET engine_assets AND (WIN32 OR APPLE))
+    if(WIN32)
+        add_library(engine_images STATIC platform/windows/image.cpp)
+        target_link_libraries(engine_images PRIVATE ole32 windowscodecs)
+    else()
+        add_library(engine_images STATIC platform/macos/image.mm)
+        target_compile_options(engine_images PRIVATE -fobjc-arc)
+        target_link_libraries(engine_images PRIVATE "-framework Foundation" "-framework CoreGraphics"
+            "-framework ImageIO")
+    endif()
+    target_include_directories(engine_images PUBLIC platform/include)
+
+    add_library(engine_asset_io STATIC assets/cook.cpp)
+    target_link_libraries(engine_asset_io PUBLIC engine_assets PRIVATE engine_images)
+endif()
+
 if(NOT ENGINE_BUILD_GRAPHICS)
     return()
 endif()
 
 if(WIN32)
-    add_library(engine_platform STATIC platform/windows/window.cpp platform/windows/image.cpp)
-    target_link_libraries(engine_platform PRIVATE user32 ole32 windowscodecs)
+    add_library(engine_platform STATIC platform/windows/window.cpp)
+    target_link_libraries(engine_platform PRIVATE user32 ole32)
 else()
     add_library(engine_platform STATIC platform/macos/platform_macos.mm)
     target_compile_options(engine_platform PRIVATE -fobjc-arc)
-    target_link_libraries(engine_platform PRIVATE "-framework Cocoa" "-framework QuartzCore" "-framework ImageIO")
+    target_link_libraries(engine_platform PRIVATE "-framework Cocoa" "-framework QuartzCore")
 endif()
 target_include_directories(engine_platform PUBLIC platform/include)
-target_link_libraries(engine_platform PUBLIC engine_input Vulkan::Vulkan)
+target_link_libraries(engine_platform PUBLIC engine_input engine_images Vulkan::Vulkan)
 
 add_subdirectory(renderer)
+if(TARGET engine_planet)
+    find_package(Threads REQUIRED)
+    set(planet_shaders "${PROJECT_BINARY_DIR}/shaders/planet")
+    engine_compile_shaders(engine_planet_shaders "${planet_shaders}"
+        planet/view/shaders/ground.frag planet/view/shaders/sky.frag)
+    add_library(engine_planet_view STATIC planet/view/ground.cpp planet/view/landscape.cpp
+        planet/view/viewer.cpp planet/view/forest.cpp)
+    target_include_directories(engine_planet_view PUBLIC planet/view/include)
+    target_compile_definitions(engine_planet_view PRIVATE PLANET_SHADER_DIR="${planet_shaders}/")
+    target_link_libraries(engine_planet_view PUBLIC engine_planet engine
+        PRIVATE engine_runtime Threads::Threads)
+    add_dependencies(engine_planet_view engine_planet_shaders)
+endif()
 if(TARGET engine_overlay_renderer)
     if(WIN32)
         add_library(engine_dialog STATIC platform/windows/dialog.cpp)

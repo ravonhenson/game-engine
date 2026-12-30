@@ -6,16 +6,16 @@ namespace gpu {
 struct Pipelines {
     struct Effect {
         engine::EffectProgram program;
-        VkPipeline surface{}, resolve{};
+        VkPipeline surface{}, blended{}, resolve{};
     };
     // Only slot zero owns the defaults. Other slots inherit omitted stages.
     std::vector<Effect> effects{1};
     VkPipelineLayout layout{};
-    VkPipeline shadow{};
+    VkPipeline shadow{}, maskedShadow{}, antialias{};
     VkFormat format = VK_FORMAT_UNDEFINED;
 
     VkResult init(VkDevice device, VkFormat swapchainFormat, bool scene, const Resources& resources,
-                  const Instancing& instances, engine::profile::RendererStats& stats);
+                  const Instancing::Pipeline& instances, engine::profile::RendererStats& stats);
     VkResult reloadSurface(VkDevice device, std::string path);
     void clear(VkDevice device);
 };

@@ -3,6 +3,7 @@
 #include <string>
 #include <type_traits>
 
+#include "embedded_fixture.h"
 #include "engine/engine.h"
 
 namespace {
@@ -146,27 +147,35 @@ bool rollback(Draw foreign) {
                {0, 0, -3}};
     CHECK(rejectsOldHandles(app, foreign, local));
 
-    // Leave one descriptor free. The gate's first primitive takes it and shares
-    // the existing ashlar image. Its second primitive needs a new white binding.
+    // The first primitive has no images. It creates a white binding in a
+    // second descriptor pool before the next primitive exceeds the byte cap.
     namespace fs = std::filesystem;
-    fs::create_directories(FIXTURE_DIR);
-    for (int i = 0; i < 126; ++i) {
+    fixture::write(FIXTURE_DIR);
+    for (int i = 0; i < 127; ++i) {
         const auto path = fs::path(FIXTURE_DIR) / (std::to_string(i) + ".png");
         fs::copy_file(ASSET_DIR "tile.png", path, fs::copy_options::update_existing);
-        CHECK(app.load_texture(path.c_str()).id);
+        CHECK(app.load_texture(path.generic_string().c_str()).id);
     }
     const auto start = app.stats();
-    CHECK(start.assets.texture_sets == 127);
+    CHECK(start.assets.texture_sets == 128);
+    CHECK(app.set_texture_budget(start.textures.bytes));
     for (int attempt = 0; attempt < 2; ++attempt) {
-        CHECK(app.load_model(ASSET_DIR "gatehouse/gate.gltf").empty());
+        CHECK(app.load_model(FIXTURE_DIR "/late-texture.gltf").empty());
+        CHECK(app.asset_error().find("primitive 1") != std::string::npos &&
+              app.asset_error().find("texture budget") != std::string::npos);
         CHECK(app.stats().device_memory.count > start.device_memory.count);
         CHECK(sameResidency(start, app.stats()));
     }
     CHECK(app.render({}, {&local, 1}));
-    CHECK(app.load_texture(ASSET_DIR "stone.png").id);
+    CHECK(app.set_texture_budget(UINT64_MAX));
+    const auto recovered = app.load_model(FIXTURE_DIR "/late-texture.gltf");
+    CHECK(recovered.size() == 3 && app.stats().assets.texture_sets == 130 &&
+          app.render({}, recovered));
+    const auto expanded = app.load_model(ASSET_DIR "gatehouse/gate.gltf");
+    CHECK(expanded.size() == 7 && app.stats().assets.texture_sets > 128);
+    CHECK(app.render({}, expanded));
     const auto full = app.stats();
-    CHECK(full.assets.texture_sets == 128);
-    CHECK(!app.load_texture(ASSET_DIR "tile.png").id);
+    CHECK(app.load_model(ASSET_DIR "gatehouse/gate.gltf").size() == expanded.size());
     CHECK(sameResidency(full, app.stats()));
     CHECK(app.load_texture(ASSET_DIR "gatehouse/ashlar.png") == local.material.texture);
     CHECK(app.release_assets());
@@ -178,7 +187,10 @@ bool rollback(Draw foreign) {
 }  // namespace
 
 int main() {
-    @autoreleasepool {
+#ifdef __OBJC__
+    @autoreleasepool
+#endif
+    {
         Draw previous{};
         return reuse(previous) && rollback(previous) && rootedAssets() ? 0 : 1;
     }

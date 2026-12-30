@@ -43,7 +43,9 @@ The same camera animation, 90 draw items, 2200×1440 resolution and four-run pro
 
 The GPU spent about 2.81 ms more per median frame. FIFO pacing hides much of that cost in wall time. The FP16 color buffer and shadow map account for most of the extra memory. These results describe a graphics workload only.
 
-## Rendering and asset constraints
+## Rendering and asset constraints in the original comparison
+
+For the current importer and renderer, see the [asset guide](../docs/ASSETS.md) and [Sponza and Bistro measurements](../docs/RENDER_BENCHMARKS.md).
 
 1. A 2048² directional depth map covers a fixed 26-unit square around the courtyard. The forward shader performs a 3×3 depth comparison filter. Cascades and moving coverage remain future work.
 2. The forward pass writes linear RGBA16F. Direct lighting uses Cook–Torrance with GGX, Smith masking and Fresnel–Schlick. A procedural HDR panorama is filtered at startup into six specular roughness bands and one cosine-weighted diffuse band. Specular IBL uses a fitted BRDF approximation. Reflections come from this environment and omit local geometry.

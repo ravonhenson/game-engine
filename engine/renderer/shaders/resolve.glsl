@@ -1,6 +1,15 @@
 #include "frame.glsl"
 layout(set=0,binding=3) uniform sampler2D hdr;
+layout(set=0,binding=4) uniform sampler2D sceneDepth;
 layout(location=0) out vec4 pixel;
+
+// Eye-relative position at the nearest opaque surface, or the far plane on a miss.
+vec3 sceneOffset() {
+    vec2 clip=gl_FragCoord.xy/vec2(textureSize(sceneDepth,0))*2.-1.;
+    float depth=texelFetch(sceneDepth,ivec2(gl_FragCoord.xy),0).r;
+    vec4 point=inverse(viewProjection)*vec4(clip,depth,1.);
+    return point.xyz/point.w-eye.xyz;
+}
 
 vec3 skyDirection() {
     vec2 clip=gl_FragCoord.xy/vec2(textureSize(hdr,0))*2.-1.;

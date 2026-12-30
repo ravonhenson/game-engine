@@ -95,6 +95,7 @@ struct Sample {
     std::optional<profile::InstanceStats> instances;
     std::optional<double> gpu;
     siege::wire::Tick metrics_tick;
+    uint64_t submission;
 };
 
 void save(const std::string& path, const std::vector<Sample>& samples) {
@@ -129,15 +130,15 @@ Lighting diagnostics(const LiveFrame& frame, const LiveControls& controls, bool 
     const auto& local  = frame.local;
     const auto& server = frame.latest->players[local.position.id - 1];
     const bool hold    = frame.holding || local.suspended;
-    const int flags   = controls.predicted | (manual << 1) | (hold << 2) | (!controls.smooth << 3) |
-                        (controls.overlay << 4) | (controls.pbr << 5);
+    const int flags = controls.predicted | (manual << 1) | (hold << 2) | (!controls.smooth << 3) |
+                      (controls.overlay << 4) | (controls.pbr << 5);
     const auto due    = local.confirmed ? siege::wire::cutoff(frame.session, local.confirmed) : 0;
     const float delay = frame.received ? float(frame.received - due) * .001f : 0.f;
     const bool flash =
         frame.corrected && time >= frame.corrected && time - frame.corrected < 300'000;
     light.parameters[0][1] = float(flags);
     light.parameters[6]    = {float(local.confirmed), float(local.sent - local.confirmed), delay,
-                              flash ? frame.correction_mm : 0.f};
+                           flash ? frame.correction_mm : 0.f};
     light.parameters[7]    = {unit.position.x, unit.position.z, server.x * .001f, server.z * .001f};
     return light;
 }
@@ -158,7 +159,8 @@ int run_live(int argc, char** argv) {
                      "P predict  •  I smooth  •  H HUD",
             programs, ASSET_DIR))
         return 1;
-    if (!app.enable_profiling()) std::cerr << "GPU timing unavailable\n";
+    const bool profiling = app.enable_profiling();
+    if (!profiling) std::cerr << "GPU timing unavailable\n";
     const Field assets(app);
     std::vector<Instance> units(opt.players);
     auto scene = assets.scene(units);
@@ -175,6 +177,18 @@ int run_live(int argc, char** argv) {
 #endif
     LiveFeed feed(opt.player, opt.ticks);
     std::vector<Sample> samples;
+    auto record = [&](const profile::Frame& result) {
+        if (!result.completed_submission) return;
+        // Pre-session frames have no row. A skipped render has no submission.
+        for (auto it = samples.rbegin(); it != samples.rend(); ++it) {
+            if (!it->submission || it->submission > result.completed_submission) continue;
+            if (it->submission == result.completed_submission) {
+                it->gpu       = result.previous_gpu_ms;
+                it->instances = result.previous_instances;
+            }
+            break;
+        }
+    };
     unsigned rendered = 0, holds = 0, interpolated = 0;
     bool captured = false;
     auto worker   = std::async(std::launch::async, [&] {
@@ -210,11 +224,11 @@ int run_live(int argc, char** argv) {
                 unit.position + Vec3{0, 1, 0} + camera_basis(eye.yaw, eye.pitch).forward * (-8.f);
         const auto lighting = diagnostics(frame, controls, feed.manual(), unit, time);
         stats.update(time, frame.session, opt.players);
-        const auto counters = app.stats().frame;
+        const auto before = app.stats();
 #ifdef ENGINE_TOOLS
         if (controls.overlay) {
             overlay.begin(keys, elapsed);
-            stats.draw(opt.players, counters);
+            stats.draw(opt.players, before.frame);
             const auto& p = frame.local;
             char info[160];
             std::snprintf(
@@ -233,6 +247,8 @@ int run_live(int argc, char** argv) {
                         scene))
             throw std::runtime_error("live frame failed");
         captured |= take;
+        const auto after = app.stats();
+        if (!opt.trace.empty()) record(after.frame);
         if (time >= frame.session) {
             ++rendered;
             if (frame.holding) ++holds;
@@ -258,9 +274,10 @@ int run_live(int argc, char** argv) {
                                    p.suspended,
                                    controls.predicted,
                                    controls.smooth,
-                                   counters.previous_instances,
-                                   counters.previous_gpu_ms,
-                                   stats.latest ? stats.latest->last : 0});
+                                   {},
+                                   {},
+                                   stats.latest ? stats.latest->last : 0,
+                                   after.submitted != before.submitted ? after.submitted : 0});
             }
         }
         // A long presentation buffer can outlive the worker's final ACK interval.
@@ -270,7 +287,14 @@ int run_live(int argc, char** argv) {
     const int result = worker.get();
     if (!feed.cancelled() && !opt.capture.empty() && !captured)
         throw std::runtime_error("live capture time missed");
-    if (!opt.trace.empty()) save(opt.trace, samples);
+    if (!opt.trace.empty()) {
+        std::vector<profile::Frame> remaining;
+        if (profiling && !app.drain_profiles(remaining))
+            throw std::runtime_error("live timing drain failed");
+        for (const auto& result : remaining)
+            record(result);
+        save(opt.trace, samples);
+    }
     const auto final = feed.frame(now(), 0, false).local;
     std::cout << "live player=" << opt.player << " frames=" << rendered
               << " interpolated=" << interpolated << " holds=" << holds

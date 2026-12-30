@@ -1,5 +1,7 @@
 # Breach crowd rendering
 
+The [Windows scheduling comparison](../docs/RENDER_BENCHMARKS.md#animated-visibility-check) runs the offline replay with one and two frames in flight. It checks changing visibility and detail counts against each sample's CPU reference. Offline playback and benchmarking can build without the live networking targets.
+
 The replay viewer opens at [Cinder Gate at dusk](#cinder-gate-at-dusk). The original study below uses `--scene classic`, which is still the default for the profiling script and the live UDP viewer.
 
 At 1600 × 900 on an Apple M5, direct instancing drew **8,192 animated soldiers in 49 draw calls** including the environment, shadows and fullscreen pass. The same overhead view with one draw per soldier required 16,429 calls. Frame time at p99 fell from **16.55 to 8.70 ms**. Direct instancing remains the default.
@@ -76,7 +78,7 @@ python3 tools/profile_battlefield.py
 
 The [runner](../tools/profile_battlefield.py) writes recordings to `build/release/replays/` and the chart, report and gzip-compressed JSON lines to `build/release/battlefield-m5/`. Each line holds one launch's configuration and measured frames. The report records commands, hardware, compiler, executable and trace digests, run order and pooled nearest-rank percentiles.
 
-Each case uses seed 2026, a four-second recording, 24 warm-up frames and 180 measured frames. Sampling starts at 2 s and advances by 1/120 s regardless of wall time. The last unmeasured submission retrieves the preceding timestamps and counts. The second pass reverses case order, giving 360 frames per point. The archived runs used AppleClang 21, MoltenVK 1.4.2, Vulkan validation, a single frame in flight and FIFO presentation. The sweep stops at Siege's current population limit. It establishes no saturation point.
+Each case uses seed 2026, a four-second recording, 24 warm-up frames and 180 measured frames. Sampling starts at 2 s and advances by 1/120 s regardless of wall time. The archived runner used a final unmeasured submission. The current runner collects outstanding timestamps and counts by submission ID after the loop. The second pass reverses case order, giving 360 frames per point. The archived runs used AppleClang 21, MoltenVK 1.4.2, Vulkan validation, a single frame in flight and FIFO presentation. The sweep stops at Siege's current population limit. It establishes no saturation point.
 
 ## Cinder Gate at dusk
 

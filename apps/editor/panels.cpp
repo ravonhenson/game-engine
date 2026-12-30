@@ -318,7 +318,8 @@ bool Workspace::widget(const std::string& key, const Property& field, Value& val
                     changed = true;
                 }
                 for (const auto& [path, stamp] : assets_) {
-                    const bool model = path.ends_with(".gltf") || path.ends_with(".glb");
+                    const bool model = path.ends_with(".gltf") || path.ends_with(".glb") ||
+                                       path.ends_with(".emodel");
                     if (path.ends_with(".bin") || model != (name == "Model") ||
                         path.size() >= sizeof(asset->path))
                         continue;
@@ -393,6 +394,13 @@ void Workspace::inspect() {
             ImGui::PopFont();
         }
         for (const auto& prop : schema_.type(key).fields) {
+            if (key == "Mesh") {
+                const auto& mesh = std::any_cast<const MeshRenderer&>(data);
+                if (prop.name == "Materials" && !*mesh.model.path) continue;
+                if (mesh.materials && *mesh.model.path && prop.name != "Model" &&
+                    prop.name != "Materials" && prop.name != "Visible")
+                    continue;
+            }
             auto value = prop.read(data);
             widget(key, prop, value);
         }
@@ -447,9 +455,16 @@ void Workspace::footer() {
             ImGui::PopTextWrapPos();
             ImGui::EndTooltip();
         }
-    } else if (!message.empty())
+    } else if (!message.empty()) {
         label(message.c_str(), warning);
-    else {
+        if (ImGui::IsItemHovered()) {
+            ImGui::BeginTooltip();
+            ImGui::PushTextWrapPos(720);
+            ImGui::TextUnformatted(message.c_str());
+            ImGui::PopTextWrapPos();
+            ImGui::EndTooltip();
+        }
+    } else {
         if (play_)
             ImGui::TextColored(green, "%s   /   %llu", paused_ ? "Paused" : "Playing",
                                static_cast<unsigned long long>(play_->tick()));

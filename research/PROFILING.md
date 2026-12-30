@@ -13,12 +13,12 @@ The runner writes `build/release/profile.json` and four numbered JSONL traces in
 
 ## Workload and interpretation
 
-The runner launches the same Release executable in baseline, profile, profile, baseline order. Each launch renders a stationary camera and a deterministic 1/60-second animation step, ignores movement input, discards 60 warm-up frames and measures 240 frames. One extra submission retrieves the last GPU sample. A skipped submission or changed framebuffer dimensions invalidates the run. The validation layer and FIFO presentation remain enabled.
+The runner launches the same Release executable in baseline, profile, profile, baseline order. Each launch renders a stationary camera and a deterministic 1/60-second animation step, ignores movement input, discards 60 warm-up frames and measures 240 frames. The current runner drains the last profiling results after the measured frames without submitting extra work. A skipped submission or changed framebuffer dimensions invalidates the run. The validation layer and FIFO presentation remain enabled.
 
 - **Frame** measures elapsed monotonic time from polling events through return from rendering. It includes waits. It does not measure screen scanout, simulation latency or network latency.
-- **CPU scopes** time the previous frame fence, image acquisition, command recording, queue submission and presentation calls. These are wall times and can include blocking inside a driver. Unmeasured host work includes updating animation and camera data.
-- **GPU** measures the command buffer between top and bottom pipeline timestamps. Readback occurs after the next normal fence wait, and the sample is paired with the originating frame. Devices reporting zero valid timestamp bits omit GPU percentiles. CPU and GPU timings can overlap.
-- **Allocation counters** cover explicit Vulkan device memory allocated for engine buffers and images, including temporary staging buffers. They exclude driver internals, swapchain-owned storage and general CPU heap allocations. The loop count includes warm-up and the final submission.
+- **CPU scopes** time the frame slot wait (the historical `fence_ms` field), image acquisition, command recording, queue submission and presentation calls. These are wall times and can include blocking inside a driver. Unmeasured host work includes updating animation and camera data.
+- **GPU** measures work between top and bottom pipeline timestamps. Readback happens when a frame slot is reused or explicitly drained. The runner matches each result to the originating submission ID. Devices reporting zero valid timestamp bits omit GPU percentiles. CPU and GPU timings can overlap.
+- **Allocation counters** cover explicit Vulkan device memory allocated for engine buffers and images, including temporary staging buffers. They exclude driver internals, swapchain-owned storage and general CPU heap allocations. The loop count includes warm-up.
 - **Percentiles** use nearest rank on pooled samples as well as each run independently. The runner compares mean frame time with internal CPU scopes and GPU queries on versus off. Both modes retain the outer clock, validation, submission and allocation counters. Raw baseline scope fields are disabled placeholders, so the report excludes them.
 
 ## Initial observation

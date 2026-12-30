@@ -10,7 +10,8 @@ A game must be able to advance a tick in a test, on a server or in a window. The
 | Interactive session and fixed-step scheduling | `engine/runtime/` | [Clock and frame loop](../engine/runtime/include/engine/runtime.h) |
 | Project files, component metadata and play sessions | `engine/project/` | [Schema and ECS bridge](../engine/project/include/engine/project.h), [document history and conflict handling](../engine/project/document.cpp) |
 | Scene authoring and playback | `apps/editor/`, `apps/project/` | Hierarchy, transform tools, inspector, asset binding and the [shared view](../apps/project/scene_view.cpp) |
-| Source names and CPU imports | `engine/assets/` | [Asset catalog and library](../engine/assets/include/assets/library.h) |
+| Planets: generation, ground, physics by hex, drawing at every scale | `engine/planet/` | [Surface](../engine/planet/include/engine/surface.h), [regions](../engine/planet/include/engine/regions.h), [landscape](../engine/planet/view/include/engine/landscape.h) |
+| Source names, imports and runtime files | `engine/assets/` | [Asset pipeline](ASSETS.md) and [CPU library](../engine/assets/include/assets/library.h) |
 | Reusable network transport | `networking/` | [UDP sockets](../networking/include/engine/udp.h) |
 | Game rules and identity | `games/<game>/` | [Siege commands and snapshots](../games/siege/include/siege/world.h), [Island sites and routes](../games/island/include/island/world.h) |
 | Game data formats | Separate game libraries | [Siege replication](../games/siege/include/siege/replication.h), [Island map files](../games/island/storage/storage.cpp) |
@@ -60,15 +61,47 @@ The game thread calls `world.snapshot()` and publishes a `std::shared_ptr<const 
 
 The renderer composites any pending UI after tone mapping. The [Vulkan adapter](../engine/renderer/vulkan/overlay.cpp) owns backend initialization and submission. The [overlay](../engine/tools/overlay.cpp) owns the ImGui context and input.
 
+## Planets
+
+Three libraries build on each other. A server links the first two and never sees a window.
+
+| Target | Contents |
+| --- | --- |
+| `engine_planet` | Generates, saves and loads a planet. `Surface` gives the exact ground, water and rivers at any point, identical on every machine. |
+| `engine_planet_region` | `Regions` runs physics around any number of characters and bodies and hands them over as they cross from hex to hex. `Region` is the physics of one hex. |
+| `engine_planet_view` | `Landscape` draws the planet from space to the ground for a `Viewer` and loads detail in the background. |
+
+A game owns its characters, controls, camera and rules, such as who can swim. It passes a `Viewer` to `Landscape::follow` each frame, takes the result of `Landscape::frame`, adds its own draws with `Viewer::put` and renders them together. [One test](../tests/planet_view.cpp) does exactly this with engine libraries alone, and [another](../tests/planet_regions.cpp) moves several things across hex borders without a window. The [planet editor](../apps/planet/main.cpp) is one such application, with a simple test character.
+
+`Surface::with_foundation` returns a new planet with a level disc and a sloped edge. For live changes the editor builds an `Edits` transaction with `Surface::level_pad` or `Surface::dig` and applies it through `Landscape::apply`. This waits for pending terrain work and keeps the generated arrays and unaffected meshes. The renderer refreshes terrain and forest tiles intersecting the old or new edit footprints, including the margin used for slope queries. Building-only changes leave the terrain cache intact. Terrain meshes, physics and tree placement share the same ground samples. Planet format 2 stores the surface version, foundations and next ID alongside the original arrays under one checksum. Unedited planets still use format 1. Removing the last pad preserves the next ID.
+
+Format 3 adds solid building parts keyed by foundation ID. Each box has dimensions, a color and a position in meters east, up and south of the pad center. The footprint must fit within its pad. `Surface` computes the world transforms once. `Region` creates nearby fixed bodies and `Landscape` draws the same boxes. The globe app defines the shelter layout. Saves without buildings still use formats 1 and 2.
+
+Format 4 adds independent cave pockets with a center, tangent heading, elevation and length. The terrain lattice forms the ramp and floor. A closed rock mesh forms the arch and supports movers above it. Rendering and physics share that mesh. `Surface::sample` and `height` follow the floor, while `exterior` and `ground` include the roof for picking and landing. The editor reserves a dry 30 m radius around each pocket to keep future extensions away from other edits.
+
+The headless simulation calls `Surface::apply` between ticks with readers stopped. The surface and planet must belong to the same world. Each transaction rebuilds an in-memory index of the edits in 512 m Cartesian bins. A footprint belongs to every bin it intersects. Queries for nearby solid parts use their centers and include their bounding radii. Active physics regions refresh support on the next tick even if no mover has traveled. Regions that missed multiple changes discard their cached terrain tiles. The renderer streams cave meshes and the shared building cube within 2.1 km and draws objects within 2 km plus their bounds. Saved records and CPU geometry stay in memory.
+
+[World interaction](../engine/planet/include/engine/interaction.h) uses planet coordinates in meters. `raycast` finds the nearest filtered hit and `overlap` tests a sphere against trunks, building parts and game-supplied player or object spheres. Trees use site IDs and buildings use foundation IDs. Queries that include trees have a 128 m limit. Clip rays to terrain and water in the caller. The editor does this when picking. Pass the same `Interaction` to `plan` for preview and again before applying it to the current surface. A rejected command leaves the world unchanged. Games own their object identities and supply building layouts.
+
+The headless forest generator assigns one candidate to each tile at `tree_level(surface)`. Query `trees(surface, tile)` for one site or up to four levels of descendants. A tree's site identifies it within the generated world. `Region` includes trunk collision in the ground compound. `Landscape` streams the same sites in larger batches with three mesh detail levels. Only nearby trees cast shadows. Branches, roots and foliage are visual.
+
+The planet's fullscreen resolve uses scene depth to apply distance haze to all opaque surfaces before compositing clouds and tone mapping. Game objects drawn with the frame's lighting receive the same haze as terrain and water. Opaque surface shaders should write linear color with alpha one and leave haze to the resolve.
+
+The fifth argument to `Landscape::frame` is water time in seconds. A 64-second cycle animates ocean highlights, shoreline wash and downstream river flow independently of clouds. The shader uses physical depth for color and estimates bank distance from the depth gradient. Waves perturb shading only. Physics still uses the saved water levels. Near the surface, distance haze goes from teal to blue and low elevations collect mist. The resolve fades to the orbital atmosphere as the camera climbs.
+
+Pass `true` and elapsed seconds to `Landscape::frame(viewer, sun, true, seconds)` to draw moving clouds and their shadows on land and water. The caller owns the clock. A fixed time holds the cloud field still for previews and replays. The sky and ground shaders sample the same seeded field in planet coordinates. The sky stops at scene depth and the ground samples toward the sun.
+
+Each tick, `Regions` checks the positions, sizes and speeds of movers in planet coordinates. When two movers in different hexes can touch, each world simulates a temporary copy of the other mover from the same starting state. Only the owning world keeps the result. This also covers three-way corners and movers that have crossed a border but have yet to change worlds. Fixed bodies stay local to their hex.
+
 ## Asset lifetime
 
 | Value | Owner and lifetime |
 | --- | --- |
 | Asset ID such as `battlefield/footman.gltf` | Relative to the content root. Portable across machines with the same asset tree. A rename requires updating stored references. |
 | CPU mesh or model | An [assets::Library](../engine/assets/include/assets/library.h) caches immutable imports. A retained reference survives `clear()` and library destruction. |
-| GPU mesh or texture | A renderer owns its uploads. Draws borrow handles valid for one engine and one asset generation. `release_assets()` invalidates them. |
+| GPU mesh or texture | A renderer owns its uploads. Draws borrow handles valid for one engine and one asset generation. `release_assets()` invalidates them. `release_mesh()` frees one generated mesh, once the last frame is done with it. |
 
-The renderer and CPU library share path resolution. The renderer imports on demand without keeping a second CPU cache. Restarting a simulation leaves GPU residency intact. See [asset sharing and release](../research/ASSETS.md) for the detailed rules.
+The renderer and CPU library share root-relative path resolution. `engine_assets` handles scene traversal, geometry, mip generation, block compression and cooked serialization. `engine_images` provides native image codecs on Windows and macOS. `engine_asset_io` combines them for offline cooking and source imports. The Vulkan renderer [schedules one or two frames in flight](../engine/renderer/README.md#frame-lifecycle). It records transfers separately, retains CPU data until successful submission and retires replaced mesh storage on the completion timeline. Restarting a simulation leaves GPU residency intact. See [asset sharing and release](../research/ASSETS.md).
 
 The optional [glTF animation importer](ANIMATION.md) joins `engine_assets` and `engine_animation`. A sampler writes matrices in mesh palette order. The viewer passes these to the renderer. Game snapshots and UDP messages stay independent of skeletons, clip files and GPU state.
 

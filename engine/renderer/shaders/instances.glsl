@@ -18,11 +18,11 @@ layout(location=5) in vec4 weights;
 layout(push_constant) uniform Object {
     mat4 model;
     vec4 tint, parameters, maps;
-    uvec4 batch;  // enabled, base index, joints per pose, shadow split
+    uvec4 batch;  // flags (instancing, BC5, vertex color, emission, unlit), base index, joints per pose, shadow split
 };
 
 mat4 objectTransform() {
-    if (batch.x == 0) return model;
+    if ((batch.x & 1u) == 0u) return model;
     Instance inst = instances[indices[batch.y + gl_InstanceIndex]];
     float s = sin(inst.yaw) * inst.scale, c = cos(inst.yaw) * inst.scale;
     mat4 placement = mat4(vec4(c,0,-s,0),vec4(0,inst.scale,0,0),

@@ -8,7 +8,9 @@ if (!app.open(960, 540, "Courtyard", {}, "assets")) return 1;
 auto guard = app.load_model("windward/guard.gltf");
 if (guard.empty()) return 1;
 auto second = guard;
-for (auto& part : second) part.position.x += 2;
+const auto parent = engine::model_matrix({2, 0, 0}, {1, 1, 1}, 0);
+for (auto& part : second)
+    part.world_matrix = engine::affine::compose(parent, part.matrix());
 // Render both groups until the scene ends.
 if (!app.release_assets()) return 1;
 ```
@@ -17,7 +19,7 @@ if (!app.release_assets()) return 1;
 
 The [catalog](../engine/assets/include/assets/library.h) resolves source names relative to a content root. Use `windward/guard.gltf` as the persistent ID. Moving the root preserves that ID. Renaming a file requires updating its references. Aliases that resolve to the same canonical path share an ID. The root applies to imported content. Shader filenames still come from the build. Omitting the root from `Engine::open` preserves native path loading.
 
-Headless tools and simulations can own a separate CPU library. A model retains primitive boundaries and includes root-relative material image names. A mesh contains merged geometry. Each representation is cached independently.
+Headless tools and simulations can own a separate CPU library. A model retains the active hierarchy and each unique primitive. Each map has a root-relative path in `Primitive::maps`, encoded image data in `Primitive::embedded`, a prefiltered image in `Primitive::prepared`, or no source. Repeated uses share immutable data. `Library::model` checks dependencies. `asset_tool inspect` also decodes the images. A mesh contains merged geometry. Each representation is cached independently.
 
 ```cpp
 assets::Library library("assets");
@@ -28,7 +30,7 @@ library.clear();
 auto vertex_count = mesh->vertices.size();
 ```
 
-Clearing the CPU library releases its references. The last reader frees each retained import. The renderer shares the catalog rules and uploads directly from temporary import data. GPU release and CPU cache clearing operate independently. Both paths assume trusted project assets. The catalog resolves top-level files and material images, while cgltf reads referenced geometry buffers.
+Clearing the CPU library releases its references. The last reader frees each retained import. The renderer retains data for pending copies until submission. GPU release and CPU cache clearing operate independently. Both paths assume trusted project assets. Rooted imports check top-level files, material images and external geometry buffers against the same catalog.
 
 ## GPU lifetime
 
@@ -38,14 +40,20 @@ Handles include a slot and a generation. Rendering rejects an old handle even wh
 
 ## Sharing rules
 
-- Canonical file paths identify meshes and models. A single primitive uses the same geometry via `load_model` and `load_mesh`. For multiple primitives, `load_mesh` creates a separate merged mesh.
-- Each image is uploaded once per canonical path and GPU format. A base color uses sRGB. Normal, metallic-roughness and occlusion maps use linear data. The last two can share a packed image.
-- A texture set binds those four images in order. Missing maps use the built-in white image. Color factors and other per-draw parameters consume no extra sets. The current pool holds 128 unique sets.
+- Canonical paths identify meshes and models. A single primitive drawn once at identity shares geometry between `load_model` and `load_mesh`. Otherwise `load_mesh` creates a separate merged mesh. Repeated nodes in `load_model` share the same GPU primitive.
+- External images are cached by canonical path and usage. Embedded and cooked images use the owning model ID, image index and usage. Base color and emission share sRGB data. Normals use a dedicated vector-filtered chain. Metallic-roughness and occlusion can share a packed linear image.
+- A texture set binds base color, normal, metallic-roughness, occlusion and emission in that order. Missing maps use the built-in white image. Factors consume no extra sets. Pools hold 128 unique sets apiece and the renderer allocates more on demand. The [ORCA Bistro exterior](../docs/RENDER_BENCHMARKS.md) exercises this with 132 distinct bindings.
 - A failed import rolls back its own uploads and bindings. Earlier assets remain usable. `app.stats().assets` reports resident meshes, imported images and texture sets.
 
-## Breakers allocation check
+## Windows upload and texture checks
 
-Run the [asset test](../tests/asset_cache.mm) on a macOS desktop with Vulkan available.
+On an RTX 4070 SUPER, `cooked_model_test` measured 1,053,696 bytes of imported texture allocations for the Gatehouse source and 486,912 bytes for the BC1, BC5 and RGBA8 chains. This is a 53.8% reduction for this model and device. Both used 27 mip levels across three images. The 960 × 600 lossless capture matched every source pixel. The compressed capture had a mean absolute RGB difference of 1.002 per channel on a 0–255 scale. Seven meshes and three images transferred in one batch. The next frame submitted no extra transfers.
+
+The Windows Breakers check allocated 72 mesh buffers on first load and zero additional buffers on a repeat load. Each primitive now uses one combined vertex and index buffer. This count is taken before frame staging. The earlier measurements below used separate buffers and synchronous copies.
+
+## Historical Breakers allocation check
+
+Run the [asset test](../tests/asset_cache.mm) on a Windows or macOS desktop with Vulkan available.
 
 ```sh
 cmake -S . -B build/release -DENGINE_BUILD_GRAPHICS=ON -DCMAKE_BUILD_TYPE=Release
@@ -53,7 +61,7 @@ cmake --build build/release --target asset_cache_test -j
 ctest --test-dir build/release -R '^asset_cache_test$' -V
 ```
 
-The test loads the seven Breakers source models twice in the same engine. Their 72 primitives use vertex and index buffers and share one all-white texture set. Counts below cover explicit Vulkan device memory allocations above the empty renderer baseline on the Apple M5 with MoltenVK 1.4.2. Total allocations include staging buffers.
+The test loads seven Breakers source models twice in one engine. The following measurements used the earlier upload path on an Apple M5 with MoltenVK 1.4.2. Counts cover explicit device allocations above the empty renderer baseline, including staging buffers.
 
 | Measurement | Before caching | With caching |
 | --- | ---: | ---: |

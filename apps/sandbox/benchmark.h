@@ -15,8 +15,7 @@ struct Sample {
     engine::profile::Frame scopes;
 };
 
-// Keep parsing, statistics and output out of the measured loop. A final unmeasured
-// submission retrieves the last timestamp pair through the renderer's normal fence.
+// Keep parsing, statistics, the final GPU wait and output out of the measured loop.
 template <class Update>
 int run(engine::Engine& app, bool enabled, size_t draws, Update update) {
     using namespace engine;
@@ -24,7 +23,15 @@ int run(engine::Engine& app, bool enabled, size_t draws, Update update) {
     std::vector<Sample> samples(frames);
     const auto start = app.stats();
     Input input;
-    for (unsigned i = 0; i <= warmup + frames; ++i) {
+    uint64_t completed = start.submitted;
+    auto record        = [&](const profile::Frame& result) {
+        if (!result.completed_submission) return true;
+        if (result.completed_submission != ++completed) return false;
+        const auto i = completed - start.submitted - 1;
+        if (i >= warmup) samples[i - warmup].scopes.previous_gpu_ms = result.previous_gpu_ms;
+        return true;
+    };
+    for (unsigned i = 0; i < warmup + frames; ++i) {
         auto begin = profile::Clock::now();
         if (!app.poll(input) || input.pressed(sandbox::Bindings{}.quit) || !update(float(i) / 60.f))
             return 1;
@@ -37,8 +44,14 @@ int run(engine::Engine& app, bool enabled, size_t draws, Update update) {
             return 1;
         }
         if (i >= warmup && i < warmup + frames) samples[i - warmup] = {ms, stats.frame};
-        if (i > warmup)
-            samples[i - warmup - 1].scopes.previous_gpu_ms = stats.frame.previous_gpu_ms;
+        if (!record(stats.frame)) return 1;
+    }
+    if (enabled) {
+        std::vector<profile::Frame> remaining;
+        if (!app.drain_profiles(remaining)) return 1;
+        for (const auto& result : remaining)
+            if (!record(result)) return 1;
+        if (completed != start.submitted + warmup + frames) return 1;
     }
 
     const auto stats  = app.stats();

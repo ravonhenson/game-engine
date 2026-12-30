@@ -2,17 +2,23 @@
 #include "vulkan/resources.h"
 
 namespace gpu {
-// One frame in flight. All host access happens after the previous submission's fence.
+// One stream per frame slot. All slots use the same compute pipeline and binding layout.
 class Instancing {
 public:
-    VkDescriptorSetLayout layout{};
+    struct Pipeline {
+        VkDescriptorSetLayout layout{};
+        VkPipelineLayout computeLayout{};
+        VkPipeline handle{};
+        VkResult init(VkDevice device);
+        void clear(VkDevice device);
+    };
     VkDescriptorSet set{};
-    VkResult init(Resources& resources);
+    VkResult init(Resources& resources, const Pipeline& pipeline);
     void clear(VkDevice device);
     VkResult collect(VkDevice device, engine::profile::Frame& frame);
     VkResult prepare(Resources& resources, const engine::InstanceScene& scene,
-                     const engine::Camera& camera, float aspect, uint32_t shadowPasses,
-                     uint32_t staticDraws);
+                     const engine::Camera& camera, float aspect, uint32_t shadowPasses);
+    void setDrawCount(uint32_t count) { stats_.draws = count; }
     void dispatch(VkCommandBuffer cmd) const;
 
     template <class Emit>
@@ -47,8 +53,7 @@ private:
     static_assert(sizeof(View) == 128 && sizeof(Command) == 24 && sizeof(engine::Instance) == 32);
     VkResult reserve(Resources& resources, Slot slot, size_t bytes);
     VkDescriptorPool pool_{};
-    VkPipelineLayout computeLayout_{};
-    VkPipeline pipeline_{};
+    const Pipeline* pipeline_{};
     std::array<Buffer, slots> buffers_;
     std::array<size_t, slots> capacity_{};
     std::vector<engine::InstanceModel> models_;

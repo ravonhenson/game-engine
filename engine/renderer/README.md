@@ -221,6 +221,48 @@ With profiling enabled, `stats().frame.previous_geometry` is associated with `co
 
 The [geometry tests](../../tests/geometry_rendering.cpp) compare against the unculled path, verify a caster behind the eye, exercise multi-block instance lists, switch LOD, move an occluder away in one frame and test mesh retirement. The [recovery test](../../tests/frame_recovery.mm) forces a rejected submission between two predictive frames.
 
+## Reference path tracer
+
+Link `engine_path_tracer` and include [engine/path_tracer.h](path/include/engine/path_tracer.h) to render a fixed scene on the CPU. Building either graphics or assets enables the library. Only the optional Vulkan comparison needs a window. For a quick run and a lighting comparison see [reference path tracing measurements](../../docs/RENDER_BENCHMARKS.md#reference-path-tracing-measurements).
+
+### One scene for both renderers
+
+[StaticScene](../assets/include/assets/model_scene.h) owns geometry, prepared textures, draws and an optional HDR panorama. Load an `assets::Model` with `assets::prepare_model` or `assets::read_cooked`, then call `engine::StaticScene::from_model(std::move(model), info)`. The call fills `info` with bounds, cameras and lights. A procedural scene can use `add_mesh`, `add_texture` and ordinary `Draw` values. Keep mesh and texture handles local to the snapshot. Zero texture selects the neutral defaults.
+
+For matched views, open the engine with the same panorama or leave both skies analytic. Call `app.upload_scene(scene)` before moving the snapshot into the tracer. It returns draws with GPU handles and shares uploads for repeated instances. An empty result signals a failure reported by `app.asset_error()`. The existing `load_model` API still works independently. [path_trace](../../tools/path_trace.cpp) and [render_bench](../../tools/render_bench.cpp) use the same [camera and light setup](../../tools/bench_scene.h).
+
+```cpp
+#include <utility>
+#include "engine/path_tracer.h"
+
+engine::trace::Image reference(engine::StaticScene scene, const engine::Camera& camera,
+                               const engine::Lighting& lighting) {
+    engine::trace::PathTracer tracer(std::move(scene));
+    engine::trace::Settings settings;
+    settings.width = 640;
+    settings.height = 360;
+    settings.bounces = 6;
+    tracer.render(camera, lighting, settings, 16);
+    tracer.render(camera, lighting, settings, 48);  // 64 samples per pixel in total.
+    return tracer.image();
+}
+```
+
+Each call copies the active light values and adds that many samples per pixel. The tracer resets the film on camera, transport lighting, resolution, seed, grid or bounce changes. `set_scene` rebuilds acceleration structures and discards old samples. `reset` clears just the accumulation. Exposure changes only affect display. Read `stats()` for sample, triangle, node, texture and ray counts and material notes. Invalid inputs raise exceptions. Sampling uses the pixel, seed and absolute sample index, so changing batch size or worker count preserves the sample sequence.
+
+### Light transport and output
+
+- A [bounding volume hierarchy](path/bvh.cpp) per mesh and another over instances keep repeated geometry shared. Traversal preserves the ray parameter through affine transforms. Camera rays use the same perspective, near and far planes as Vulkan. Primary samples use shifted Sobol points by default. `pixel_grid` selects a fixed 1×1, 2×2, 4×4 or 8×8 pixel grid for a matched raster comparison.
+- The [integrator](path/integrator.cpp) evaluates sun, point and spot lights directly. It samples emissive triangles by area and emission strength and sky texels by luminance and solid angle. Multiple importance sampling combines those samples with cosine-weighted diffuse and GGX visible-normal reflection. Russian roulette starts at the third indirect bounce. The finite bounce limit truncates longer paths.
+- For indirect point and spot lighting, the tracer also samples a direction from one local light and connects its first shadow-casting surface to the current camera path. It converts the light sample density to solid angle at the camera path vertex and balances the two estimates with the power heuristic. This reduces noise from tiny bright reflections near fixtures. It adds traversal work. The [fixture test](../../tests/path_transport.cpp) checks the combined energy against numerical integration.
+- The film accumulates in double precision. `image()` returns scene-linear RGB floats, top row first. The beauty image is the sum of `Layer::direct` (visible emission, direct sun, local and mesh lights), `environment` (sky and its first reflection) and `indirect` (two or more surface scattering events). Zero indirect bounces still evaluates direct mesh and sky lighting. `Layer::unoccluded_sky` restores blocked sky samples as a separate diagnostic. `coverage()` returns the fraction of primary rays that hit geometry.
+
+### Scope of the reference
+
+Use a fixed mesh for each instance. Resolve LOD and bake any desired pose before tracing. The tracer rejects custom surface and fullscreen effects. It supports the built-in metallic-roughness model, normal and emission maps, vertex color, alpha masks and stochastic opacity. Unlit color is visible to the camera only. Glass refraction, volumes and live skinning are outside this model. Finest-mip bilinear lookups can differ from GPU filtering. Baked occlusion is omitted because rays evaluate visibility.
+
+The tracer casts local light shadows and lets emissive geometry light other surfaces. Vulkan currently has neither contribution. `Lighting::shadows` controls the sun and `Draw::cast_shadows` applies to sun and punctual shadow rays. Geometry still occludes sky and mesh illumination and participates in subsequent bounces. Keep these differences in mind when interpreting the HDR errors. The reference runs without temporal filtering or denoising.
+
 ## Directional shadows
 
 The default is a single 2048² depth map centered on `Lighting::shadow_center`, initially (0, 2, 0). Setting `Lighting::cascaded_shadows` reuses that allocation for three 1024² tiles. Two camera-relative tiles cover the foreground. The third covers the original world extent at lower resolution. `shadows = false` disables all three.

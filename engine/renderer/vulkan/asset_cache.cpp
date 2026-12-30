@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 #include "assets/cook.h"
+#include "assets/model_scene.h"
 
 namespace gpu {
 namespace {
@@ -19,37 +20,6 @@ uint32_t nextGeneration() {
     return static_cast<uint32_t>(value);
 }
 
-void addBounds(engine::ModelInfo& info, const Mesh& mesh, const engine::Mat4& world) {
-    const auto center = engine::affine::point(world, mesh.center);
-    const auto e      = mesh.extent;
-    const auto extent = [&](int row) {
-        return std::abs(world[row]) * e.x + std::abs(world[row + 4]) * e.y +
-               std::abs(world[row + 8]) * e.z;
-    };
-    const engine::Vec3 half{extent(0), extent(1), extent(2)};
-    const auto lo = center + half * -1.f, hi = center + half;
-    if (!info.triangles) {
-        info.min = lo;
-        info.max = hi;
-    } else {
-        info.min = {std::min(lo.x, info.min.x), std::min(lo.y, info.min.y),
-                    std::min(lo.z, info.min.z)};
-        info.max = {std::max(hi.x, info.max.x), std::max(hi.y, info.max.y),
-                    std::max(hi.z, info.max.z)};
-    }
-    info.triangles += mesh.count / 3;
-}
-engine::Camera cameraAt(const assets::Node& node) {
-    // glTF looks down local -Z. Extract direction after all parent transforms.
-    const auto back  = engine::affine::column(node.world, 2);
-    const auto& lens = node.camera;
-    return {engine::affine::origin(node.world),
-            std::atan2(-back.x, back.z),
-            std::atan2(-back.y, std::hypot(back.x, back.z)),
-            lens.znear,
-            lens.zfar ? lens.zfar : std::max(engine::view_far, lens.znear * 1000.f),
-            1.f / std::tan(lens.yfov * .5f)};
-}
 }  // namespace
 
 AssetCache::AssetCache(Resources& resources, assets::Catalog catalog)
@@ -146,20 +116,114 @@ engine::Texture AssetCache::bind(const assets::TexturePaths& paths,
             }
             pixels = std::move(decoded);
         }
-        if (const auto result = gpu_.upload(pixels); result != VK_SUCCESS) {
-            if (gpu_.rejectedBytes) {
-                const auto& memory = gpu_.textureMemory;
-                error_             = label + ": texture budget exceeded, requires " +
-                         std::to_string(gpu_.rejectedBytes) + " bytes with " +
-                         std::to_string(memory.budget - memory.bytes) + " available";
-                return {};
-            }
-            error_ = label + ": texture upload failed (Vulkan " + std::to_string(result) + ")";
-            return {};
-        }
-        slots[i] = static_cast<uint32_t>(gpu_.resident().images);
+        slots[i] = uploadImage(pixels, label);
+        if (!slots[i]) return {};
         images_.emplace(key, slots[i]);
     }
+    return bindSlots(slots);
+}
+uint32_t AssetCache::uploadImage(const std::shared_ptr<const assets::TextureData>& pixels,
+                                 const std::string& label) {
+    if (const auto result = gpu_.upload(pixels); result != VK_SUCCESS) {
+        if (gpu_.rejectedBytes) {
+            const auto& memory = gpu_.textureMemory;
+            error_             = label + ": texture budget exceeded, requires " +
+                     std::to_string(gpu_.rejectedBytes) + " bytes with " +
+                     std::to_string(memory.budget - memory.bytes) + " available";
+            return {};
+        }
+        error_ = label + ": texture upload failed (Vulkan " + std::to_string(result) + ")";
+        return {};
+    }
+    return static_cast<uint32_t>(gpu_.resident().images);
+}
+
+std::vector<engine::Draw> AssetCache::uploadScene(const engine::StaticScene& scene) {
+    error_.clear();
+    // Scene-local indices are one-based. Only a texture slot may be zero.
+    // Validate references before allocating anything on the device.
+    if (scene.draws.empty() || scene.meshes.size() > UINT32_MAX ||
+        scene.textures.size() > UINT32_MAX) {
+        error_ = "Expected a nonempty prepared scene with 32-bit resource indices";
+        return {};
+    }
+    for (const auto& d : scene.draws) {
+        if (!d.mesh.id || d.mesh.id > scene.meshes.size() || d.mesh.generation || d.lod ||
+            d.material.texture.generation || d.material.texture.id > scene.textures.size()) {
+            error_ = "Expected scene-local handles and a fixed mesh per draw";
+            return {};
+        }
+    }
+    for (const auto& mesh : scene.meshes) {
+        if (mesh.vertices.empty() || mesh.vertices.size() > UINT32_MAX || mesh.indices.empty() ||
+            mesh.indices.size() > UINT32_MAX || mesh.indices.size() % 3 ||
+            std::ranges::any_of(mesh.indices,
+                                [&](uint32_t i) { return i >= mesh.vertices.size(); })) {
+            error_ = "Invalid prepared mesh indices";
+            return {};
+        }
+        for (const auto& v : mesh.vertices) {
+            if (!std::ranges::all_of(v.position, [](float x) { return std::isfinite(x); })) {
+                error_ = "Nonfinite prepared mesh position";
+                return {};
+            }
+        }
+    }
+    const auto start = gpu_.resident();
+    auto result      = scene.draws;
+    std::vector<engine::Mesh> meshes(scene.meshes.size() + 1);
+    std::vector<engine::Texture> textures(scene.textures.size() + 1);
+    // Prepared image indices are local to their original import. Shared
+    // ownership, not an index, determines reuse within a composed snapshot.
+    std::map<const assets::PreparedImage*, uint32_t> uploaded;
+    for (auto& draw : result) {
+        auto& mesh = meshes[draw.mesh.id];
+        if (!mesh.id) mesh = upload(scene.meshes[draw.mesh.id - 1]);
+        if (!mesh.id) {
+            discardAfter(start);
+            return {};
+        }
+        draw.mesh    = mesh;
+        auto& handle = draw.material.texture;
+        auto& tex    = textures[handle.id];
+        if (!tex.id) {
+            ImageSlots slots{};
+            if (handle.id) {
+                const auto& maps = scene.textures[handle.id - 1];
+                for (size_t i = 0; i < maps.size(); ++i) {
+                    const auto& image = maps[i];
+                    if (!image) continue;
+                    if (image->texture.use != assets::texture_use(i) || !image->texture.valid()) {
+                        error_ = "Invalid prepared image for " + std::string(assets::map_names[i]);
+                        discardAfter(start);
+                        return {};
+                    }
+                    auto& id = uploaded[image.get()];
+                    if (!id) {
+                        const std::shared_ptr<const assets::TextureData> pixels(image,
+                                                                                &image->texture);
+                        id = uploadImage(pixels, assets::map_names[i]);
+                        if (!id) {
+                            discardAfter(start);
+                            return {};
+                        }
+                    }
+                    slots[i] = id;
+                }
+            }
+            tex = bindSlots(slots);
+            if (!tex.id) {
+                discardAfter(start);
+                return {};
+            }
+        }
+        handle      = tex;
+        draw.motion = {};
+    }
+    return result;
+}
+
+engine::Texture AssetCache::bindSlots(const ImageSlots& slots) {
     if (auto it = textures_.find(slots); it != textures_.end()) return it->second;
     if (const auto result = gpu_.bindTexture(slots); result != VK_SUCCESS) {
         error_ = "cannot bind material, check texture set capacity (Vulkan " +
@@ -220,10 +284,9 @@ std::vector<engine::Draw> AssetCache::loadModel(const char* path, engine::ModelI
     std::vector<engine::Draw> unique;
     unique.reserve(parts.size());
     for (const auto& part : parts) {
-        engine::Draw draw{};
-        draw.mesh       = merged != meshes_.end() ? merged->second : upload(part.geometry);
-        auto& mat       = draw.material;
-        mat.material_id = engine::MaterialId::create();
+        auto draw = assets::surface(part);
+        draw.mesh = merged != meshes_.end() ? merged->second : upload(part.geometry);
+        auto& mat = draw.material;
         if (draw.mesh.id) mat.texture = bind(part.maps, part.embedded, file->id, part.prepared);
         if (!mat.texture.id) {
             error_ = file->id + ", primitive " + std::to_string(unique.size()) +
@@ -232,43 +295,16 @@ std::vector<engine::Draw> AssetCache::loadModel(const char* path, engine::ModelI
             discardAfter(start);
             return {};
         }
-        mat.tint               = {part.base[0], part.base[1], part.base[2]};
-        mat.emissive           = {part.emissive[0], part.emissive[1], part.emissive[2]};
-        mat.unlit              = part.unlit;
-        mat.alpha              = part.alpha;
-        draw.cast_shadows      = part.alpha.mode != engine::AlphaMode::blend;
-        mat.vertex_colors      = true;
-        mat.metallic           = part.metallic;
-        mat.roughness          = part.roughness;
-        mat.normal_scale       = part.normalScale;
-        mat.occlusion_strength = part.occlusionStrength;
         unique.push_back(draw);
     }
     CachedModel model;
     auto& draws = model.draws;
     for (const auto& node : parts.nodes) {
-        if (node.camera.yfov) model.info.views.push_back({node.name, cameraAt(node)});
-        const auto& light = node.light;
-        if (light.intensity != engine::Vec3{}) {
-            if (light.type == assets::Light::Type::point)
-                model.info.points.push_back(
-                    {engine::affine::origin(node.world), light.intensity, light.range});
-            if (light.type == assets::Light::Type::spot) {
-                const auto d = engine::affine::column(node.world, 2);
-                model.info.spots.push_back({engine::affine::origin(node.world), light.intensity,
-                                            light.range, d * (-1.f / std::hypot(d.x, d.y, d.z)),
-                                            light.inner, light.outer});
-            }
-            if (light.type == assets::Light::Type::directional) {
-                // The shader wants the direction *to* the light. glTF emits along -Z.
-                const auto d = engine::affine::column(node.world, 2);
-                model.info.directionals.push_back(
-                    {d * (1.f / std::hypot(d.x, d.y, d.z)), light.intensity});
-            }
-        }
+        assets::include_node(model.info, node);
         for (uint32_t j = 0; j < node.count; ++j) {
-            auto& draw = draws.emplace_back(unique[node.first + j]);
-            addBounds(model.info, gpu_.mesh(draw.mesh), node.world);
+            auto& draw       = draws.emplace_back(unique[node.first + j]);
+            const auto& mesh = gpu_.mesh(draw.mesh);
+            assets::include_geometry(model.info, mesh.center, mesh.extent, mesh.count, node.world);
             if (node.world != engine::affine::identity) draw.world_matrix = node.world;
         }
     }

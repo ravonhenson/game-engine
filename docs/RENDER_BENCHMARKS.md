@@ -11,7 +11,7 @@ Run these from the repository root in PowerShell. The three scenes and six mater
 
 Right-drag to look around, use WASD to move and Q/E to go down or up. Hold Shift for speed. C cycles the asset's cameras, R resets the current view, L compares clustered and all-lights shading, T switches between spatial and temporal AA, V cycles the [temporal diagnostics](#temporal-rendering-measurements) and Esc exits. Sponza has six cameras. The Bistro scenes each have one.
 
-See [GPU-driven geometry measurements](#gpu-driven-geometry-measurements) for camera and shadow comparisons against the unculled renderer.
+See [reference path tracing measurements](#reference-path-tracing-measurements) for a fixed-camera HDR lighting comparison. See [GPU-driven geometry measurements](#gpu-driven-geometry-measurements) for camera and shadow comparisons against the unculled renderer.
 
 ## Compare builds
 
@@ -37,6 +37,110 @@ Each timing run also reports CPU preparation and command recording for the same 
 - `--no-shadow-culling` restores all eligible caster draws to every tile, preserving lighting, filtering and shadow resolution. `--no-shadows` disables shadow rendering and sampling.
 - `--profile-shadows` implies `--benchmark`. It adds GPU timestamps before the first tile and after each tile, and reports the submitted geometry, including the alpha-masked subset. The total comes from the outermost timestamps on each frame. It excludes shadow lookups in the main lighting pass. The per-tile readings are intervals between completion markers, so GPU overlap can affect attribution. Use ordinary `--benchmark` for whole-frame comparisons.
 - `--profile-graph` implies `--benchmark`. It reports the first upload, timing before the first pass, per-pass GPU and CPU times, generated barrier counts, removed passes, resource lifetimes and physical attachment memory. Choose one of the two detailed profiling modes per run.
+
+## Reference path tracing measurements
+
+The [CPU path tracer](../engine/renderer/README.md#reference-path-tracer) and [Vulkan comparison](../tools/path_compare.h) use the same fixed scene. Start with the built-in point-light room. This runs without downloading any models.
+
+```powershell
+.\build\win\path_trace.exe bounce --size 256x256 --samples 128 --bounces 6 --grid 2 --compare --checkpoints
+```
+
+The program prints a new directory under `build/benchmarks/path/`. Open `reference.png`, `vulkan.png` and `indirect.png` there. To generate an interactive review from a fresh run, use the following commands.
+
+```powershell
+$run = "build/benchmarks/path/room-$(Get-Date -Format yyyyMMdd-HHmmss)"
+.\build\win\path_trace.exe bounce --size 256x256 --samples 128 --bounces 6 --grid 2 --compare --checkpoints --output $run
+python -B tools/path_review.py $run --hdr --output "$run/review.html"
+Start-Process "$run/review.html"
+```
+
+[The viewer](../tools/path_review.py) runs locally. Drag the divider, swap sides, change the sample checkpoint or inspect a pixel. `--hdr` embeds the floating-point RGB images so exposure can change on both sides together. For the darker Sponza areas try +3 EV. The numbers stay scene-linear. Omit `--hdr` for a smaller report with the same luminance meter. Keep the HTML and run folders in their relative positions. Choose new paths for both the output folder and the HTML file.
+
+### Reading a comparison
+
+- `room` uses a rectangular emissive ceiling panel. `bounce` uses a point light. Both use red and green walls, two blocks, a metal sphere, a ceramic sphere and a black environment. A [benchmark scene](#get-or-rebuild-the-assets), a cooked `.emodel` or a source glTF/GLB can replace the room. Source decoding and PNG previews use the native image library on Windows and macOS. The headless library also works with cooked assets and PFM output alone.
+- The offline default jitters camera samples. `--compare` selects the pixel center unless `--grid N` is supplied. For N in 1, 2, 4 or 8, Vulkan draws at N times the width and height. Both paths average the same N×N subpixel centers before tone mapping. Finish on a multiple of N² samples per pixel (spp). Early checkpoints may cover only part of the grid. Spatial and temporal AA are disabled for the raster capture. The drawable must fit the desktop. On the test display, 1536×864 fit and a 2048×1152 request was resized to 2048×1061 and rejected.
+- Each run saves `run.txt` with the command, camera, scene counts, timings and material notes, plus cumulative `progress.csv`. `reference.pfm` is the sum of `direct`, `environment` and `indirect`. The PFM files contain 32-bit RGB before exposure with the bottom row first. PNG previews use the same exposure and display curve on both sides. No denoiser runs. `--checkpoints` saves progressive estimates at 1, 4, 16, 64 and subsequent powers of four below the final sample count.
+- Vulkan ambient is `vulkan` minus `vulkan-direct`, a second capture with environment lighting disabled. Traced ambient is visible sky plus indirect light. The `unoccluded-sky` control restores blocked first-reflection sky samples and excludes surface bounces. Compare it against Vulkan ambient to distinguish approximate environment shading from missing visibility. The `error` and `ambient-error` images show absolute differences for the entire frame. `comparison.csv` records linear RGB errors and mean luminance over the common fully covered pixels in `comparison-mask`. Transparent layers over an opaque background can still contribute.
+- The tracer uses bilinear finest-mip textures, stochastic opacity and ray visibility. It omits baked occlusion. Both paths share the engine's analytic sky or its reduced HDR panorama with solar peaks limited to 16 before filtering. The tracer includes local light shadows and mesh light transport. Vulkan uses filtered directional shadow maps, unshadowed local lights and approximate image-based lighting. A direct-light discrepancy can include any of these differences.
+
+### Reproduce the high-sample runs
+
+Use a Windows Release build and the [local benchmark data](#get-or-rebuild-the-assets). All comparisons use view 1, exposure 1 and the ordinary benchmark lights. The controlled rooms each have a second run with a different seed.
+
+```powershell
+$root = "build/benchmarks/path/study-$(Get-Date -Format yyyyMMdd-HHmmss)"
+$tracer = ".\build\win\path_trace.exe"
+$common = @("--threads", "12", "--compare", "--checkpoints")
+foreach ($name in "room","bounce") {
+    & $tracer $name --size 352x352 --grid 1 --samples 2048 --seed 156 --batch 128 --bounces 8 @common --output "$root/$name"
+    & $tracer $name --size 352x352 --grid 1 --samples 256 --seed 1 --batch 32 --bounces 8 @common --output "$root/$name-check"
+}
+foreach ($name in "bistro","sponza","interior") {
+    & $tracer $name --size 384x216 --grid 4 --samples 512 --seed 156 --batch 16 --bounces 6 @common --output "$root/$name"
+}
+& $tracer helmet --size 384x288 --grid 2 --samples 256 --seed 156 --batch 32 --bounces 6 @common --output "$root/helmet"
+python -B tools/path_review.py "$root/bistro" "$root/sponza" "$root/interior" "$root/bounce" "$root/room" "$root/helmet" --hdr `
+    --independent "$root/room" "$root/room-check" --independent "$root/bounce" "$root/bounce-check" `
+    --output "$root/review.html"
+Start-Process "$root/review.html"
+```
+
+### Independent light transport checks
+
+[Transport tests](../tests/path_transport.cpp) compare numerical estimates against integrals independent of the sampler. A white conductor at roughness one under unit sky converged to 0.306691 at 65,536 spp, versus 1 − ln(2) = 0.306853. A rectangular emitter gave 0.742528 versus area quadrature 0.742536. Oblique GGX plus diffuse gave red 0.656636 versus solid-angle quadrature 0.656583. In the fixture test a light sits 0.02 units from a reflective panel. The point light gave 0.0383185 versus 0.0383711 from quadrature. The spot gave 0.0218369 versus 0.0218400.
+
+The following values are full-frame RGB root mean square errors in scene-linear units. Each row uses seed 1 at 352×352 and compares against an independent 2,048 spp image with seed 156. Both runs use eight indirect bounces. The `--independent REFERENCE PROBE` pairs above reproduce these measurements in the **Convergence** tab. For each probe, keep the scene, camera, exposure, grid and bounce limit fixed. Use fewer samples and a different seed. Without that option the tab reports change within one run and the early images share samples with the final image.
+
+| Room | 1 spp | 4 spp | 16 spp | 64 spp | 256 spp |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Area light | 0.33079 | 0.19197 | 0.08737 | 0.03498 | 0.01695 |
+| Point light | 0.35171 | 0.19709 | 0.10874 | 0.04728 | 0.02472 |
+
+The high-sample images still contain sampling noise and omit paths beyond the depth limit. [Geometry](../tests/path_geometry.cpp), [material](../tests/path_material.cpp), [snapshot upload](../tests/path_upload.cpp) and [export](../tests/path_tool.py) tests cover traversal, alpha edge ownership, texture decoding, identity, upload rollback and sample continuity across worker and batch changes. Run `ctest --test-dir build/win -R "^path_" --output-on-failure` to include the Vulkan comparison.
+
+### Windows results
+
+The Release working tree based on `29735c6` used MSVC 19.44, an AMD Ryzen 7 3700X (8 cores, 16 threads), an RTX 4070 SUPER and NVIDIA driver 596.49. Vulkan validation and synchronization checks were enabled. The tracer used 12 CPU workers. These are individual offline runs without warmup. During this stage the tracer stopped reading unused emission textures and gained the local light connections described below. The area room, Bistro exterior, Sponza and FlightHelmet timings precede these changes. Repeat captures of their HDR checkpoints and Vulkan images matched byte for byte after the texture change. Load includes source or cooked import. Build includes texture preparation, light distributions and acceleration structures. Trace time sums the rendering batches and excludes Vulkan captures and file writes. Rays include path, light and visibility rays. Some builds and tests ran concurrently, so treat timings as a cost estimate.
+
+| View 1 | Placed triangles | spp | Load s | Build s | Trace s | Million rays |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Area room | 7,972 | 2048 | 0.0004 | 0.0045 | 104.19 | 1288.57 |
+| Point room | 7,970 | 2048 | 0.0004 | 0.0044 | 162.00 | 2243.53 |
+| Bistro | 2,829,207 | 512 | 1.60 | 8.98 | 211.24 | 304.21 |
+| Sponza | 3,746,988 | 512 | 4.51 | 6.82 | 134.89 | 308.95 |
+| Interior | 1,043,075 | 512 | 0.56 | 3.97 | 342.75 | 813.55 |
+| FlightHelmet | 94,722 | 256 | 1.62 | 0.17 | 2.98 | 38.94 |
+
+Mean scene-linear luminance over the shared foreground follows. Direct, visible sky and bounce are traced components. Open sky is a diagnostic and is never added to the reference.
+
+| View 1 | Pixels | Vulkan | Reference | Direct | Visible sky | Bounce | Open sky | Vulkan ambient |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Area room | 108,900 | 0.22512 | 0.40294 | 0.32577 | 0 | 0.07716 | 0 | 0 |
+| Point room | 108,900 | 0.27374 | 0.44239 | 0.26545 | 0 | 0.17694 | 0 | 0 |
+| Bistro | 82,937 | 0.07929 | 0.02606 | 0.00871 | 0.00653 | 0.01082 | 0.06914 | 0.07008 |
+| Sponza | 82,919 | 0.06384 | 0.01056 | 0.00614 | 0.00219 | 0.00223 | 0.05848 | 0.05795 |
+| Interior | 82,944 | 0.07793 | 0.07322 | 0.06036 | 0.00035 | 0.01251 | 0.01086 | 0.01024 |
+| FlightHelmet | 13,981 | 0.10087 | 0.09455 | 0.04656 | 0.04479 | 0.00321 | 0.05771 | 0.04858 |
+
+The following linear RGB errors use the same foreground mask. The last two columns compare Vulkan ambient to the indicated reference layer.
+
+| RGB RMSE | Full | Direct | Visible sky + bounce | Open sky |
+| --- | ---: | ---: | ---: | ---: |
+| Area room | 0.39433 | 0.35832 | 0.09274 | 0 |
+| Point room | 0.23228 | 0.03941 | 0.23239 | 0 |
+| Bistro | 0.06367 | 0.00741 | 0.06298 | 0.00849 |
+| Sponza | 0.06024 | 0.00503 | 0.06017 | 0.00754 |
+| Interior | 0.05552 | 0.02622 | 0.05881 | 0.00198 |
+| FlightHelmet | 0.06064 | 0.05699 | 0.02314 | 0.02357 |
+
+- **Bistro and Sponza** — In both views Vulkan ambient is close to the mean for unobstructed sky. Geometry blocks 90.5% and 96.2% of the first sky reflection, respectively, by mean luminance. Even after adding bounced light, the traced ambient means are 0.01735 and 0.00443. This points to missing sky visibility in sheltered areas. A uniform exposure reduction would also darken correctly lit surfaces.
+- **Point room** — With the sky off, interreflection contributes 40.0% of the traced mean. The smaller direct error includes local shadow differences. In the **area room**, Vulkan sees the panel but its light does not reach the other surfaces.
+- **Interior** — The four imported point lights produce strong reflections off nearby fixtures. The brightest sampled spot on a lamp was about 0.018 scene units from a source in a 250,000-path diagnostic. In two 512 spp renders, adding connections from the lights changed the full-frame RGB RMSE between 256 and 512 spp from 0.05319 to 0.00571. The indirect means were 0.01240 and 0.01251. These are within-run changes with shared samples. Tracing rose from 261.11 s to 342.75 s in these runs. The tracer uses no path contribution clamp or denoiser. Residual noise is visible in the darkest areas.
+- **FlightHelmet** — The sky plus bounce mean is close to Vulkan ambient. The remaining error includes sharp highlights, normal-map filtering and the different treatment of baked occlusion. A small mean difference can hide localized errors.
+
+The [renderer guide](../engine/renderer/README.md#scope-of-the-reference) lists the static-scene constraints. The offline tracer and comparison leave real-time lighting behavior unchanged.
 
 ## GPU-driven geometry measurements
 

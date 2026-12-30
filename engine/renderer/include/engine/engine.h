@@ -7,33 +7,16 @@
 
 #include "engine/camera.h"
 #include "engine/input.h"
+#include "engine/model_info.h"
 #include "engine/profile.h"
 #include "engine/render_graph.h"
 #include "engine/scene.h"
 
 namespace engine {
+struct StaticScene;
 struct SurfaceVertex {
     Vec3 position, normal;
     float u{}, v{};
-};
-
-// Metadata from the same active scene as the draw list. Bounds include
-// node transforms, and the triangle count includes repeated instances.
-struct ModelInfo {
-    struct View {
-        std::string name;
-        Camera camera;
-    };
-    struct Directional {
-        Vec3 direction, radiance;
-        LightId light_id{};
-    };
-    std::vector<View> views;
-    std::vector<PointLight> points;
-    std::vector<Directional> directionals;
-    Vec3 min{}, max{};
-    uint64_t triangles{};
-    std::vector<SpotLight> spots;
 };
 
 // Optional synchronous readback before tone mapping, anti-aliasing or UI.
@@ -94,6 +77,9 @@ public:
     // One draw per active scene node and primitive. Non-identity node transforms
     // are in Draw::world_matrix. Compose a parent with draw.matrix() to place a model.
     [[nodiscard]] std::vector<Draw> load_model(const char* path, ModelInfo* info = nullptr);
+    // Upload one fixed snapshot of scene-local geometry and prepared images.
+    // Repeated placements share uploads. The environment still comes from open().
+    [[nodiscard]] std::vector<Draw> upload_scene(const StaticScene& scene);
     [[nodiscard]] Mesh load_mesh(const char* path);
     // Cleared by the next load. Includes file, stage and failing part when known.
     [[nodiscard]] std::string asset_error() const;

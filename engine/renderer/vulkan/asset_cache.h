@@ -21,6 +21,7 @@ public:
     engine::Texture loadTexture(const char* path);
     engine::Texture whiteTexture() { return bind({}); }
     std::vector<engine::Draw> loadModel(const char* path, engine::ModelInfo* info = nullptr);
+    std::vector<engine::Draw> uploadScene(const engine::StaticScene& scene);
     bool release();
     const std::string& error() const { return error_; }
     bool owns(engine::Mesh mesh, engine::Texture texture) const {
@@ -54,6 +55,9 @@ private:
     engine::Texture bind(const assets::TexturePaths& paths,
                          const assets::EmbeddedMaps& embedded = {}, const std::string& model = {},
                          const assets::PreparedMaps& prepared = {});
+    engine::Texture bindSlots(const ImageSlots& slots);
+    uint32_t uploadImage(const std::shared_ptr<const assets::TextureData>& pixels,
+                         const std::string& label);
     bool discardAfter(engine::profile::ResidentAssets keep);
 };
 }  // namespace gpu

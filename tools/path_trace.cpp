@@ -1,0 +1,315 @@
+// Fixed-view offline reference renderer. Only --compare opens a Vulkan window.
+#include <bit>
+#include <charconv>
+#include <chrono>
+#include <optional>
+#include <sstream>
+#include <string_view>
+
+#include "assets/cooked.h"
+#ifdef PATH_ASSET_IO
+#include "assets/cook.h"
+#endif
+#include "bench_scene.h"
+#include "path_compare.h"
+#include "path_output.h"
+#include "path_scenes.h"
+
+namespace {
+using namespace engine;
+using namespace engine::trace;
+using namespace reference;
+using Clock = std::chrono::steady_clock;
+double seconds(Clock::time_point t) {
+    return std::chrono::duration<double>(Clock::now() - t).count();
+}
+constexpr auto usage =
+    "Usage: path_trace room|bounce|bistro|sponza|interior|helmet|FILE "
+    "[--size 320x180] [--view 1] [--samples 64] [--bounces 4] [--batch 16] [--seed 1] "
+    "[--threads N] [--grid 1|2|4|8] [--exposure 1] [--studio] [--compare] [--no-validation] "
+    "[--checkpoints] [--output NEW_DIR]";
+uint32_t number(std::string_view str, uint32_t min = 1, uint32_t max = UINT32_MAX) {
+    uint32_t n{};
+    const auto end    = str.data() + str.size();
+    const auto parsed = std::from_chars(str.data(), end, n);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || n < min || n > max)
+        throw std::invalid_argument("Invalid number or out of range: " + std::string(str));
+    return n;
+}
+struct Options {
+    std::string scene;
+    Settings settings;
+    unsigned workers = 0, samples = 64, batch = 16, view = 1;
+    bool studio = false, compare = false, checkpoints = false, validation = true;
+    float exposure = 1;
+    fs::path output;
+    Options(int argc, char** argv) {
+        if (argc < 2) throw std::invalid_argument(usage);
+        scene = argv[1];
+        if (scene == "room" || scene == "bounce") settings.width = settings.height = 256;
+        for (int i = 2; i < argc; ++i) {
+            const std::string_view flag = argv[i];
+            if (flag == "--studio")
+                studio = true;
+            else if (flag == "--compare")
+                compare = true;
+            else if (flag == "--no-validation")
+                validation = false;
+            else if (flag == "--checkpoints")
+                checkpoints = true;
+            else if (++i == argc)
+                throw std::invalid_argument(usage);
+            else if (flag == "--grid") {
+                settings.pixel_grid = number(argv[i], 1, 8);
+                if (!std::has_single_bit(settings.pixel_grid))
+                    throw std::invalid_argument("Choose a 1, 2, 4 or 8 sample grid");
+            } else if (flag == "--output") {
+                output = argv[i];
+                if (output.empty() || fs::exists(output))
+                    throw std::invalid_argument("Choose a new --output directory");
+            } else if (flag == "--size") {
+                std::string_view size = argv[i];
+                const auto sep        = size.find('x');
+                if (sep == size.npos) throw std::invalid_argument("Expected --size WIDTHxHEIGHT");
+                settings.width  = number(size.substr(0, sep), 1, 8192);
+                settings.height = number(size.substr(sep + 1), 1, 8192);
+            } else if (flag == "--samples")
+                samples = number(argv[i]);
+            else if (flag == "--batch")
+                batch = number(argv[i]);
+            else if (flag == "--view")
+                view = number(argv[i]);
+            else if (flag == "--seed")
+                settings.seed = number(argv[i], 0);
+            else if (flag == "--bounces")
+                settings.bounces = number(argv[i], 0, 64);
+            else if (flag == "--threads")
+                workers = number(argv[i], 1, 256);
+            else if (flag == "--exposure") {
+                std::string_view s = argv[i];
+                const auto end     = s.data() + s.size();
+                const auto result  = std::from_chars(s.data(), end, exposure);
+                if (result.ec != std::errc{} || result.ptr != end ||
+                    !(exposure > 0 && std::isfinite(exposure)))
+                    throw std::invalid_argument("Expected positive finite exposure");
+            } else
+                throw std::invalid_argument(usage);
+        }
+        if (studio && (scene == "room" || scene == "bounce"))
+            throw std::invalid_argument("--studio only applies to imported scenes");
+        if (!compare && !validation)
+            throw std::invalid_argument("--no-validation requires --compare");
+#ifndef PATH_VULKAN
+        if (compare) throw std::invalid_argument("--compare requires a graphics build");
+#endif
+        if (compare && !settings.pixel_grid) settings.pixel_grid = 1;
+        const auto grid = settings.pixel_grid;
+        if (grid && samples % (grid * grid))
+            throw std::invalid_argument("Sample count must cover complete subpixel grids");
+        if (compare && std::max(settings.width, settings.height) * grid > 8192)
+            throw std::invalid_argument("Vulkan comparison exceeds 8192 pixels on one axis");
+    }
+    fs::path directory() const {
+        if (!output.empty()) {
+            if (!fs::create_directories(output))
+                throw std::runtime_error("Output directory already exists");
+            return output;
+        }
+        const fs::path root = "build/benchmarks/path";
+        fs::create_directories(root);
+        for (unsigned i = 1; i < 100000; ++i) {
+            const auto next = root / ("run-" + std::to_string(i));
+            if (fs::create_directory(next)) return next;
+        }
+        throw std::runtime_error("Choose an explicit --output path");
+    }
+};
+
+Scene load(const Options& o, ModelInfo& info, Lighting& light, const char*& sky) {
+    if (o.scene == "room" || o.scene == "bounce") return room(o.scene == "room", info, light);
+    const auto file = bench::modelPath(o.scene).string();
+    sky             = bench::panoramaPath(o.scene, o.studio);
+    assets::Model model;
+    std::string error;
+#ifdef PATH_ASSET_IO
+    assets::Catalog catalog;
+    const auto source = catalog.resolve(file);
+    if (!source)
+        throw std::runtime_error("Missing scene " + file + ". See docs/RENDER_BENCHMARKS.md");
+    if (!assets::prepare_model(*source, catalog, false, model, error))
+        throw std::runtime_error(error);
+#else
+    if (!assets::read_cooked(file, model, error))
+        throw std::runtime_error("Expected a cooked .emodel file: " + error);
+#endif
+    auto scene = Scene::from_model(std::move(model), info);
+    const auto radius =
+        bench::fit(info, float(o.settings.width) / o.settings.height, o.scene == "spheres");
+    bench::lightScene(light, info, radius, o.scene, o.studio);
+    if (sky && !assets::load_panorama(sky, scene.panorama, error)) throw std::runtime_error(error);
+    return scene;
+}
+
+void compareImages(const fs::path& root, const Capture& rt, const PathTracer& tracer,
+                   const Lighting& light, const Image& beauty, const Image& direct,
+                   const Image& indirect) {
+    Error full, lamps, ambient, open;
+    const auto unoccluded = tracer.image(Layer::unoccluded_sky);
+    const auto coverage   = tracer.coverage();
+    const auto refAmbient = difference(beauty, direct, false);
+    const auto rtAmbient  = difference(rt.lit, rt.direct, false);
+    double bounced        = 0;
+    auto visible          = coverage;
+    for (size_t i = 0; i < visible.size(); ++i) {
+        visible[i] = coverage[i] == 1 && rt.coverage[i] > .999f ? 1.f : 0.f;
+        if (!visible[i]) continue;
+        full.add(beauty.pixels[i], rt.lit.pixels[i]);
+        lamps.add(direct.pixels[i], rt.direct.pixels[i]);
+        ambient.add(refAmbient.pixels[i], rtAmbient.pixels[i]);
+        open.add(unoccluded.pixels[i], rtAmbient.pixels[i]);
+        bounced += luminance(indirect.pixels[i]);
+    }
+    save(root / "unoccluded-sky", unoccluded, light.exposure);
+    save(root / "vulkan", rt.lit, light.exposure);
+    save(root / "vulkan-direct", rt.direct, light.exposure);
+    save(root / "vulkan-ambient", rtAmbient, light.exposure);
+    save(root / "traced-ambient", refAmbient, light.exposure);
+    save(root / "error", difference(beauty, rt.lit, true), light.exposure);
+    save(root / "ambient-error", difference(refAmbient, rtAmbient, true), light.exposure);
+    Image mask{beauty.width, beauty.height, {}};
+    for (float v : visible)
+        mask.pixels.push_back({v, v, v});
+    save(root / "comparison-mask", mask, 1);
+    std::ostringstream report;
+    report << std::setprecision(9)
+           << "layer,opaque_pixels,rmse_rgb,mae_rgb,max_abs,reference_luminance,vulkan_luminance\n";
+    full.write(report, "beauty");
+    lamps.write(report, "direct");
+    ambient.write(report, "sky_and_bounce");
+    open.write(report, "unoccluded_sky");
+    std::ofstream metrics;
+    metrics.exceptions(std::ios::failbit | std::ios::badbit);
+    metrics.open(root / "comparison.csv");
+    metrics << report.str();
+    metrics.close();
+    std::cout << report.str() << "Traced indirect mean on common opaque pixels "
+              << bounced / full.count << "\n";
+}
+
+int run(const Options& o) {
+    const auto start = Clock::now();
+    ModelInfo info;
+    Lighting lighting;
+    const char* panorama = nullptr;
+    auto scene           = load(o, info, lighting, panorama);
+    lighting.exposure    = o.exposure;
+    if (o.view > info.views.size()) throw std::invalid_argument("View out of range");
+    const auto& camera = info.views[o.view - 1].camera;
+    const auto& s      = o.settings;
+    std::cout << "Scene " << o.scene << "   view " << o.view << "   " << s.width << "x" << s.height
+              << "   samples " << o.samples << "   bounces " << s.bounces << "   seed " << s.seed
+              << (s.pixel_grid ? "   grid " + std::to_string(s.pixel_grid) + "x" +
+                                     std::to_string(s.pixel_grid)
+                               : "   jittered")
+              << "\n"
+              << std::flush;
+    const auto loaded = seconds(start);
+    std::optional<Capture> gpu;
+#ifdef PATH_VULKAN
+    if (o.compare) gpu = raster(scene, panorama, camera, lighting, s, o.validation);
+#endif
+    const auto build = Clock::now();
+    PathTracer tracer(std::move(scene), o.workers);
+    const auto built  = seconds(build);
+    const auto& stats = tracer.stats();
+    const auto root   = o.directory();
+    std::ofstream log;
+    log.exceptions(std::ios::failbit | std::ios::badbit);
+    log.open(root / "run.txt");
+    auto report = [&](const auto& message) {
+        std::cout << message << std::endl;
+        log << message << std::endl;
+    };
+    report("Output " + root.string());
+    std::ostringstream command;
+    command << std::setprecision(9) << "path_trace " << std::quoted(o.scene) << " --view " << o.view
+            << " --size " << s.width << "x" << s.height << " --samples " << o.samples
+            << " --bounces " << s.bounces << " --batch " << o.batch << " --seed " << s.seed
+            << " --exposure " << lighting.exposure;
+    if (o.workers) command << " --threads " << o.workers;
+    if (o.studio) command << " --studio";
+    if (o.compare) command << " --compare";
+    if (s.pixel_grid) command << " --grid " << s.pixel_grid;
+    if (!o.validation) command << " --no-validation";
+    if (o.checkpoints) command << " --checkpoints";
+    log << command.str() << "\n";
+    log << "Camera " << camera.position.x << " " << camera.position.y << " " << camera.position.z
+        << " yaw " << camera.yaw << " pitch " << camera.pitch << " focal " << camera.focal_length
+        << "\n";
+    report(std::to_string(stats.triangles) + " triangles   " +
+           std::to_string(stats.unique_triangles) + " unique   " + std::to_string(stats.instances) +
+           " instances   " + std::to_string(stats.nodes) + " BVH nodes");
+    report(std::to_string(stats.light_triangles) + " light triangles   " +
+           std::to_string(stats.textures) + " textures   " + std::to_string(stats.texture_bytes) +
+           " texture bytes   " + std::to_string(stats.skipped_degenerate) +
+           " degenerate triangles skipped");
+    report("Load " + std::to_string(loaded) + " s   build " + std::to_string(built) + " s");
+    for (const auto& note : stats.notes)
+        report("Note: " + note);
+    if (!lighting.points.empty() || !lighting.spots.empty())
+        report("Note: the tracer checks local light shadows. Vulkan local lights are unshadowed.");
+    if (stats.light_triangles)
+        report("Note: emissive triangles illuminate other surfaces only in the traced image.");
+    if (gpu)
+        report(
+            "Comparison uses opaque pixels shared by both renderers. Vulkan ambient is full minus "
+            "environment disabled.");
+    std::ofstream progress;
+    progress.exceptions(std::ios::failbit | std::ios::badbit);
+    progress.open(root / "progress.csv");
+    progress << "spp,trace_seconds,rays,shadow_rays\n";
+    double elapsed     = 0;
+    uint64_t milestone = 1;
+    while (stats.samples < o.samples) {
+        uint32_t count = std::min(o.batch, o.samples - stats.samples);
+        if (o.checkpoints) count = uint32_t(std::min<uint64_t>(count, milestone - stats.samples));
+        const auto batch = Clock::now();
+        tracer.render(camera, lighting, s, count);
+        elapsed += seconds(batch);
+        progress << stats.samples << ',' << elapsed << ',' << stats.rays << ',' << stats.shadow_rays
+                 << std::endl;
+        report(std::to_string(stats.samples) + " spp   " + std::to_string(elapsed) + " s   " +
+               std::to_string((stats.rays + stats.shadow_rays) / elapsed / 1.e6) +
+               " million rays/s");
+        if (o.checkpoints && stats.samples == milestone) {
+            if (stats.samples < o.samples)
+                save(root / ("sample-" + std::to_string(stats.samples)), tracer.image(),
+                     lighting.exposure);
+            milestone *= 4;
+        }
+    }
+    const auto beauty = tracer.image(), direct = tracer.image(Layer::direct),
+               indirect = tracer.image(Layer::indirect);
+    save(root / "reference", beauty, lighting.exposure);
+    save(root / "direct", direct, lighting.exposure);
+    save(root / "environment", tracer.image(Layer::environment), lighting.exposure);
+    save(root / "indirect", indirect, lighting.exposure);
+    report("Mean linear luminance " + std::to_string(mean(beauty)) + "   indirect " +
+           std::to_string(mean(indirect)));
+    if (gpu) compareImages(root, *gpu, tracer, lighting, beauty, direct, indirect);
+    report("Completed in " + std::to_string(seconds(start)) + " s");
+    return 0;
+}
+}  // namespace
+int main(int argc, char** argv) {
+    try {
+        if (argc == 2 && std::string_view(argv[1]) == "--help") {
+            std::cout << usage << "\n";
+            return 0;
+        }
+        return run(Options(argc, argv));
+    } catch (const std::exception& e) {
+        std::cerr << "path_trace: " << e.what() << "\n";
+        return 1;
+    }
+}

@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reference lighting · Renderer</title>
+<style>
+:root{color-scheme:dark;--paper:#101315;--panel:#191e22;--text:#f4f5f6;--muted:#acb7be;--edge:#333b41;--gold:#ffca7a;--ice:#9bcde5}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--text);font:15px/1.5 "Segoe UI",sans-serif}
+main{width:min(94%,1480px);margin:auto;padding:26px 0}
+header,.line,.switch,.footer,.strip{display:flex;gap:12px;justify-content:space-between;align-items:center;flex-wrap:wrap}
+header{border-bottom:1px solid var(--edge);padding-bottom:18px}
+h1,h2,h3,p{margin:0}
+h1{font-size:clamp(29px,3.4vw,46px);letter-spacing:-.045em;line-height:1.16;font-weight:600}
+h2{font-size:21px;font-weight:600}
+h3{font-size:14px;font-weight:600}
+strong{font-weight:600}
+small,.sub,.footer,details{color:var(--muted);font-size:13px}
+.eyebrow{font-size:11px;letter-spacing:.2em;font-weight:650;color:var(--gold);text-transform:uppercase;margin-bottom:5px}
+button,select{border-radius:6px;border:1px solid var(--edge);font:inherit;color:var(--muted);background:var(--panel);font-size:14px;padding:8px 13px;cursor:pointer}
+button:hover,select:hover{color:white;background:#2a3239}
+button[aria-pressed=true]{background:var(--gold);color:#35220f;border-color:var(--gold);font-weight:600}
+:focus-visible{outline:2px solid var(--gold);outline-offset:3px}
+#scenes{justify-content:flex-start;gap:7px}
+#scenes button{border-radius:25px}
+#scenes button[aria-pressed=true]{background:var(--text);color:var(--paper);border-color:var(--text)}
+.strip{margin:19px 0}
+#tabs{gap:5px;justify-content:flex-start}
+#tabs button{font-size:13px;padding:7px 11px}
+button[hidden],[hidden]{display:none!important}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) clamp(350px,29%,445px);gap:22px;align-items:start}
+.figure{border:1px solid var(--edge);border-radius:12px;overflow:hidden;background:#0a0c0f}
+.frame{--split:50%;position:relative;isolation:isolate;width:100%;height:clamp(380px,59vh,730px);background:#060809;overflow:hidden}
+.frame img,.frame canvas,.frame input,.divider{position:absolute;height:100%;width:100%;inset:0;object-fit:contain;display:block}
+#second,#secondHDR{clip-path:inset(0 0 0 var(--split))}
+.frame input{appearance:none;margin:0;cursor:ew-resize;background:transparent;z-index:3;outline-offset:-3px}
+.frame input::-webkit-slider-thumb{width:1px;height:1px;background:none;appearance:none}
+.frame input::-moz-range-thumb{width:1px;height:1px;background:none;border:0}
+.divider{left:var(--split);border-left:1.5px solid #fff;box-shadow:-2px 0 7px #0005;pointer-events:none}
+.divider::after{content:'‹  ›';white-space:pre;position:absolute;top:50%;transform:translate(-50%,-50%);background:white;color:#14191b;border-radius:22px;font-size:19px;font-weight:700;padding:1px 10px;box-shadow:0 3px 20px #0009}
+.badge{position:absolute;top:14px;padding:6px 10px;border-radius:6px;font-size:12px;font-weight:600;background:#0b1117dc;border:1px solid #ffffff22}
+#left{left:14px;color:var(--ice)}
+#right{right:14px;color:var(--gold)}
+.controls{padding:12px 15px;background:var(--panel)}
+#bracket{display:flex;align-items:center;flex-wrap:wrap;gap:9px}
+#bracket input{margin:0;max-width:26vw;width:132px;accent-color:var(--gold);cursor:pointer}
+#stops{width:63px;text-align:right;font-variant-numeric:tabular-nums}
+#actions{display:flex;gap:6px;flex-wrap:wrap}
+.layout>*{min-width:0}
+.controls select,.controls button{font-size:13px;padding:6px 9px}
+#help{margin:14px 0 0;color:var(--muted);font-size:14px;max-width:100ch}
+.panel{background:var(--panel);border-radius:12px;padding:20px;border:1px solid var(--edge)}
+.rule{height:1px;background:var(--edge);margin:18px 0}
+.stats{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.stat{font-size:25px;letter-spacing:-.03em;line-height:1.3;font-weight:550;font-variant-numeric:tabular-nums}
+.gold{color:var(--gold)}.ice{color:var(--ice)}
+table{margin-top:11px;border-collapse:collapse;width:100%;text-align:right;font-variant-numeric:tabular-nums;font-size:14px}
+th,td{padding:6px 0;font-weight:400}
+th{font-size:12px;color:var(--muted)}
+td:first-child,th:first-child{text-align:left}
+tr.active td{font-weight:600;color:var(--gold)}
+tr+tr{border-top:1px solid var(--edge)}
+.stack{display:flex;height:9px;border-radius:3px;overflow:hidden;background:#35404a;margin:12px 0}
+.stack span:first-child{background:var(--gold)}.stack span:nth-child(2){background:var(--ice)}.stack span:last-child{background:#bdacea}
+.values{display:flex;justify-content:space-between;font-size:13px;flex-wrap:wrap;gap:7px}
+#reading{font-size:13px;padding-top:12px;color:var(--muted)}
+.footer{padding:15px 0;border-top:1px solid var(--edge);margin-top:22px}
+a{color:var(--gold)}
+summary{cursor:pointer;font-weight:600;color:var(--text)}
+code{display:block;white-space:pre-wrap;overflow-wrap:anywhere;padding:10px;background:#080c11;border-radius:5px;margin:12px 0}
+details p{margin-bottom:7px}
+@media(max-width:960px){.layout{grid-template-columns:1fr}.frame{height:clamp(275px,60vw,600px)}}
+@media(max-width:535px){button,#tabs button{padding:7px 9px}.panel{padding:15px}.frame{height:85vw}}
+</style></head>
+<body>
+<main>
+<header><div><div class="eyebrow">Renderer &nbsp; / &nbsp; Stage 06</div><h1>Reference lighting</h1></div>
+<div class="switch" id="scenes" role="group" aria-label="Scene"></div></header>
+<div class="strip">
+<div class="switch" id="tabs" role="group" aria-label="View"></div>
+<small id="camera"></small></div>
+<div class="layout">
+<section>
+<div class="figure">
+<div class="frame" id="frame">
+<img id="first" alt=""><canvas id="firstHDR" hidden></canvas>
+<img id="second" alt=""><canvas id="secondHDR" hidden></canvas>
+<div class="divider"></div>
+<div id="left" class="badge"></div><div id="right" class="badge"></div>
+<input type="range" id="wipe" aria-label="Adjust the split view" min="0" max="100" value="50">
+</div>
+<div class="line controls">
+<div id="coordinates" class="sub">Move across the frame to inspect a pixel</div>
+<div id="bracket" hidden>
+<label for="ev" class="sub">Exposure</label>
+<input id="ev" type="range" min="-5" max="6" value="0" step="0.5">
+<output id="stops" for="ev" class="gold sub"></output>
+<button id="zero">Reset</button></div>
+<div id="actions"><select id="checkpoint" aria-label="Progressive sample count"></select> <button id="flip" aria-pressed="false">Swap sides</button> <button id="reset">Center split</button></div>
+</div>
+</div>
+<p id="help"></p>
+<div class="footer">
+<span>Open original preview &nbsp; <a id="rawA" href="#">Left</a> &nbsp; <a id="rawB" href="#">Right</a></span>
+<span><a id="pfm" href="#">Linear RGB · PFM</a> &nbsp; <a id="csv" href="#">Error metrics · CSV</a></span>
+</div>
+</section>
+<aside class="panel">
+<div class="eyebrow">Scene-linear luminance</div>
+<div class="stats">
+<div><small>Vulkan</small><div id="gpu" class="stat ice"></div></div>
+<div><small>Path traced</small><div id="cpu" class="stat gold"></div></div>
+</div>
+<div class="sub" id="coverage"></div>
+<div class="rule"></div>
+<div class="line"><h3>Traced light</h3><span id="percent" class="sub"></span></div>
+<div class="stack"><span></span><span></span><span></span></div>
+<div class="values"><span class="gold" id="direct"></span><span class="ice" id="sky"></span><span style="color:#c8b8f1" id="bounce"></span></div>
+<div class="rule"></div>
+<h3 id="tableTitle">Linear RGB error</h3>
+<table id="metrics"></table><p id="reading"></p>
+<div class="rule"></div>
+<div class="line"><h3 title="Move across the image to inspect a pixel">Pixel luminance</h3><small id="pixel"></small></div>
+<table id="meter"></table>
+</aside>
+</div>
+<div class="footer">
+<span id="timing"></span>
+<span><a id="log" href="#">Run log</a> &nbsp; <a id="progress" href="#">Progress</a> &nbsp; <a id="mask" href="#">Comparison mask</a></span>
+</div>
+<details><summary>Render settings and limitations</summary><code id="command"></code><div id="notes"></div>
+<p>Images use the same exposure and display curve. Exposure compensation changes only the two previews. All numbers above use the original linear images. Main comparisons use only common opaque foreground pixels. The pixel meter includes every pixel, with row zero at the top.</p>
+<p>Vulkan ambient is the difference between full lighting and the same capture with the environment disabled. The reference adds explicit surface bounces to visible sky light. This comparison includes filtering differences. It does not isolate one shader.</p>
+</details>
+</main>
+<script>
+'use strict';
+const runs=/*RENDER_DATA*/[];
+const $=id=>document.getElementById(id);
+const views=[
+ ['Full lighting','vulkan','reference','Vulkan','Path traced','Drag the split to compare the same camera at the same exposure. Both paths use the same scene, lights and material inputs.'],
+ ['Direct','vulkan-direct','direct','Vulkan without sky','Traced direct','Sun, punctual lights and visible emission. The tracer also evaluates local visibility and direct illumination from mesh lights.'],
+ ['Sky + bounce','vulkan-ambient','traced-ambient','Vulkan ambient','Visible sky + bounces','Vulkan ambient isolates image-based lighting. The reference includes sky visibility and light reflected between surfaces.'],
+ ['Sky visibility','unoccluded-sky','environment','Open sky','Visible sky','Both sides use the same sky samples at the first surface. Only the visible sky term respects intervening geometry. Neither side includes further bounces.'],
+ ['Bounce only','direct','indirect','Traced direct','Traced bounce','Separate path contributions. Bounce light reaches the eye after at least two surface scattering events. Its contribution can reveal color bleeding in shadows.'],
+ ['Error','error','ambient-error','Full error','Sky + bounce error','Absolute RGB differences before the shared display curve. Darker pixels indicate closer agreement. The mask below shows which pixels count toward the reported errors.'],
+ ['Convergence','','reference','','Final reference','A progressive checkpoint compared with the final estimate. These images share samples. The reported full-frame differences measure the remaining change in this run.']
+];
+let run,tab=0,flip=false,channels={};
+const fmt=x=>x===0?'0':x<.0001?x.toExponential(2):x.toFixed(5);
+const count=x=>x.toLocaleString('en-US');
+function buttons(id,items,fn){
+  items.forEach((name,i)=>{
+    const b=document.createElement('button');
+    b.textContent=name;
+    b.onclick=()=>fn(i);
+    $(id).append(b);
+  });
+}
+function toggle(id,i){Array.from($(id).children).forEach((b,j)=>b.setAttribute('aria-pressed',i===j))}
+// Decode the selected scene lazily. PFM rows run from the bottom up.
+function channel(key){
+  if(channels[key])return channels[key];
+  const bytes=atob(run.channels[key]);
+  const data=new Uint8Array(bytes.length);
+  for(let i=0;i<bytes.length;i++)data[i]=bytes.charCodeAt(i);
+  return channels[key]=new Float32Array(data.buffer);
+}
+function luminance(key,i){
+  const c=channel(key);
+  return run.hdr ? .2126*c[3*i]+.7152*c[3*i+1]+.0722*c[3*i+2] : c[i];
+}
+// Match path_output.h, including the shared exposure and sRGB transfer.
+function display(x){
+  x=Math.max(x,0);
+  const a=Math.min(1,x*(2.51*x+.03)/(x*(2.43*x+.59)+.14));
+  return Math.round(255*(a<=.0031308?12.92*a:1.055*a**(1/2.4)-.055));
+}
+function preview(id,key,ev){
+  const original=$(id),canvas=$(id+'HDR');
+  original.hidden=ev!==0;
+  canvas.hidden=ev===0;
+  if(!ev)return;
+  const rgb=channel(key),w=run.width,h=run.height;
+  const scale=run.exposure*2**ev;
+  canvas.width=w;
+  canvas.height=h;
+  canvas.setAttribute('aria-label',original.alt);
+  const ctx=canvas.getContext('2d');
+  const frame=ctx.createImageData(w,h),out=frame.data;
+  let j=0;
+  for(let y=h-1;y>=0;y--){
+    let i=y*w*3;
+    for(let x=0;x<w;x++){
+      out[j++]=display(scale*rgb[i++]);
+      out[j++]=display(scale*rgb[i++]);
+      out[j++]=display(scale*rgb[i++]);
+      out[j++]=255;
+    }
+  }
+  ctx.putImageData(frame,0,0);
+}
+function expose(){
+  const ev=run.hdr?Number($('ev').value):0;
+  $('stops').textContent=(ev>0?'+':'')+ev.toFixed(1)+' EV';
+  preview('first',$('first').dataset.layer,ev);
+  preview('second',$('second').dataset.layer,ev);
+}
+function meter(x,y){
+  $('pixel').textContent=x+' × '+y;
+  const i=(run.height-1-y)*run.width+x;
+  const rows=[['Vulkan','vulkan'],['Reference','reference'],['Direct','direct'],['Visible sky','environment'],['Bounces','indirect'],['Open sky','unoccluded-sky']];
+  $('meter').innerHTML=rows.map(([name,key])=>'<tr><td>'+name+'</td><td>'+fmt(luminance(key,i))+'</td></tr>').join('');
+}
+function showScene(index){
+  run=runs[index];
+  toggle('scenes',index);
+  channels={};
+  $('bracket').hidden=!run.hdr;
+  $('coordinates').hidden=run.hdr;
+  $('ev').value=0;
+  $('checkpoint').replaceChildren();
+  for(const step of run.stages)$('checkpoint').add(new Option(count(step.spp)+' spp',step.spp));
+  $('tabs').lastChild.hidden=!run.stages.length;
+  if(!run.stages.length&&tab===6)tab=0;
+  $('camera').textContent=run.width+' × '+run.height+'   ·   '+count(run.samples)+' spp   ·   '+run.grid+' × '+run.grid+' grid   ·   '+run.bounces+' indirect bounces';
+  const m=run.metrics.beauty;
+  $('gpu').textContent=fmt(m.vulkan_luminance);
+  $('cpu').textContent=fmt(m.reference_luminance);
+  $('coverage').textContent='Mean over '+count(m.opaque_pixels)+' common opaque pixels';
+  const e=run.energy;
+  const total=e.direct+e.environment+e.indirect;
+  $('percent').textContent=total?(100*e.indirect/total).toFixed(1)+'% bounced':'No energy';
+  Array.from(document.querySelectorAll('.stack span')).forEach((item,i)=>{
+    item.style.width=(total?100*[e.direct,e.environment,e.indirect][i]/total:0)+'%';
+  });
+  $('direct').textContent='Direct '+fmt(e.direct);
+  $('sky').textContent='Sky '+fmt(e.environment);
+  $('bounce').textContent='Bounce '+fmt(e.indirect);
+  $('timing').textContent=run.seconds.toFixed(2)+' s tracing   ·   '+(run.rays/1e6).toFixed(2)+' M rays   ·   '+(run.rays/run.seconds/1e6).toFixed(2)+' M rays/s';
+  $('command').textContent=run.command+(run.probe?'\n\nIndependent run\n'+run.probe:'');
+  $('notes').replaceChildren();
+  for(const line of run.notes){
+    const note=document.createElement('p');
+    note.textContent=line;
+    $('notes').append(note);
+  }
+  for(const [id,file] of Object.entries({pfm:'reference.pfm',csv:'comparison.csv',log:'run.txt',mask:'comparison-mask.png',progress:'progress.csv'}))$(id).href=run.path+file;
+  meter(run.width>>1,run.height>>1);
+  render();
+}
+function render(){
+  toggle('tabs',tab);
+  const step=Number($('checkpoint').value);
+  let [name,a,b,left,right,caption]=views[tab];
+  $('checkpoint').hidden=tab!==6;
+  const stage=run.stages.find(s=>s.spp===step);
+  if(tab===6){
+    a='sample-'+step;
+    left=count(step)+' spp';
+    if(run.probe)caption='The checkpoint and final reference use different seeds. Both include sampling noise. The camera, grid and bounce limit match.';
+  }
+  const source=key=>key.startsWith('sample-')?stage.preview:run.path+key+'.png';
+  if(flip){[a,b]=[b,a];[left,right]=[right,left]}
+  $('left').textContent=left;
+  $('right').textContent=right;
+  $('first').alt=left;
+  $('second').alt=right;
+  $('rawA').href=$('first').src=source(a);
+  $('rawB').href=$('second').src=source(b);
+  $('first').dataset.layer=a;
+  $('second').dataset.layer=b;
+  expose();
+  $('flip').setAttribute('aria-pressed',flip);
+  $('help').textContent=caption;
+  const metric=run.metrics;
+  const titles={beauty:'Full',direct:'Direct',sky_and_bounce:'Sky + bounce',unoccluded_sky:'Open sky'};
+  const key=['beauty','direct','sky_and_bounce','unoccluded_sky','','',''][tab];
+  const table=$('metrics');
+  if(tab===6){
+    $('tableTitle').textContent=run.probe?'Independent RGB error':'Change versus final image';
+    table.innerHTML='<tr><th>Samples</th><th>RGB RMSE</th></tr>'+run.stages.map(s=>
+      '<tr class="'+(s.spp===step?'active':'')+'"><td>'+count(s.spp)+'</td><td>'+fmt(s.error)+'</td></tr>').join('');
+    $('reading').textContent='All pixels, including background. No denoising.';
+  }else{
+    $('tableTitle').textContent='Linear RGB error';
+    table.innerHTML='<tr><th>Term</th><th>RMSE</th><th>Mean abs.</th></tr>'+Object.keys(titles).map(k=>
+      '<tr class="'+(k===key?'active':'')+'"><td>'+titles[k]+'</td><td>'+fmt(metric[k].rmse_rgb)+'</td><td>'+fmt(metric[k].mae_rgb)+'</td></tr>').join('');
+    const open=metric.unoccluded_sky.reference_luminance;
+    $('reading').textContent=open>0?'Open sky and sky + bounce are both compared with Vulkan ambient. Geometry blocked '+(100*(1-run.energy.environment/open)).toFixed(1)+'% of the first sky reflection.':'This scene has no sky illumination. All indirect energy comes from other surfaces.';
+  }
+}
+function wipe(value){
+  $('wipe').value=value;
+  $('frame').style.setProperty('--split',value+'%');
+}
+$('frame').onpointermove=e=>{
+  const box=$('frame').getBoundingClientRect();
+  const zoom=Math.min(box.width/run.width,box.height/run.height);
+  const x=Math.floor((e.clientX-box.left-box.width/2)/zoom+run.width/2);
+  const y=Math.floor((e.clientY-box.top-box.height/2)/zoom+run.height/2);
+  if(x>=0&&x<run.width&&y>=0&&y<run.height)meter(x,y);
+};
+$('wipe').oninput=e=>wipe(e.target.value);
+$('reset').onclick=()=>wipe(50);
+$('flip').onclick=()=>{flip=!flip;render()};
+$('ev').oninput=expose;
+$('zero').onclick=()=>{$('ev').value=0;expose()};
+$('checkpoint').onchange=render;
+buttons('scenes',runs.map(s=>s.label),showScene);
+buttons('tabs',views.map(v=>v[0]),i=>{tab=i;render()});
+if(runs.length)showScene(0);
+else $('help').textContent='Build this page from a completed comparison with tools/path_review.py.';
+</script></body></html>

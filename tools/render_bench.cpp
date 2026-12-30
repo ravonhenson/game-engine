@@ -15,6 +15,7 @@
 
 #include "bench_geometry.h"
 #include "bench_lights.h"
+#include "bench_scene.h"
 #include "engine/engine.h"
 #include "render_options.h"
 
@@ -145,57 +146,7 @@ struct Options {
         if (profileGraph && profileShadows)
             throw std::invalid_argument("Choose one profiling detail level");
     }
-    fs::path model() const {
-        const fs::path base = "build/benchmarks";
-        if (scene == "sponza" || scene == "bistro" || scene == "interior")
-            return base / "cooked" / (scene + ".emodel");
-        const char* sample = scene == "helmet"    ? "FlightHelmet"
-                             : scene == "boombox" ? "BoomBox"
-                             : scene == "spheres" ? "MetalRoughSpheres"
-                             : scene == "normals" ? "NormalTangentTest"
-                             : scene == "mirror"  ? "NormalTangentMirrorTest"
-                             : scene == "uv"      ? "TextureCoordinateTest"
-                                                  : nullptr;
-        if (sample) return base / "Khronos" / sample / "glTF" / (std::string(sample) + ".gltf");
-        return scene;
-    }
 };
-
-float fit(ModelInfo& info, float aspect, bool spheres) {
-    const auto half    = (info.max + info.min * -1.f) * .5f;
-    const float radius = std::max(.001f, std::sqrt(dot(half, half)));
-    if (info.views.empty()) {
-        Camera eye;
-        // Frame the projected bounds. A bounding sphere wastes much of the
-        // viewport on the flat normal-map and UV test charts.
-        const float distance =
-            half.z +
-            std::max(radius * .05f, 1.12f * eye.focal_length * std::max(half.y, half.x / aspect));
-        eye.position = (info.max + info.min) * .5f + Vec3{0, 0, distance};
-        eye.nearest  = radius * .01f;
-        eye.farthest = distance + radius * 20;
-        if (spheres) {
-            // The two labeled grids are back-to-back. Stop halfway between
-            // them for each inspection view. The third view shows both.
-            auto front     = eye;
-            front.farthest = distance;
-            auto back      = front;
-            back.position.z -= 2 * distance;
-            back.yaw = std::acos(-1.f);
-            info.views.push_back({"Silver grid", front});
-            info.views.push_back({"Gold grid", back});
-        }
-        info.views.push_back({"Bounds", eye});
-    } else {
-        // The Bistro FBX cameras start at 1 mm. Give 32-bit forward depth
-        // enough precision for distant railings and decals.
-        for (auto& v : info.views) {
-            v.camera.nearest =
-                std::max(v.camera.nearest, std::min(.05f, v.camera.farthest * .001f));
-        }
-    }
-    return radius;
-}
 
 void report(std::vector<double>& times, std::string_view label = "GPU") {
     std::sort(times.begin(), times.end());
@@ -359,17 +310,13 @@ void motionStudy(Engine& app, const Options& options, const Camera& start,
 
 int main(int argc, char** argv) try {
     const Options options(argc, argv);
-    const auto file = options.model().string();
+    const auto file = bench::modelPath(options.scene).string();
     if (!fs::is_regular_file(file))
         throw std::runtime_error("Missing " + file +
                                  ". See docs/RENDER_BENCHMARKS.md for asset setup.");
     Engine app;
     const auto title     = "Render benchmark - " + options.scene;
-    const char* panorama = nullptr;
-    if (!options.studio && options.scene == "bistro")
-        panorama = "build/benchmarks/ORCA/Bistro_v5_2/san_giuseppe_bridge_4k.hdr";
-    if (!options.studio && options.scene == "sponza")
-        panorama = "build/benchmarks/Intel/main_sponza/textures/kloppenheim_05_4k.hdr";
+    const char* panorama = bench::panoramaPath(options.scene, options.studio);
     if (!app.open(options.width, options.height, title.c_str(), {}, nullptr, panorama,
                   options.renderer))
         return 1;
@@ -390,44 +337,13 @@ int main(int argc, char** argv) try {
     const auto loaded = Clock::now();
     if (draws.empty()) throw std::runtime_error(app.asset_error());
     const float radius =
-        fit(info, float(options.width) / options.height, options.scene == "spheres");
+        bench::fit(info, float(options.width) / options.height, options.scene == "spheres");
     Lighting light;
     light.shadows             = options.shadows;
     light.cull_shadow_casters = options.cullShadows;
     auto aa                   = options.aa;
     aa.apply(light);
-    light.shadow_extent    = std::max(.1f, radius);
-    light.cascaded_shadows = radius > 12;
-    if (!light.cascaded_shadows) light.shadow_center = (info.max + info.min) * .5f;
-    if (options.scene == "sponza") {
-        light.sun_direction = {-.35f, 1.f, .38f};
-        light.shadow_extent = 20;
-    }
-    if (options.scene == "bistro") light.shadow_extent = 72;
-    if (options.scene == "interior") light.shadow_extent = 25;
-    // Preserve source colors, positions and relative intensities. The engine's
-    // tonemapper operates in scene units, so calibrate lux and candela per view.
-    if (!options.studio && options.scene == "bistro") {
-        if (info.directionals.size() != 1) throw std::runtime_error("Expected the ORCA sun");
-        const auto& sun     = info.directionals.front();
-        light.sun_direction = sun.direction;
-        light.sun_id        = sun.light_id;
-        light.sun_radiance  = sun.radiance * (1.f / 16000);
-        light.environment   = .68f;
-    }
-    if (!options.studio && options.scene == "interior") {
-        if (info.points.size() != 4) throw std::runtime_error("Expected four ORCA point lights");
-        light.sun_radiance = {};
-        light.shadows      = false;
-        light.environment  = .22f;
-        for (auto& point : info.points)
-            point.intensity = point.intensity * (1.f / 2200);
-        light.points = info.points;
-    }
-    if (!options.studio && file == options.scene) {
-        light.points = info.points;
-        light.spots  = info.spots;
-    }
+    bench::lightScene(light, info, radius, options.scene, options.studio);
     light.light_mode = options.mode;
     bench::LightRig rig;
     std::cout << "Environment " << (panorama ? panorama : "analytic") << "   point lights "

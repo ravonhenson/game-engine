@@ -143,6 +143,18 @@ TextureData prepare_texture(uint32_t w, uint32_t h, TextureUse use, std::span<co
     return result;
 }
 
+std::vector<uint8_t> base_pixels(const TextureData& source) {
+    if (!source.valid()) throw std::invalid_argument("Invalid texture mip chain");
+    const auto pixels = size_t(source.width) * source.height * 4;
+    if (source.encoding == Encoding::rgba8)
+        return {source.bytes.begin(), source.bytes.begin() + pixels};
+    const auto encoded = source.layout().front();
+    std::vector<uint8_t> data(pixels);
+    blocks::decode(source.encoding, {source.width, source.height, 0, pixels},
+                   std::span(source.bytes).first(encoded.bytes), data);
+    return data;
+}
+
 TextureData decompress(const TextureData& source) {
     if (!source.valid()) throw std::invalid_argument("Invalid texture mip chain");
     if (source.encoding == Encoding::rgba8) return source;

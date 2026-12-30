@@ -2,13 +2,14 @@
 
 This is the plan for the shared renderer. Each stage has an observable result and a way to check it. Use the [benchmark scenes](RENDER_BENCHMARKS.md), the globe's streaming route and the animated battlefield as different workloads. Keep one working comparison path while introducing each change.
 
-**Status** — Stages 1 through 5 are implemented. Stage 5 is ready for review. The reference path tracer remains planned.
+**Status** — All six stages are implemented. Stage 6 is ready for review.
 
 - Stage 1 has [scheduling measurements](RENDER_BENCHMARKS.md#frame-scheduling-comparison), [frame lifecycle notes](../engine/renderer/README.md#frame-lifecycle), an [animation comparison](../tests/frame_slots.cpp) and [recovery tests](../tests/frame_recovery.mm).
 - Stage 2 has [graph measurements](RENDER_BENCHMARKS.md#render-graph-measurements), [resource and history rules](../engine/renderer/README.md#render-graph) and [scene ID conventions](../engine/renderer/README.md#scene-identities).
 - Stage 3 has [clustered lighting measurements](RENDER_BENCHMARKS.md#clustered-forward-measurements), [shader and depth rules](../engine/renderer/README.md#clustered-forward-rendering) and [linear image checks](../tests/cluster_lights.cpp).
 - Stage 4 includes [motion and history rules](../engine/renderer/README.md#temporal-anti-aliasing), [reprojection tests](../tests/temporal_rendering.cpp), [coverage tests](../tests/temporal_quality.cpp) and [moving comparisons](RENDER_BENCHMARKS.md#temporal-rendering-measurements).
 - Stage 5 has [geometry measurements](RENDER_BENCHMARKS.md#gpu-driven-geometry-measurements), [selection and history rules](../engine/renderer/README.md#gpu-driven-geometry), [visibility and recovery tests](../tests/geometry_rendering.cpp) and [HDR comparisons](../tools/bench_geometry.h).
+- Stage 6 has a [reference path tracer](../engine/renderer/README.md#reference-path-tracer), [transport checks](../tests/path_transport.cpp), [geometry checks](../tests/path_geometry.cpp) and [convergence and lighting measurements](RENDER_BENCHMARKS.md#reference-path-tracing-measurements).
 
 ## 1. Frame scheduling and synchronization
 
@@ -61,10 +62,10 @@ The renderer shares mesh buffer pages, geometry and material tables. Compute sha
 
 ## 6. Reference path tracer
 
-Start with progressive offline rendering of a fixed scene. Share geometry, transforms, material and light definitions, camera and exposure. Build acceleration structures, implement traversal and material and light sampling, multiple importance sampling, direct and indirect bounces, accumulation and invalidation. Keep the reference in linear HDR and report unsupported material behavior.
+Render a static scene progressively on the CPU. Share the imported geometry, transforms, materials, lighting, camera and exposure with Vulkan. Traverse two levels of bounding volumes and combine light and material sampling with multiple importance sampling. Accumulate direct light, sky and indirect bounces separately in linear HDR. Record unsupported behavior and restart accumulation when inputs change.
 
 **Review** — Verify convergence on controlled lighting scenes, save repeatable high-sample references and compare real-time bounce lighting against them. Keep any later interactive denoising separate from the reference.
 
 ## Measurement record
 
-For every stage, retain a reproducible command, scene and camera, source and build settings, hardware, validation mode, warmup and sample counts, frame timings, image comparisons and known gaps. The [renderer implementation guide](../engine/renderer/README.md) describes current behavior. The remaining stage is planned work.
+For every stage, retain a reproducible command, scene and camera, source and build settings, hardware, validation mode, warmup and sample counts, frame timings, image comparisons and known gaps. The [renderer implementation guide](../engine/renderer/README.md) describes current behavior.

@@ -133,6 +133,10 @@ Texture Engine::load_texture(const char* path) {
 Texture Engine::white_texture() {
     return impl ? impl->state->assets.whiteTexture() : Texture{};
 }
+std::vector<Draw> Engine::upload_scene(const StaticScene& scene) {
+    if (!impl) return {};
+    return impl->state->assets.uploadScene(scene);
+}
 std::vector<Draw> Engine::load_model(const char* path, ModelInfo* info) {
     if (info) *info = {};
     if (!impl) return {};

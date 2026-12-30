@@ -69,9 +69,11 @@ endif()
 
 if(ENGINE_BUILD_GRAPHICS OR ENGINE_BUILD_ASSETS)
     add_library(engine_assets STATIC assets/library.cpp assets/mesh.cpp assets/model.cpp
-        assets/texture.cpp assets/blocks.cpp assets/cooked.cpp assets/panorama.cpp)
+        assets/texture.cpp assets/blocks.cpp assets/cooked.cpp assets/panorama.cpp
+        assets/model_scene.cpp assets/sky.cpp)
     target_link_libraries(engine_assets PUBLIC engine_scene)
     target_include_directories(engine_assets PUBLIC assets/include PRIVATE "${PROJECT_SOURCE_DIR}/third_party")
+    add_subdirectory(renderer/path)
 endif()
 
 if(TARGET engine_assets AND TARGET engine_animation)

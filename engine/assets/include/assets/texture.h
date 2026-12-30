@@ -28,4 +28,6 @@ TextureData prepare_texture(uint32_t width, uint32_t height, TextureUse use,
                             std::span<const uint8_t> rgba, bool compress = false);
 // Portable fallback for GPUs without BC texture formats.
 TextureData decompress(const TextureData& source);
+// Decode just the original level for offline CPU sampling.
+std::vector<uint8_t> base_pixels(const TextureData& source);
 }  // namespace assets

@@ -4,6 +4,7 @@
 #include <atomic>
 #include <compare>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -46,6 +47,9 @@ struct EffectProgram {
     bool packed = false;
     // Expose the previous submitted scene image to this program's resolve shader.
     bool history = false;
+    // Opt in to the PBR convention. On glowing materials flag bit 3 marks
+    // materialParams as emissive RGB instead of app-specific parameters.
+    bool emissive_parameters = false;
 };
 using EffectParameters = std::array<std::array<float, 4>, 8>;
 
@@ -79,6 +83,18 @@ enum class GeometryMode { automatic, legacy, reference, gpu, hiz, predict };
 
 enum class TemporalView { color, motion, rejection, weight };
 
+class ProbeVolume;
+// Contribution views bypass artistic shading in the built-in PBR surface.
+enum class LightingView : uint32_t {
+    beauty,
+    direct,
+    diffuse_sky,
+    diffuse_bounce,
+    diffuse_emitters,
+    reflected_specular,
+    probe_coverage
+};
+
 struct Lighting {
     Vec3 sun_direction{-.6f, 1.f, .45f};
     Vec3 sun_radiance{3.8f, 3.25f, 2.65f};
@@ -105,6 +121,9 @@ struct Lighting {
     // Optional history confidence in a custom resolve's alpha (0 rejects, 1 trusts).
     bool resolve_confidence = false;
     GeometryMode geometry   = GeometryMode::automatic;
+    // Optional static, scene-linear indirect light. Reuse this snapshot until the next fill.
+    std::shared_ptr<const ProbeVolume> probes{};
+    LightingView lighting_view = LightingView::beauty;
     uint32_t shadow_passes() const { return shadows ? (cascaded_shadows ? 3u : 1u) : 0u; }
 };
 

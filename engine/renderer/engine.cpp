@@ -8,6 +8,7 @@
 
 #include "assets/mesh.h"
 #include "assets/panorama.h"
+#include "engine/probe_volume.h"
 #include "implementation.h"
 
 namespace engine {
@@ -164,6 +165,10 @@ bool Engine::render(const Camera& camera, std::span<const Draw> objects, PointLi
                     Lighting lighting, const char* capture, const InstanceScene& instances,
                     HdrImage* hdr, TemporalImage* temporal) {
     if (!impl) return false;
+    if (lighting.lighting_view > LightingView::probe_coverage ||
+        (lighting.probes &&
+         lighting.probes->data().size_bytes() > impl->state->resources.maxStorageBytes))
+        return false;
     const auto limit = impl->state->resources.maxLights;
     const bool taa   = lighting.antialiasing && lighting.temporal_aa;
     if (!(lighting.render_scale >= .5f && lighting.render_scale <= 1.f) ||

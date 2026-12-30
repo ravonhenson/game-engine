@@ -32,8 +32,9 @@ Evaluation Bsdf::evaluate(Vec3 wi) const {
     // A GGX visible-normal sample has density D*G1(v)*(v.h)/(n.v).
     // Reflection's 1/(4*v.h) Jacobian cancels the half-vector cosine.
     const float reflected = D * mask / (4 * nv);
-    const auto f = (one - fresnel) * s.diffuse * (nl / pi) + fresnel * (reflected * smith(nl, a2));
-    return {f, (1 - specular) * (nl / pi) + specular * reflected};
+    const auto diffuse    = (one - fresnel) * s.diffuse * (nl / pi);
+    const auto f          = diffuse + fresnel * (reflected * smith(nl, a2));
+    return {f, (1 - specular) * (nl / pi) + specular * reflected, diffuse};
 }
 
 Vec3 Bsdf::sample(Sampler& rng) const {

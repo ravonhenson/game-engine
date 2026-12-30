@@ -307,6 +307,8 @@ FrameGraph::Program FrameGraph::compile(Key key, const Image& env) const {
             }
         }
         if (key.lights) inputs.push_back({table, fragmentRead});
+        if (key.probes)
+            inputs.push_back({input(probeVolume, "Diffuse probes", fragmentRead), fragmentRead});
         if (key.shadows) inputs.push_back({atlas, sample});
         inputs.push_back({sky, sample});
         inputs.push_back({target, colorWrite});
@@ -441,7 +443,7 @@ VkResult FrameGraph::prepare(Resources& r, FrameResources& frame, const Instanci
     const auto& lastTemporal = temporal_[temporalDest_ ^ 1];
     jitterX_                 = temporal.jitter[0];
     jitterY_                 = temporal.jitter[1];
-    currentEffect_           = lighting.effect;
+    currentShading_          = shading(lighting);
     key_                     = {.scene         = scene,
                                 .shadows       = scene && lighting.shadows,
                                 .aa            = scene && lighting.antialiasing,
@@ -456,10 +458,11 @@ VkResult FrameGraph::prepare(Resources& r, FrameResources& frame, const Instanci
                                 .priorDepth    = geometry.usesHistory(),
                                 .geometryStats = geometry.enabled && geometry.measured,
                                 .history       = history,
-                                .previous =
-                                    history && historySubmission_ && currentEffect_ == historyEffect_ && matches(prior),
+                                .previous      = history && historySubmission_ && currentShading_ == previousShading_ &&
+                                            matches(prior),
                                 .recycled         = history && dest.written && matches(dest),
                                 .lights           = !lighting.points.empty() || !lighting.spots.empty(),
+                                .probes           = bool(lighting.probes),
                                 .reuseDepth       = clusters.reuseDepth,
                                 .clustered        = clusters.active(),
                                 .clusterStats     = clusters.measured,
@@ -535,6 +538,7 @@ VkResult FrameGraph::prepare(Resources& r, FrameResources& frame, const Instanci
                 break;
             case Source::prepass: targets.prepass = view; break;
             case Source::lightTable: stream = &clusters.lights; break;
+            case Source::probeVolume: stream = &frame.probes->buffer; break;
             case Source::pyramid: stream = &clusters.hierarchy; break;
             case Source::clusterLists: stream = &clusters.lists; break;
             case Source::clusterCounts: stream = &clusters.counts; break;
@@ -643,11 +647,11 @@ void FrameGraph::submitted(uint64_t submission, uint32_t slot, const DepthHistor
     // submission order, independent of slot reuse, presentation and CPU waits.
     last_                    = current_;
     report_.submission       = submission;
+    previousShading_         = currentShading_;
     report_.previous_history = key_.previous ? historySubmission_ : 0;
     if (key_.history) {
         history_[destination_].written = true;
         destination_ ^= 1;
-        historyEffect_     = currentEffect_;
         historySubmission_ = submission;
     } else
         historySubmission_ = 0;
@@ -659,7 +663,6 @@ void FrameGraph::submitted(uint64_t submission, uint32_t slot, const DepthHistor
     if (key_.taa) {
         temporal_[temporalDest_].written = true;
         temporalDest_ ^= 1;
-        temporalEffect_     = currentEffect_;
         temporalSubmission_ = submission;
     } else
         temporalSubmission_ = 0;

@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "assets/model_scene.h"
+#include "engine/probe_volume.h"
 
 namespace engine::trace {
 using Scene = engine::StaticScene;
@@ -19,11 +20,25 @@ struct Settings {
 };
 
 enum class Layer {
-    beauty,         // Sum of the following three terms in scene-linear RGB.
-    direct,         // Visible emission, sun, punctual and direct mesh lighting.
-    environment,    // Sky and its first reflection.
-    indirect,       // Transport through at least two scattering surfaces.
-    unoccluded_sky  // Diagnostic only. First sky reflection without blockers.
+    beauty,          // Sum of the following three terms in scene-linear RGB.
+    direct,          // Visible emission, sun, punctual and direct mesh lighting.
+    environment,     // Sky and its first reflection.
+    indirect,        // Transport through at least two scattering surfaces.
+    unoccluded_sky,  // Diagnostic only. First sky reflection without blockers.
+    // First-surface split, excluding the background. The following five sum to
+    // beauty on fully covered pixels. Direct mesh light has its own diffuse term.
+    primary,  // Visible emission, sun and punctual light (including direct highlights).
+    diffuse_sky,
+    diffuse_bounce,
+    diffuse_emitters,
+    reflected_specular
+};
+
+struct ProbeSettings {
+    static constexpr uint32_t rays_per_probe = 64;
+    // As in Settings, count scattering events after the receiver. Zero
+    // gives direct sky and emitter irradiance with no reflected contribution.
+    uint32_t passes = 1, seed = 1, bounces = 4;
 };
 
 struct Image {
@@ -56,6 +71,10 @@ public:
     // Fraction of primary samples hitting a surface. Used to exclude sky in comparisons.
     std::vector<float> coverage() const;
     Vec3 sky(Vec3 unit_direction) const;
+    // Offline ground truth input for the real-time lookup. Each pass traces
+    // 64 directions at every center without reading or modifying the film.
+    std::shared_ptr<const ProbeVolume> fill_probes(const ProbeGrid& grid, const Lighting& lighting,
+                                                   const ProbeSettings& settings = {}) const;
 
 private:
     struct Impl;

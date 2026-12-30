@@ -2,6 +2,11 @@
 #extension GL_GOOGLE_include_directive : require
 #include "surface.glsl"
 #include "opacity.glsl"
+#include "probes.glsl"
+
+// Same order as LightingView in engine/scene.h.
+const uint beautyView=0u, directView=1u, diffuseSkyView=2u, diffuseBounceView=3u,
+           diffuseEmittersView=4u, specularView=5u, probeCoverageView=6u;
 
 float smith(float nd,float a2) {
     return 2.*nd/(nd+sqrt(a2+(1.-a2)*nd*nd));
@@ -27,7 +32,7 @@ void main() {
     float opacity=materialOpacity(surfaceFlags,texel.a*vertexOpacity);
     vec3 base=texel.rgb*color.rgb;
     if((surfaceFlags&16u)!=0u) {
-        pixel=vec4(base,opacity);
+        pixel=vec4(probeGrid.w<=directView ? base : vec3(0),opacity);
         return;
     }
     vec3 geometric=normalize(worldNormal);
@@ -60,7 +65,24 @@ void main() {
     float a004=min(r.x*r.x,exp2(-9.28*nv))*r.x+r.y;
     vec2 ab=vec2(-1.04,1.04)*a004+r.zw;
     vec3 spec=environment(reflect(-v,n),rough*5.)*max(f0*ab.x+ab.y,vec3(0));
-    lit+=ao*((1.-f0)*diffuse*environment(n,6.)+spec);
-    if((surfaceFlags&8u)!=0u) lit+=materialParams*texture(emissiveMap,texCoord).rgb;
-    pixel=vec4(lit+base*color.a,opacity);
+    ProbeResult probes=sampleProbes(world,n,geometric);
+    bool covered=probes.weight>=0.;
+    if(!covered) probes.sky=environment(n,6.);
+    // Probe transport already includes geometric sky and surface visibility.
+    // Keep baked AO on the prefiltered environment fallback and specular IBL.
+    vec3 receiver=(1.-f0)*diffuse;
+    vec3 indirectReceiver=covered ? receiver : ao*receiver;
+    uint view=probeGrid.w;
+    if(view==beautyView || view==directView) {
+        if(view==beautyView) lit+=covered ? receiver*probeTotal(probes)+ao*spec
+                                         : ao*(receiver*probes.sky+spec);
+        if((surfaceFlags&8u)!=0u) lit+=materialParams*texture(emissiveMap,texCoord).rgb;
+        lit+=base*color.a;
+    } else if(view==diffuseSkyView) lit=indirectReceiver*probes.sky;
+    else if(view==diffuseBounceView) lit=indirectReceiver*probes.bounce;
+    else if(view==diffuseEmittersView) lit=indirectReceiver*probes.emitters;
+    else if(view==specularView) lit=ao*spec;
+    else if(view==probeCoverageView)
+        lit=vec3(float(covered),float(probes.weight>0.),clamp(probes.weight,0.,1.));
+    pixel=vec4(lit,opacity);
 }

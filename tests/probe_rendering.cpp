@@ -1,0 +1,193 @@
+#include <algorithm>
+
+#include "engine/engine.h"
+#include "path_test.h"
+#include "styles.h"
+
+namespace {
+using namespace test;
+Vec3 rgb(const HdrImage& image, size_t pixel) {
+    return {image.rgba[pixel * 4], image.rgba[pixel * 4 + 1], image.rgba[pixel * 4 + 2]};
+}
+bool inGraph(Engine& app) {
+    const auto graph = app.inspect_graph();
+    return std::ranges::any_of(graph.plan.resources,
+                               [](const auto& r) { return r.name == "Diffuse probes"; });
+}
+
+std::shared_ptr<const ProbeVolume> fixture(bool blocked) {
+    const ProbeGrid grid{{-1, -.5f, -2.5f}, 1, {3, 2, 2}};
+    std::vector<Probe> data(grid.size());
+    for (unsigned i = 0; i < grid.size(); ++i) {
+        auto& p = data[i];
+        for (unsigned j = 0; j < p.distance.size(); ++j) {
+            const auto d      = ProbeVolume::direction(j, Probe::distance_side);
+            const float range = blocked ? .01f : (i % 3 == 0 ? .28f : 1.4f + .6f * d.x);
+            p.distance[j]     = {range, range * range};
+        }
+        for (unsigned j = 0; j < p.light.size(); ++j) {
+            const auto d = ProbeVolume::direction(j, Probe::light_side);
+            p.light[j]   = {{.1f, 0, 0}, (white + d) * (.03f * (i + 1)), {0, 0, .25f}};
+        }
+    }
+    return std::make_shared<const ProbeVolume>(grid, std::move(data));
+}
+
+int parity() {
+    Engine app;
+    CHECK(app.open(168, 112, "Probe sampling"));
+    Scene scene;
+    auto& receiver     = add(scene, -2, 8);
+    receiver.object_id = ObjectId::create();
+    const auto draws   = app.upload_scene(scene);
+    CHECK(draws.size() == 1);
+    Camera camera{};
+    Lighting l     = dark();
+    l.antialiasing = false;
+    l.light_mode   = LightMode::clustered;
+    HdrImage color;
+    auto capture = [&](LightingView view) {
+        l.lighting_view = view;
+        return app.render(camera, draws, {}, l, nullptr, {}, &color);
+    };
+    CHECK(capture(LightingView::beauty));
+    CHECK(!inGraph(app) && app.stats().uploads.probe_volumes == 0);
+    const auto baseline = color.rgba;
+    const auto uploaded = app.stats().uploads.bytes;
+    const auto first    = fixture(false);
+    l.probes            = first;
+    CHECK(capture(LightingView::beauty) && inGraph(app));
+    CHECK(app.stats().uploads.probe_volumes == 1);
+    CHECK(app.stats().uploads.bytes - uploaded == first->data().size_bytes());
+    const auto beauty = color;
+    unsigned inside = 0, outside = 0, blocked = 0;
+    for (unsigned y = 0; y < color.height; ++y)
+        for (unsigned x = 0; x < color.width; ++x) {
+            const auto d = camera_direction(camera, color.width, color.height, x + .5f, y + .5f);
+            const Vec3 p = d * (-2 / d.z), n{0, 0, 1};
+            const auto result = first->lookup(p, n, n);
+            if (!result.covered)
+                ++outside;
+            else if (!result.weight)
+                ++blocked;
+            else
+                ++inside;
+            const auto expected = result.light.total() * .96f;
+            const auto measured = rgb(color, y * color.width + x);
+            if (!close(expected, measured, .001f))
+                std::cerr << "pixel " << x << "," << y << " expected " << expected.x << ","
+                          << expected.z << " measured " << measured.x << "," << measured.z << "\n";
+            CHECK(close(expected, measured, .001f));
+        }
+    std::cout << "Probe parity " << inside << " inside, " << outside << " outside, " << blocked
+              << " blocked\n";
+    CHECK(inside && outside && blocked);
+    std::vector<Vec3> sum(beauty.rgba.size() / 4);
+    for (auto view : {LightingView::direct, LightingView::diffuse_sky, LightingView::diffuse_bounce,
+                      LightingView::diffuse_emitters, LightingView::reflected_specular}) {
+        CHECK(capture(view));
+        const auto mid = rgb(color, sum.size() / 2 + color.width / 2);
+        if (view == LightingView::direct || view == LightingView::reflected_specular)
+            CHECK(mid == Vec3{});
+        if (view == LightingView::diffuse_sky) CHECK(close(mid, {.096f, 0, 0}, .001f));
+        if (view == LightingView::diffuse_emitters) CHECK(close(mid, {0, 0, .24f}, .001f));
+        for (size_t i = 0; i < sum.size(); ++i)
+            sum[i] = sum[i] + rgb(color, i);
+    }
+    for (size_t i = 0; i < sum.size(); ++i)
+        CHECK(close(sum[i], rgb(beauty, i), .001f));
+    CHECK(app.stats().uploads.probe_volumes == 1);
+    l.environment = 1;
+    l.probes.reset();
+    CHECK(capture(LightingView::diffuse_sky));
+    const auto sky    = color;
+    const auto middle = (color.height / 2) * color.width + color.width / 2;
+    CHECK(rgb(sky, middle).x > 0);
+    l.probes = fixture(true);
+    CHECK(capture(LightingView::diffuse_sky));
+    CHECK(rgb(color, middle) == Vec3{} && rgb(color, 0) == rgb(sky, 0));
+    CHECK(capture(LightingView::probe_coverage));
+    CHECK(rgb(color, middle) == Vec3{1, 0, 0} && rgb(color, 0) == Vec3{});
+    CHECK(app.stats().uploads.probe_volumes == 2);
+    l.environment = 0;
+    l.probes.reset();
+    CHECK(capture(LightingView::beauty) && color.rgba == baseline && !inGraph(app));
+    l.antialiasing = l.temporal_aa = true;
+    CHECK(app.render(camera, draws, {}, l) && !app.inspect_graph().previous_temporal);
+    CHECK(app.render(camera, draws, {}, l) && app.inspect_graph().previous_temporal);
+    l.probes = first;
+    CHECK(app.render(camera, draws, {}, l) && !app.inspect_graph().previous_temporal);
+    CHECK(app.render(camera, draws, {}, l) && app.inspect_graph().previous_temporal);
+    l.probes = fixture(true);
+    CHECK(app.render(camera, draws, {}, l) && !app.inspect_graph().previous_temporal);
+    l.lighting_view = LightingView::diffuse_bounce;
+    CHECK(app.render(camera, draws, {}, l) && !app.inspect_graph().previous_temporal);
+    const auto before = app.stats().submitted;
+    CHECK(!capture(LightingView(999)) && app.stats().submitted == before);
+    CHECK(app.release_assets());
+    return 0;
+}
+
+int styles() {
+    Engine app;
+    RendererOptions opts;
+    opts.frames_in_flight = 1;
+    opts.indexed_textures = false;
+    CHECK(app.open(128, 96, "Probe styles", sandbox::programs, nullptr, nullptr, opts));
+    Scene scene;
+    add(scene, -2, 5);
+    const auto draws = app.upload_scene(scene);
+    CHECK(draws.size() == 1);
+    const auto probes = fixture(false);
+    PointLight lamp{{0, 0, 0}, {2, 2, 2}, 6};
+    for (auto effect : {sandbox::pbr, sandbox::toon, sandbox::zine}) {
+        sandbox::Style style;
+        style.effect       = effect;
+        Lighting light     = style.apply(dark());
+        light.antialiasing = false;
+        light.light_mode   = LightMode::clustered;
+        HdrImage off, direct, on, all, again;
+        auto draw = [&](HdrImage& img) {
+            return app.render({}, draws, {}, light, nullptr, {}, &img);
+        };
+        CHECK(draw(off));
+        light.points = {&lamp, 1};
+        CHECK(draw(direct));
+        light.probes = probes;
+        CHECK(draw(on));
+        light.light_mode = LightMode::all;
+        CHECK(draw(all));
+        CHECK(on.rgba == all.rgba);
+        light.probes.reset();
+        CHECK(draw(again) && again.rgba == direct.rgba);
+        const auto i = (on.height / 2) * on.width + on.width / 2;
+        CHECK(rgb(direct, i).x > rgb(off, i).x && rgb(on, i).x > rgb(direct, i).x);
+        for (size_t j = 0; j < on.rgba.size(); ++j) {
+            CHECK(std::isfinite(on.rgba[j]));
+            // Zine stores ink, layer and depth. Toon stores signed depth.
+            if ((effect == sandbox::zine && j % 4 != 0) || j % 4 == 3)
+                CHECK(on.rgba[j] == direct.rgba[j]);
+        }
+        auto panel                 = draws;
+        panel[0].material.tint     = {};
+        panel[0].material.emissive = {4, 3, 2};
+        light.points               = {};
+        light.geometry             = GeometryMode::legacy;
+        HdrImage glow;
+        CHECK(app.render({}, panel, {}, light, nullptr, {}, &glow));
+        CHECK(rgb(glow, i).x > .9f);
+        if (effect == sandbox::zine) CHECK(glow.rgba[4 * i + 2] == 0 && glow.rgba[4 * i + 3] > 0);
+        if (app.stats().gpu_geometry) {
+            light.geometry = GeometryMode::gpu;
+            HdrImage driven;
+            CHECK(app.render({}, panel, {}, light, nullptr, {}, &driven));
+            CHECK(driven.rgba == glow.rgba);
+        }
+    }
+    CHECK(app.release_assets());
+    return 0;
+}
+}  // namespace
+int main() {
+    return parity() || styles();
+}

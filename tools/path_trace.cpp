@@ -1,4 +1,4 @@
-// Fixed-view offline reference renderer. Only --compare opens a Vulkan window.
+// Fixed-view offline reference renderer. Vulkan comparisons open a temporary window.
 #include <bit>
 #include <charconv>
 #include <chrono>
@@ -14,6 +14,9 @@
 #include "path_compare.h"
 #include "path_output.h"
 #include "path_scenes.h"
+#ifdef PATH_VULKAN
+#include "probe_compare.h"
+#endif
 
 namespace {
 using namespace engine;
@@ -27,7 +30,8 @@ constexpr auto usage =
     "Usage: path_trace room|bounce|bistro|sponza|interior|helmet|FILE "
     "[--size 320x180] [--view 1] [--samples 64] [--bounces 4] [--batch 16] [--seed 1] "
     "[--threads N] [--grid 1|2|4|8] [--exposure 1] [--studio] [--compare] [--no-validation] "
-    "[--checkpoints] [--output NEW_DIR]";
+    "[--probes] [--probe-passes 1] [--probe-resolution 10] [--probe-frames N] [--checkpoints] "
+    "[--output NEW_DIR]";
 uint32_t number(std::string_view str, uint32_t min = 1, uint32_t max = UINT32_MAX) {
     uint32_t n{};
     const auto end    = str.data() + str.size();
@@ -41,6 +45,8 @@ struct Options {
     Settings settings;
     unsigned workers = 0, samples = 64, batch = 16, view = 1;
     bool studio = false, compare = false, checkpoints = false, validation = true;
+    bool probes          = false;
+    uint32_t probePasses = 1, probeResolution = 10, probeFrames = 0;
     float exposure = 1;
     fs::path output;
     Options(int argc, char** argv) {
@@ -53,6 +59,8 @@ struct Options {
                 studio = true;
             else if (flag == "--compare")
                 compare = true;
+            else if (flag == "--probes")
+                probes = compare = true;
             else if (flag == "--no-validation")
                 validation = false;
             else if (flag == "--checkpoints")
@@ -73,6 +81,15 @@ struct Options {
                 if (sep == size.npos) throw std::invalid_argument("Expected --size WIDTHxHEIGHT");
                 settings.width  = number(size.substr(0, sep), 1, 8192);
                 settings.height = number(size.substr(sep + 1), 1, 8192);
+            } else if (flag == "--probe-passes") {
+                probePasses = number(argv[i], 1, UINT32_MAX / ProbeSettings::rays_per_probe);
+                probes = compare = true;
+            } else if (flag == "--probe-frames") {
+                probeFrames = number(argv[i]);
+                probes = compare = true;
+            } else if (flag == "--probe-resolution") {
+                probeResolution = number(argv[i], 2, 64);
+                probes = compare = true;
             } else if (flag == "--samples")
                 samples = number(argv[i]);
             else if (flag == "--batch")
@@ -216,7 +233,18 @@ int run(const Options& o) {
     const auto loaded = seconds(start);
     std::optional<Capture> gpu;
 #ifdef PATH_VULKAN
-    if (o.compare) gpu = raster(scene, panorama, camera, lighting, s, o.validation);
+    std::optional<Raster> renderer;
+    std::optional<ProbeComparison> measured;
+    if (o.compare) {
+        std::span<const EffectProgram> programs;
+        if (o.probes) {
+            programs            = sandbox::programs;
+            lighting.light_mode = LightMode::clustered;
+        }
+        renderer.emplace(scene, panorama, camera, s, o.validation, programs, o.probeFrames != 0);
+        gpu = renderer->baseline(lighting);
+        if (!o.probes) renderer.reset();
+    }
 #endif
     const auto build = Clock::now();
     PathTracer tracer(std::move(scene), o.workers);
@@ -239,6 +267,10 @@ int run(const Options& o) {
     if (o.workers) command << " --threads " << o.workers;
     if (o.studio) command << " --studio";
     if (o.compare) command << " --compare";
+    if (o.probes)
+        command << " --probes --probe-passes " << o.probePasses << " --probe-resolution "
+                << o.probeResolution;
+    if (o.probeFrames) command << " --probe-frames " << o.probeFrames;
     if (s.pixel_grid) command << " --grid " << s.pixel_grid;
     if (!o.validation) command << " --no-validation";
     if (o.checkpoints) command << " --checkpoints";
@@ -259,11 +291,30 @@ int run(const Options& o) {
     if (!lighting.points.empty() || !lighting.spots.empty())
         report("Note: the tracer checks local light shadows. Vulkan local lights are unshadowed.");
     if (stats.light_triangles)
-        report("Note: emissive triangles illuminate other surfaces only in the traced image.");
+        report("Note: the baseline Vulkan renderer has no illumination from emissive triangles.");
     if (gpu)
         report(
-            "Comparison uses opaque pixels shared by both renderers. Vulkan ambient is full minus "
-            "environment disabled.");
+            "Comparison uses opaque pixels shared by both renderers. The baseline uses an explicit "
+            "direct-light view.");
+#ifdef PATH_VULKAN
+    if (o.probes) {
+        const auto grid = fitProbes(info, o.probeResolution);
+        const ProbeSettings fill{o.probePasses, s.seed, s.bounces};
+        const auto begin   = Clock::now();
+        auto volume        = tracer.fill_probes(grid, lighting, fill);
+        const auto elapsed = seconds(begin);
+        std::ostringstream summary;
+        summary << std::setprecision(9) << "Probes " << grid.counts[0] << "x" << grid.counts[1]
+                << "x" << grid.counts[2] << "   origin " << grid.origin.x << " " << grid.origin.y
+                << " " << grid.origin.z << "   spacing " << grid.spacing << "   bytes "
+                << volume->data().size_bytes() << "   passes " << fill.passes << "   rays/pass "
+                << uint64_t(grid.size()) * ProbeSettings::rays_per_probe << "   fill " << elapsed
+                << " s";
+        report(summary.str());
+        measured.emplace().capture(*renderer, lighting, std::move(volume), root, o.probeFrames);
+        renderer.reset();
+    }
+#endif
     std::ofstream progress;
     progress.exceptions(std::ios::failbit | std::ios::badbit);
     progress.open(root / "progress.csv");
@@ -297,6 +348,9 @@ int run(const Options& o) {
     report("Mean linear luminance " + std::to_string(mean(beauty)) + "   indirect " +
            std::to_string(mean(indirect)));
     if (gpu) compareImages(root, *gpu, tracer, lighting, beauty, direct, indirect);
+#ifdef PATH_VULKAN
+    if (measured) measured->compare(root, tracer, *gpu, beauty, lighting.exposure);
+#endif
     report("Completed in " + std::to_string(seconds(start)) + " s");
     return 0;
 }

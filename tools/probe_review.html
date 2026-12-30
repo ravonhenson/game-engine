@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Diffuse lighting · Renderer</title>
+<style>
+:root{color-scheme:dark;--bg:#101416;--card:#192023;--edge:#344146;--dim:#adbbc0;--gold:#ffcc86;--green:#87ddbb;--muted:#89adc4}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:#f3f6f8;font:15px/1.5 system-ui,sans-serif}
+main{max-width:1560px;width:94%;margin:24px auto 40px}
+header,nav,.line,.controls,.stats{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+h1,h2,p{margin:0}h1{font-size:clamp(28px,3vw,40px);letter-spacing:-.035em;font-weight:620}
+.sub,small,.hint{color:var(--dim);font-size:13px}
+.eyebrow{font-size:11px;letter-spacing:.14em;text-transform:uppercase;font-weight:650;color:var(--green)}
+nav{border-top:1px solid var(--edge);padding:16px 0;margin-top:16px}
+button,select,input{font:inherit;accent-color:var(--green)}
+button,select{padding:8px 13px;background:var(--card);color:inherit;border:1px solid var(--edge);border-radius:6px;cursor:pointer;font-size:14px}
+button:hover,select:hover{border-color:var(--green)}
+button[aria-pressed=true]{background:var(--green);color:#12241c;border-color:var(--green);font-weight:600}
+#scenes,#terms,#modes{display:flex;flex-wrap:wrap;gap:6px}
+#terms{margin-bottom:14px}
+#terms button{font-size:13px;padding:5px 10px}#terms button[aria-pressed=true]{background:#e4ecee;border-color:#e4ecee}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(315px,360px);gap:18px;align-items:start}
+#viewport{background:#080b0c;border:1px solid var(--edge);border-radius:8px;padding:10px}
+#frame{position:relative;max-width:100%;margin:auto;overflow:hidden;background:#000;touch-action:none;cursor:ew-resize;user-select:none}
+#frame img,#frame canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:fill;pointer-events:none}
+#frame #a,#frame #b{position:absolute;inset:0}
+#frame #a{clip-path:inset(0 calc(100% - var(--cut)) 0 0)}
+#divider{position:absolute;left:var(--cut);inset-block:0;width:2px;background:white;box-shadow:0 0 6px #000}
+#divider::after{content:"‹  ›";white-space:pre;position:absolute;top:50%;left:1px;padding:0 7px 3px;transform:translate(-50%,-50%);background:white;color:#111;border-radius:20px;font-size:17px;font-weight:bold}
+.badge{position:absolute;top:10px;padding:5px 10px;color:white;background:#0c1317da;border-radius:5px;font:600 12px/1.45 system-ui;border:1px solid #ffffff40;pointer-events:none}
+#left{left:10px}#right{right:10px}
+#slider{width:100%;margin:12px 0 3px}
+.controls{margin:12px 0}#exposure{display:flex;align-items:center;gap:8px}
+#exposure input{width:115px}
+[hidden]{display:none!important}
+aside{background:var(--card);border-radius:8px;padding:19px;border:1px solid var(--edge)}
+h2{font-size:19px;font-weight:600}
+#change{font-size:26px;letter-spacing:-.03em;margin-top:4px;font-weight:620}
+.good{color:var(--green)}.warm{color:var(--gold)}
+.stats{font-size:19px;font-weight:560;margin:12px 0}
+.stats div{flex:1}.stats small{display:block;font-weight:400}
+table{border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:13px;width:100%;margin:12px 0}
+td,th{padding:6px 4px;text-align:right;border-bottom:1px solid var(--edge)}
+td:first-child,th:first-child{text-align:left}
+th{font-size:12px;color:var(--dim);font-weight:500}
+tr.active{background:#27353b;font-weight:650}
+tbody tr:hover{background:#283b41;cursor:pointer}
+#detail,#sample{border-top:1px solid var(--edge);margin-top:15px;padding-top:14px}
+#sample{font-variant-numeric:tabular-nums}
+#readout{white-space:pre;font:13px/1.6 Consolas,monospace;color:#dce7ea;overflow:auto}
+#detail p{margin-top:6px}
+#note{margin:12px 0;color:#ccd5d9;max-width:90ch}
+#meta{color:var(--dim);font-variant-numeric:tabular-nums}
+@media(max-width:940px){.layout{grid-template-columns:1fr}aside{padding:14px}main{width:95%;margin-top:14px}}
+</style>
+</head>
+<body>
+<main>
+<header><div><div class="eyebrow">Renderer &nbsp; / &nbsp; DDGI &nbsp; · &nbsp; Step 1</div><h1>Diffuse lighting</h1></div>
+</header>
+<div id="scenes" role="group" aria-label="Scene" style="margin-top:14px"></div>
+<nav><div id="modes" role="group" aria-label="Style"></div><div id="meta"></div></nav>
+<div class="layout">
+<section>
+<div id="terms" role="group" aria-label="Light contribution"></div>
+<div id="viewport"><div id="frame" style="--cut:48%">
+<div id="b"></div><div id="a"></div><div id="divider"></div>
+<div class="badge" id="left"></div><div class="badge" id="right"></div>
+</div><input type="range" id="slider" min="0" max="100" value="48" step=".1" aria-label="Comparison divider"></div>
+<div class="controls">
+<div><select id="pair" aria-label="Comparison">
+<option value="0">GI off / GI on</option><option value="1">GI on / Path traced</option><option value="2">GI off / Path traced</option></select> <button id="swap">Swap sides</button></div>
+<label id="exposure"><span class="sub">Exposure</span><input type="range" id="ev" min="-4" max="6" step=".25" value="0"><output id="stops"></output><button id="reset" type="button">Reset</button></label>
+</div>
+<p id="note"></p><p class="hint">Drag the divider or focus the slider and use the arrow keys. Select a row to inspect a lighting contribution.</p>
+</section>
+<aside>
+<div class="eyebrow">Realistic shading &nbsp; / &nbsp; Linear HDR</div>
+<div id="change"></div><p id="metric" class="sub"></p>
+<div class="stats"><div><small>GI off</small><span id="off"></span></div><div><small>GI on</small><span id="on"></span></div></div>
+<div class="line"><h2>RGB error</h2><select id="measure" aria-label="Error metric"><option value="mae_rgb">MAE</option><option value="rmse_rgb">RMSE</option></select></div>
+<table><thead><tr><th>Contribution</th><th>GI off</th><th>GI on</th></tr></thead><tbody id="rows"></tbody></table>
+<p id="mask" class="sub"></p>
+<div id="detail"><h2>CPU probe fill</h2><p id="grid"></p><p id="timing" class="sub"></p><p id="visibility" class="sub"></p></div>
+<div id="sample"><h2>Pixel luminance</h2><p class="hint">Move over the image to compare linear values.</p><div id="readout"></div></div>
+</aside>
+</div>
+</main>
+<script>
+const runs=/*PROBE_DATA*/[];
+for(const run of runs)for(const record of Object.values(run.images)){
+  if(record.copy)record.rgb=runs[record.copy[0]].images[record.copy[1]].rgb;
+}
+const $=id=>document.getElementById(id);
+const terms={beauty:'Full image',diffuse:'Diffuse total',bounce:'Bounce',sky:'Sky',emitters:'Emitters',primary:'Direct',specular:'Reflections',error:'Diffuse error',coverage:'Coverage'};
+const notes={
+beauty:'The real-time image includes direct light, diffuse illumination and environment reflections. The black side of the metal sphere still needs scene reflections. Local lights still lack real-time direct shadows.',
+diffuse:'The sum of diffuse sky, light reflected by other surfaces and direct light from visible emitters. The baseline uses diffuse environment lighting.',
+bounce:'Incoming light reflected by at least one other surface. Look for wall color on the floor, block and ceramic sphere. Black here means no diffuse transfer.',
+sky:'Directly visible sky at the receiving surface. Sheltered areas should darken while exposed areas stay bright.',
+emitters:'Light arriving directly from emissive geometry. The probes approximate the ceiling panel at grid resolution. Its own visible glow appears under Direct.',
+primary:'Sun, punctual lights, direct highlights and visible emission. The two Vulkan images should match. The path tracer also tests whether local lights are blocked.',
+specular:'Reflected light excluding direct sun and punctual highlights. Probes only change diffuse light. The real-time path still uses environment reflections.',
+error:'Absolute RGB difference from the traced diffuse result. Darker means closer. The table uses linear light before display exposure and excludes background and partial coverage.',
+coverage:'Yellow and white indicate coverage with at least one visible probe. Red indicates a covered point with no visible neighbors. Black is outside the grid or background. Blue intensity encodes the weight.',
+toon:'Probe light enters the toon shading as diffuse fill. These are resolved frames with the same direct lights and style settings. The error table measures the realistic shader.',
+zine:'Probe lighting changes the printed tone. Ink, print layer and depth stay independent. The error table measures the realistic shader.'};
+const styles={pbr:'Realistic',toon:'Toon',zine:'Zine'},sides={off:'GI off',on:'GI on',reference:'Path traced'};
+const pairs=[['off','on'],['on','reference'],['off','reference']];
+let scene=0,style='pbr',term='beauty',flip=false,cut=48,channels=new Map(),spot=[.5,.5];
+const fmt=n=>n===0?'0':n>=.0001&&n<1000?Number(n.toPrecision(4)).toString():n.toExponential(2);
+const pct=v=>(100*v).toFixed(1)+'%';
+function buttons(id,items,active,fn){
+  const itemsDOM=Object.entries(items).map(([k,v])=>{
+    const b=document.createElement('button');
+    b.textContent=v; b.setAttribute('aria-pressed',k===String(active));
+    b.addEventListener('click',()=>fn(k));return b;
+  });
+  $(id).replaceChildren(...itemsDOM);
+}
+function showTerm(k){style='pbr';term=k;render()}
+function wipe(x){
+  cut=Math.min(100,Math.max(0,x));
+  $('frame').style.setProperty('--cut',cut+'%');$('slider').value=cut;
+}
+function channel(key){
+  if(!channels.has(key)){
+    const data=atob(runs[scene].images[key].rgb);
+    const bytes=new Uint8Array(data.length);
+    for(let j=0;j<data.length;++j)bytes[j]=data.charCodeAt(j);
+    channels.set(key,new Float32Array(bytes.buffer));
+  }
+  return channels.get(key);
+}
+function display(x){
+  x=Math.max(0,x);
+  const t=Math.max(0,Math.min(1,x*(2.51*x+.03)/(x*(2.43*x+.59)+.14)));
+  return 255*(t<=.0031308?12.92*t:1.055*Math.pow(t,1/2.4)-.055);
+}
+function show(id,key){
+  const run=runs[scene],record=run.images[key];
+  if(!record.rgb){
+    const img=new Image();img.alt=key.replaceAll('_',' ');img.src=record.png;
+    $(id).replaceChildren(img);return;
+  }
+  const src=channel(key),canvas=document.createElement('canvas');
+  const w=canvas.width=run.width,h=canvas.height=run.height;
+  const ctx=canvas.getContext('2d'),pixels=ctx.createImageData(w,h);
+  const gain=key==='coverage'?1:run.exposure*2**Number($('ev').value);
+  for(let y=0;y<h;++y)for(let x=0;x<w;++x){
+    const i=3*((h-1-y)*w+x),j=4*(y*w+x);
+    for(let c=0;c<3;++c)pixels.data[j+c]=display(src[i+c]*gain);
+    pixels.data[j+3]=255;
+  }
+  ctx.putImageData(pixels,0,0);$(id).replaceChildren(canvas);
+}
+function meter(u,v){
+  spot=[u,v];
+  if($('sample').hidden)return;
+  const {width:w,height:h}=runs[scene],x=Math.min(w-1,Math.max(0,Math.floor(u*w))),y=Math.min(h-1,Math.max(0,Math.floor(v*h)));
+  const i=3*((h-1-y)*w+x);
+  const lines=['x '+x+'   y '+y];
+  for(const [side,label] of Object.entries(sides)){
+    const src=channel(term+'_'+side);
+    const l=.2126*src[i]+.7152*src[i+1]+.0722*src[i+2];
+    lines.push(label.padEnd(15)+fmt(l));
+  }
+  $('readout').textContent=lines.join('\n');
+}
+function images(){
+  const run=runs[scene],mode=style==='pbr'?term:style;
+  const single=mode==='coverage',noReference=single||mode==='error'||style!=='pbr';
+  $('pair').hidden=noReference;$('slider').hidden=$('divider').hidden=$('swap').hidden=$('right').hidden=single;
+  const pair=pairs[noReference?0:Number($('pair').value)].slice();
+  if(flip)pair.reverse();
+  const [a,b]=pair.map(s=>single?'coverage':mode+'_'+s);
+  $('sample').hidden=noReference||!run.images[a].rgb;
+  $('exposure').hidden=single||!run.images[a].rgb;
+  $('stops').textContent=Number($('ev').value).toFixed(2)+' EV';
+  $('left').textContent=single?'Probe coverage':sides[pair[0]];
+  $('right').textContent=sides[pair[1]];
+  $('a').hidden=single;
+  if(!single)show('a',a);
+  show('b',b);
+  $('note').textContent=notes[mode];
+  meter(...spot);
+}
+function metrics(){
+  const run=runs[scene],m=run.metrics,key=$('measure').value;
+  const which=style!=='pbr'||term==='error'||term==='coverage'?'diffuse':term;
+  const change=$('change'),a=m[which+'_off'][key],b=m[which+'_on'][key];
+  change.className=a===b?'':b<a?'good':'warm';
+  change.textContent=a===b?'Unchanged':a===0?'New error':pct(Math.abs(1-b/a))+(b<a?' lower':' higher');
+  $('metric').textContent=terms[which]+' · '+(key==='mae_rgb'?'Mean absolute error':'Root mean square error');
+  $('on').textContent=fmt(b);$('off').textContent=fmt(a);
+  $('rows').replaceChildren();
+  for(const [k,title] of Object.entries(terms)){
+    if(!m[k+'_off'])continue;
+    const row=document.createElement('tr'),base=m[k+'_off'][key],measured=m[k+'_on'][key];
+    row.className=k===which?'active':'';
+    row.insertCell().textContent=title;row.insertCell().textContent=fmt(base);
+    const cell=row.insertCell();cell.textContent=fmt(measured);cell.className=base===measured?'':measured<base?'good':'warm';
+    row.addEventListener('click',()=>showTerm(k));$('rows').append(row);
+  }
+  $('mask').textContent=run.coverage.opaque_pixels.toLocaleString()+' common opaque pixels. Lower is better.';
+}
+function render(){
+  const run=runs[scene];
+  buttons('scenes',runs.map(r=>r.label),scene,k=>{scene=Number(k);channels.clear();$('ev').value=0;render()});
+  buttons('modes',styles,style,k=>{style=k;render()});
+  buttons('terms',terms,term,showTerm);$('terms').hidden=style!=='pbr';
+  $('meta').textContent=run.width+' × '+run.height+' · '+run.grid+' × '+run.grid+' grid · '+run.spp.toLocaleString()+' spp reference';
+  $('frame').style.aspectRatio=run.width+'/'+run.height;
+  const ratio=run.width/run.height;
+  $('frame').style.width='min(100%, max(320px, calc('+ratio+' * (100vh - 390px))))';
+  $('grid').textContent=run.volume.replaceAll('x',' × ')+' · '+(run.bytes/1048576).toFixed(2)+' MiB · '+fmt(run.spacing)+' spacing';
+  $('timing').textContent=run.passes+' × 64 rays per probe · '+fmt(run.seconds)+' s offline fill';
+  $('visibility').textContent=pct(run.coverage.inside_fraction)+' in volume · '+ (run.coverage.blocked_fraction*100).toFixed(3)+'% fully blocked';
+  metrics();images();
+}
+$('pair').onchange=images;$('measure').onchange=metrics;
+$('swap').onclick=()=>{flip=!flip;images()};
+$('ev').oninput=images;$('reset').onclick=()=>{$('ev').value=0;images()};
+$('slider').oninput=e=>wipe(e.target.value);
+const frame=$('frame');
+function pointer(e){
+  const rect=frame.getBoundingClientRect(),u=(e.clientX-rect.left)/rect.width,v=(e.clientY-rect.top)/rect.height;
+  if(frame.hasPointerCapture(e.pointerId))wipe(100*u);
+  meter(u,v);
+}
+frame.onpointerdown=e=>{frame.setPointerCapture(e.pointerId);pointer(e)};
+frame.onpointermove=pointer;
+render();
+</script>
+</body>
+</html>

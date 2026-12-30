@@ -104,6 +104,7 @@ bool VulkanState::releaseAssets() {
     for (auto& slot : frames) {
         slot.data.targets = {};
         slot.data.resetStaging();
+        if (slot.data.probes && resources.bindProbes(slot.data, {}) != VK_SUCCESS) return false;
         slot.clusters.release();
         slot.geometry.release();
     }
@@ -202,7 +203,7 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
         }
 
         return motion.prepare(resources, camera, lighting, target.extent, renderSize, draws,
-                              population, graph.temporalPrevious(lighting.effect));
+                              population, graph.temporalPrevious(lighting));
     };
     if (scene_) {
         // Assemble CPU history while the GPU may still own the next writable slot.
@@ -218,6 +219,7 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
         VK_TRY(context.wait(commands.submission));
     }
     if (data.transientStaging) data.resetStaging();
+    if (scene_) VK_TRY(resources.bindProbes(data, lighting.probes));
     resources.freeRetired(commands.submission);
     uint32_t imageIndex = 0;
     VkResult acquired;
@@ -337,7 +339,7 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
     commands.submission   = submission;
     stats.submitted       = submission;
     const auto priorBytes = resources.uploads.bytes;
-    resources.submitted(submission);
+    resources.submitted(submission, data);
     graph.submitted(submission, slot, geometry.snapshot);
     if (scene_) motion.submitted(submission);
     profiler.submitted(submission, resources.uploads.bytes - priorBytes);

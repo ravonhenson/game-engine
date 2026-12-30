@@ -41,12 +41,23 @@ struct Sum {
 };
 struct Pixel {
     Sum direct, environment, indirect, blockedSky;
+    Sum primary, diffuseSky, diffuseBounce, diffuseEmitters, reflectedSpecular;
     uint32_t covered{};
     void add(const Sample& s) {
         direct.add(s.direct);
         environment.add(s.environment);
         indirect.add(s.indirect);
         blockedSky.add(s.blockedSky);
+        if (s.hit) {
+            primary.add(s.primary);
+            diffuseSky.add(s.diffuseSky);
+            diffuseBounce.add(s.diffuseBounce);
+            diffuseEmitters.add(s.diffuseEmitters);
+            reflectedSpecular.add(high((s.direct - s.primary - s.diffuseEmitters) +
+                                           (s.environment - s.diffuseSky) +
+                                           (s.indirect - s.diffuseBounce),
+                                       {}));
+        }
         covered += s.hit;
     }
 };
@@ -204,6 +215,11 @@ const Stats& PathTracer::stats() const {
 void PathTracer::render(const Camera& c, const Lighting& l, const Settings& s, uint32_t samples) {
     impl_->render(c, l, s, samples);
 }
+std::shared_ptr<const ProbeVolume> PathTracer::fill_probes(const ProbeGrid& grid,
+                                                           const Lighting& lighting,
+                                                           const ProbeSettings& settings) const {
+    return detail::fill(impl_->world, impl_->workers, grid, lighting, settings);
+}
 Image PathTracer::image(Layer layer) const {
     const uint32_t n = stats().samples;
     if (!n) return {};
@@ -215,6 +231,13 @@ Image PathTracer::image(Layer layer) const {
             case Layer::direct: result.pixels.push_back(p.direct.mean(n)); break;
             case Layer::indirect: result.pixels.push_back(p.indirect.mean(n)); break;
             case Layer::environment: result.pixels.push_back(p.environment.mean(n)); break;
+            case Layer::primary: result.pixels.push_back(p.primary.mean(n)); break;
+            case Layer::diffuse_sky: result.pixels.push_back(p.diffuseSky.mean(n)); break;
+            case Layer::diffuse_bounce: result.pixels.push_back(p.diffuseBounce.mean(n)); break;
+            case Layer::diffuse_emitters: result.pixels.push_back(p.diffuseEmitters.mean(n)); break;
+            case Layer::reflected_specular:
+                result.pixels.push_back(p.reflectedSpecular.mean(n));
+                break;
             case Layer::unoccluded_sky:
                 result.pixels.push_back(p.environment.mean(n) + p.blockedSky.mean(n));
                 break;

@@ -9,11 +9,14 @@ namespace sandbox {
 // The sandbox owns the slot order and parameter conventions for its shaders.
 inline constexpr engine::EffectId pbr{}, toon{1}, unlit{2}, zine{3};
 inline const std::array programs{
-    engine::EffectProgram{SANDBOX_SHADER_DIR "toon.frag.spv",
-                          SANDBOX_SHADER_DIR "toon_resolve.frag.spv"},
+    engine::EffectProgram{.surface             = SANDBOX_SHADER_DIR "toon.frag.spv",
+                          .resolve             = SANDBOX_SHADER_DIR "toon_resolve.frag.spv",
+                          .emissive_parameters = true},
     engine::EffectProgram{SANDBOX_SHADER_DIR "unlit.frag.spv", {}},
-    engine::EffectProgram{SANDBOX_SHADER_DIR "zine.frag.spv",
-                          SANDBOX_SHADER_DIR "zine_resolve.frag.spv", true}};
+    engine::EffectProgram{.surface             = SANDBOX_SHADER_DIR "zine.frag.spv",
+                          .resolve             = SANDBOX_SHADER_DIR "zine_resolve.frag.spv",
+                          .packed              = true,
+                          .emissive_parameters = true}};
 
 inline void outline(engine::Material& material, float print_layer = 0) {
     material.parameters = {1, print_layer, 0};

@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "assets/mesh.h"
+#include "engine/probe_volume.h"
 #include "vulkan/check.h"
 #include "vulkan/environment.h"
 
@@ -22,12 +23,16 @@ struct FrameUniforms {
     uint32_t frameInfo[4];
     ClusterUniforms clusters;
     TemporalUniforms temporal;
+    float probeOrigin[4];
+    uint32_t probeGrid[4];
 };
 static_assert(offsetof(FrameUniforms, parameters) == 160 &&
               offsetof(FrameUniforms, shadowCenter) == 288 &&
               offsetof(FrameUniforms, frameInfo) == 304 &&
               offsetof(FrameUniforms, clusters) == 320 &&
-              offsetof(FrameUniforms, temporal) == 368 && sizeof(FrameUniforms) == 464);
+              offsetof(FrameUniforms, temporal) == 368 &&
+              offsetof(FrameUniforms, probeOrigin) == 464 &&
+              offsetof(FrameUniforms, probeGrid) == 480 && sizeof(FrameUniforms) == 496);
 static_assert(sizeof(Object) == 128);
 
 void Allocation::release(VkDevice device) {
@@ -155,7 +160,7 @@ VkResult Resources::init(VkCommandBuffer cmd, uint32_t frameCount, const assets:
     vkGetPhysicalDeviceProperties(physical, &props);
     maxStorageBytes = props.limits.maxStorageBufferRange;
     maxLights       = maxStorageBytes / 64;  // Four vec4s per light in frame.glsl.
-    VkDescriptorSetLayoutBinding bindings[14]{};
+    VkDescriptorSetLayoutBinding bindings[15]{};
     for (unsigned i = 0; i < std::size(bindings); ++i)
         bindings[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
                        VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
@@ -174,7 +179,7 @@ VkResult Resources::init(VkCommandBuffer cmd, uint32_t frameCount, const assets:
         VK_TRY(vkCreateDescriptorSetLayout(device, &spec, nullptr, &indexedLayout));
     }
     // Separate compute layout keeps culling and lighting storage bindings independent.
-    for (uint32_t i : {7u, 8u})
+    for (uint32_t i : {7u, 8u, 14u})
         bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
                        nullptr};
     layoutInfo.bindingCount = std::size(bindings);
@@ -184,7 +189,7 @@ VkResult Resources::init(VkCommandBuffer cmd, uint32_t frameCount, const assets:
     const VkDescriptorPoolSize sizes[] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, frameCount},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, frameCount * uint32_t(11 + assets::map_count)},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, frameCount * 2}};
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, frameCount * 3}};
     const VkDescriptorPoolCreateInfo poolInfo{
         .sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets       = 2 * frameCount,
@@ -251,6 +256,42 @@ VkResult Resources::initFrame(FrameResources& frame) {
     auto mask        = alloc;
     mask.pSetLayouts = &layout;
     return vkAllocateDescriptorSets(device, &mask, &frame.confidenceSet);
+}
+
+VkResult Resources::bindProbes(FrameResources& frame,
+                               const std::shared_ptr<const engine::ProbeVolume>& volume) {
+    // Only the owner of this retired slot changes its descriptor. Both slots
+    // can reference the same immutable, device-local upload while in flight.
+    if (frame.probeDescriptor && (frame.probes ? frame.probes->source == volume : !volume)) {
+        if (frame.probes && frame.probes->pending) uploadsPending = true;
+        return VK_SUCCESS;
+    }
+    std::shared_ptr<ProbeUpload> next;
+    if (volume) {
+        next = latestProbes.lock();
+        if (!next || next->source != volume) {
+            const auto bytes = volume->data().size_bytes();
+            if (bytes > maxStorageBytes) return VK_ERROR_FEATURE_NOT_PRESENT;
+            next = std::make_shared<ProbeUpload>();
+            VK_TRY(makeStorage(next->buffer, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT));
+            next->source = volume;
+            latestProbes = next;
+        }
+        if (next->pending) uploadsPending = true;
+    }
+    // The zero dimensions in FrameUniforms disable access to this dummy binding.
+    const auto& storage = next ? next->buffer : frame.camera;
+    const VkDescriptorBufferInfo info{storage.handle, 0, storage.capacity};
+    const VkWriteDescriptorSet write{.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                     .dstSet          = frame.frameSet,
+                                     .dstBinding      = 14,
+                                     .descriptorCount = 1,
+                                     .descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                     .pBufferInfo     = &info};
+    vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+    frame.probes          = std::move(next);
+    frame.probeDescriptor = true;
+    return VK_SUCCESS;
 }
 
 static void bindImages(VkDevice device, VkDescriptorSet set, uint32_t first,
@@ -644,6 +685,11 @@ VkResult Resources::recordUploads(VkCommandBuffer cmd, FrameResources& frame) {
             bytes    = imageOffset(bytes) + image->payload;
             imported = true;
         }
+    const bool probeUpload = frame.probes && frame.probes->pending;
+    if (probeUpload) {
+        bytes    = imageOffset(bytes) + frame.probes->buffer.capacity;
+        imported = true;
+    }
     if (!bytes) {
         uploadsPending = false;
         return VK_SUCCESS;
@@ -681,20 +727,36 @@ VkResult Resources::recordUploads(VkCommandBuffer cmd, FrameResources& frame) {
         copyImage(cmd, staging, *image, offset, image->mips);
         offset += image->payload;
     }
+    if (probeUpload) {
+        offset          = imageOffset(offset);
+        const auto data = frame.probes->source->data();
+        std::memcpy(static_cast<std::byte*>(mapped) + offset, data.data(), data.size_bytes());
+        const VkBufferCopy copy{offset, 0, data.size_bytes()};
+        vkCmdCopyBuffer(cmd, staging.handle, frame.probes->buffer.handle, 1, &copy);
+    }
     vkUnmapMemory(device, staging.memory);
     const VkMemoryBarrier barrier{
         .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT};
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0,
-                         1, &barrier, 0, nullptr, 0, nullptr);
+        .dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
+                         (probeUpload ? VkAccessFlags(VK_ACCESS_SHADER_READ_BIT) : 0u)};
+    const auto consumers =
+        VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
+        (probeUpload ? VkPipelineStageFlags(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT) : 0u);
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, consumers, 0, 1, &barrier, 0, nullptr,
+                         0, nullptr);
     return VK_SUCCESS;
 }
-void Resources::submitted(uint64_t submission) {
+void Resources::submitted(uint64_t submission, const FrameResources& frame) {
     lastSubmission = submission;
     if (!uploadsPending) return;
     uploadsPending = false;
     ++uploads.batches;
+    if (frame.probes && frame.probes->pending) {
+        frame.probes->pending = false;
+        ++uploads.probe_volumes;
+        uploads.bytes += frame.probes->buffer.capacity;
+    }
     for (auto& mesh : meshes)
         if (mesh && !mesh->pending.empty()) {
             ++uploads.meshes;
@@ -799,15 +861,26 @@ VkResult Resources::updateCamera(Buffer& camera, const engine::Camera& eye, floa
         {historyValid ? 1u : 0u, light.light_id.value, lighting.sun_id.value,
          uint32_t(lighting.points.size() + lighting.spots.size())},
         clusters,
-        temporal};
+        temporal,
+        {},
+        {}};
+    if (lighting.probes) {
+        const auto& grid     = lighting.probes->grid();
+        frame.probeOrigin[0] = grid.origin.x;
+        frame.probeOrigin[1] = grid.origin.y;
+        frame.probeOrigin[2] = grid.origin.z;
+        frame.probeOrigin[3] = grid.spacing;
+        std::copy(grid.counts.begin(), grid.counts.end(), frame.probeGrid);
+    }
+    frame.probeGrid[3] = uint32_t(lighting.lighting_view);
     return camera.write(&frame, sizeof(frame));
 }
-MaterialData Resources::material(const engine::Material& mat, uint32_t effect,
-                                 bool instanced) const {
+MaterialData Resources::material(const engine::Material& mat, uint32_t effect, bool instanced,
+                                 bool emissiveParameters) const {
     const auto& texture = textures[mat.texture.id - 1];
     // Keep the object within Vulkan's 128-byte push constant guarantee. The
-    // built-in PBR pass uses its three material parameters for emissive RGB.
-    const bool glow   = effect == 0 && mat.emissive != engine::Vec3{};
+    // built-in PBR pass and opt-in effects use the parameters for emissive RGB.
+    const bool glow   = emissiveParameters && mat.emissive != engine::Vec3{};
     const auto params = glow ? mat.emissive : mat.parameters;
     auto flags        = uint32_t(instanced) | (uint32_t(texture.normalXY) << 1) |
                  (uint32_t(mat.vertex_colors) << 2) | (uint32_t(glow) << 3) |
@@ -832,7 +905,7 @@ void Resources::draw(VkCommandBuffer cmd, VkPipelineLayout pipelineLayout, const
                      Batch batch) {
     const auto& mesh    = *meshes[item.mesh.id - 1];
     const auto& texture = textures[item.material.texture.id - 1];
-    const auto data     = material(item.material, batch.defaultSurface ? 0u : 1u, batch.enabled);
+    const auto data     = material(item.material, 0, batch.enabled, batch.emissiveParameters);
     const Object object{
         item.matrix(),
         data.tint,

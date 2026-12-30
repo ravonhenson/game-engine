@@ -1,6 +1,6 @@
 # Renderer
 
-See the [renderer roadmap](../../docs/RENDERER_ROADMAP.md) for the six stages and their review criteria.
+See the [renderer roadmap](../../docs/RENDERER_ROADMAP.md) for the six implemented stages and the [real-time lighting plan](../../docs/RENDERER_ROADMAP.md#real-time-lighting-roadmap).
 
 The [renderer](include/engine/engine.h) provides PBR, a shadow pass and a fullscreen tone mapper. An application can replace the fragment shader for surfaces, the fullscreen pass, or both. The engine still owns vertex inputs, depth testing, textures, the HDR target and presentation.
 
@@ -261,7 +261,59 @@ Each call copies the active light values and adds that many samples per pixel. T
 
 Use a fixed mesh for each instance. Resolve LOD and bake any desired pose before tracing. The tracer rejects custom surface and fullscreen effects. It supports the built-in metallic-roughness model, normal and emission maps, vertex color, alpha masks and stochastic opacity. Unlit color is visible to the camera only. Glass refraction, volumes and live skinning are outside this model. Finest-mip bilinear lookups can differ from GPU filtering. Baked occlusion is omitted because rays evaluate visibility.
 
-The tracer casts local light shadows and lets emissive geometry light other surfaces. Vulkan currently has neither contribution. `Lighting::shadows` controls the sun and `Draw::cast_shadows` applies to sun and punctual shadow rays. Geometry still occludes sky and mesh illumination and participates in subsequent bounces. Keep these differences in mind when interpreting the HDR errors. The reference runs without temporal filtering or denoising.
+The tracer casts local light shadows and lets emissive geometry light other surfaces. The Vulkan baseline has unshadowed local lights. Optional diffuse probes can carry mesh illumination. `Lighting::shadows` controls the sun and `Draw::cast_shadows` applies to sun and punctual shadow rays. Geometry still occludes sky and mesh illumination and participates in subsequent bounces. Keep these differences in mind when interpreting the HDR errors. The reference runs without temporal filtering or denoising.
+
+## Diffuse probe lighting
+
+The first [DDGI step](../../docs/RENDERER_ROADMAP.md#ddgi-build-order) is an optional static volume and a world-space lookup. The CPU fill is for validation and offline use. Gameplay can leave `Lighting::probes` empty. The Vulkan device requires no ray tracing extensions for either path. The planned live update pass will require hardware ray tracing.
+
+### Supplying a volume
+
+Link `engine_probes` for the CPU [volume type](include/engine/probe_volume.h) and lookup, or `engine_path_tracer` for the [offline fill](path/probe_fill.cpp). The renderer links the volume library and can consume a supplied snapshot without the path tracer. Upload the same [static scene](../assets/include/assets/model_scene.h) to the renderer before moving it into the tracer. Set the matching panorama when opening the window.
+
+```cpp
+#include <utility>
+#include "engine/engine.h"
+#include "engine/path_tracer.h"
+
+bool draw_with_probes(engine::Engine& app, engine::StaticScene scene,
+                      const engine::Camera& camera, engine::Lighting lighting) {
+    const auto draws = app.upload_scene(scene);
+    if (draws.empty()) return false;
+    engine::trace::PathTracer tracer(std::move(scene));
+    const engine::ProbeGrid grid{{-1.1f, -.1f, -1.1f}, .2f, {12, 12, 12}};
+    lighting.probes = tracer.fill_probes(grid, lighting);
+    return app.render(camera, draws, {}, lighting);
+}
+```
+
+Keep the draws and snapshot across frames. Call `fill_probes` outside the render loop and replace the snapshot when geometry, transforms, emitters, sky or lights change. Moving the camera needs no refill. Use `Lighting::points` and `spots` to share local lights with the tracer. The separate legacy light argument to `render` has no counterpart in the CPU scene. `lighting.probes.reset()` restores ordinary shading. Changing the snapshot or diagnostic view invalidates previous color and temporal AA history on the next accepted submission.
+
+- **Grid.** The origin is the first center. Spacing is uniform. Each axis needs at least two centers. Linear storage varies X fastest, then Y and Z. Include space for probes on the visible side of exterior faces. Even a covered surface can have all its neighbors inside a solid if the grid only fits the inside of the mesh.
+- **Fill.** Every pass casts 64 rotated Fibonacci directions at every center. The CPU integrator also traces secondary paths, light connections and visibility rays. `ProbeSettings::passes` repeats the offline estimate with fresh rotations. `bounces` counts scattering events after the receiver. Zero still collects sky and first-hit emission. Neither the existing probes nor the camera film feeds this estimate. Worker count does not change the sequence.
+- **Data.** Each probe stores a 6×6 octahedral map of incoming irradiance divided by π. Separate RGB channels hold sky misses, reflected radiance and first-hit mesh emission. A 12×12 map stores the mean distance and mean squared distance in each direction. Only distance is capped at twice the spacing. A probe occupies 2,880 bytes in the shared CPU and shader layout.
+- **Lookup.** [CPU](probe_volume.cpp) and [GLSL](shaders/probes.glsl) use the eight corners around the surface biased 0.12 spacings along its geometric normal. Multiply each trilinear weight by a smooth function of the corner's signed distance from the receiver plane. This keeps weights stable across flat walls and gives less weight to probes behind them. For distances beyond the mean, cube the one-sided Chebyshev visibility bound and reject values below 0.1 before normalization. Bilinear taps fold across octahedral seams. Outside the half-cell border the application keeps its fallback. Inside with every neighbor blocked the result is black.
+- **Submission.** A [device-local buffer](vulkan/resources.cpp) at set 0 binding 14 uses the ordinary upload command buffer. Both timeline-protected slots can share it. `stats().uploads.probe_volumes` counts successful uploads. The graph reads it in the scene pass. A disabled volume uses an existing buffer for a never-read descriptor. The engine rejects volumes above the device's `maxStorageBufferRange` before acquiring a swapchain image.
+
+### Consuming probe light
+
+The [PBR shader](shaders/scene.frag) applies the receiving material's diffuse color, metallic factor and normal-incidence Fresnel. Probe irradiance replaces diffuse environment light, including the sky gain and geometric visibility already in the fill. Baked occlusion still affects the diffuse environment fallback and specular IBL. Sun, local lights, visible glow and reflected specular remain independent.
+
+A custom surface can include `probes.glsl` after `surface.glsl`. Call `sampleProbes(world, unitShadingNormal, unitGeometricNormal)`. Use `probeTotal(result)` when `result.weight >= 0`. For example, [toon](../../apps/sandbox/shaders/toon.frag) applies colored fill to its banded shading and [zine](../../apps/sandbox/shaders/zine.frag) uses its luminance for print tone. Both use the clustered local light list. Effects can opt into `EffectProgram::emissive_parameters` to receive the glowing material's RGB in `materialParams` when `surfaceFlags & 8u` is set. Otherwise those three parameters remain application-defined.
+
+### Measuring the result
+
+Use [the six-scene comparison](../../docs/RENDER_BENCHMARKS.md#diffuse-probe-measurements). These PBR views and corresponding camera layers isolate light at the first visible surface. Their sum reconstructs beauty on opaque surfaces, up to floating-point rounding. The original three-layer film remains available.
+
+| `LightingView` | `trace::Layer` | Contribution |
+| --- | --- | --- |
+| `direct` | `primary` | Visible emission, sun and local lights including direct highlights |
+| `diffuse_sky` | `diffuse_sky` | Diffuse response to sky without another surface hit |
+| `diffuse_bounce` | `diffuse_bounce` | Diffuse response to light reflected by other surfaces |
+| `diffuse_emitters` | `diffuse_emitters` | Diffuse response to directly visible emitters |
+| `reflected_specular` | `reflected_specular` | Remaining reflected specular, including the environment |
+
+`LightingView::probe_coverage` returns coverage in red, presence of a visible neighbor in green and clamped weight in blue. Read views from `HdrImage` before exposure and display mapping. Toon and zine previews use their actual resolves. The [CPU tests](../../tests/probe_volume_test.cpp) include independent emitter and reflection integrals, a thin partition, seams, deterministic workers and film independence. [GPU tests](../../tests/probe_rendering.cpp) check pixel parity, slot reuse, replacement, blocked sky, clustered versus all lights and both geometry paths.
 
 ## Directional shadows
 

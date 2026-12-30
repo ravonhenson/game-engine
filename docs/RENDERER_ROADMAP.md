@@ -2,7 +2,7 @@
 
 This is the plan for the shared renderer. Each stage has an observable result and a way to check it. Use the [benchmark scenes](RENDER_BENCHMARKS.md), the globe's streaming route and the animated battlefield as different workloads. Keep one working comparison path while introducing each change.
 
-**Status** — All six stages are implemented. Stage 6 is ready for review.
+**Status** — The original six stages are implemented. [Real-time lighting](#real-time-lighting-roadmap) is in progress. The CPU-filled volume and diffuse lookup are ready for review.
 
 - Stage 1 has [scheduling measurements](RENDER_BENCHMARKS.md#frame-scheduling-comparison), [frame lifecycle notes](../engine/renderer/README.md#frame-lifecycle), an [animation comparison](../tests/frame_slots.cpp) and [recovery tests](../tests/frame_recovery.mm).
 - Stage 2 has [graph measurements](RENDER_BENCHMARKS.md#render-graph-measurements), [resource and history rules](../engine/renderer/README.md#render-graph) and [scene ID conventions](../engine/renderer/README.md#scene-identities).
@@ -10,6 +10,7 @@ This is the plan for the shared renderer. Each stage has an observable result an
 - Stage 4 includes [motion and history rules](../engine/renderer/README.md#temporal-anti-aliasing), [reprojection tests](../tests/temporal_rendering.cpp), [coverage tests](../tests/temporal_quality.cpp) and [moving comparisons](RENDER_BENCHMARKS.md#temporal-rendering-measurements).
 - Stage 5 has [geometry measurements](RENDER_BENCHMARKS.md#gpu-driven-geometry-measurements), [selection and history rules](../engine/renderer/README.md#gpu-driven-geometry), [visibility and recovery tests](../tests/geometry_rendering.cpp) and [HDR comparisons](../tools/bench_geometry.h).
 - Stage 6 has a [reference path tracer](../engine/renderer/README.md#reference-path-tracer), [transport checks](../tests/path_transport.cpp), [geometry checks](../tests/path_geometry.cpp) and [convergence and lighting measurements](RENDER_BENCHMARKS.md#reference-path-tracing-measurements).
+- DDGI step 1 has a [CPU-filled probe volume and common lookup](../engine/renderer/README.md#diffuse-probe-lighting), [pixel parity tests](../tests/probe_rendering.cpp) and [isolated lighting measurements](RENDER_BENCHMARKS.md#diffuse-probe-measurements). GPU tracing starts in step 2.
 
 ## 1. Frame scheduling and synchronization
 
@@ -65,6 +66,46 @@ The renderer shares mesh buffer pages, geometry and material tables. Compute sha
 Render a static scene progressively on the CPU. Share the imported geometry, transforms, materials, lighting, camera and exposure with Vulkan. Traverse two levels of bounding volumes and combine light and material sampling with multiple importance sampling. Accumulate direct light, sky and indirect bounces separately in linear HDR. Record unsupported behavior and restart accumulation when inputs change.
 
 **Review** — Verify convergence on controlled lighting scenes, save repeatable high-sample references and compare real-time bounce lighting against them. Keep any later interactive denoising separate from the reference.
+
+## Real-time lighting roadmap
+
+The four priorities below follow the original six renderer stages. The order and DDGI build sequence are settled. Keep the current Vulkan path as a baseline and compare each addition against the [Stage 6 HDR captures](RENDER_BENCHMARKS.md#reference-path-tracing-measurements) with the same scene, camera, exposure and sampling grid.
+
+### 1. Global illumination
+
+Use **dynamic diffuse global illumination (DDGI)**. Hardware ray tracing is optional. Require it only for live advanced lighting. The ordinary clustered renderer must start and play without ray tracing features, extensions or a probe volume. Keep the CPU path tracer as a validation tool. It can supply a fixed volume without a GPU ray tracing device.
+
+#### DDGI build order
+
+1. **Probe volume and lookup (implemented).** Fill every probe from the CPU path tracer. Interpolate the eight cell corners in world space, using directional distance and squared distance to reject blocked samples. Feed the same diffuse estimate to realistic, toon and zine shading. Replace diffuse sky within coverage, preserve the existing fallback outside, and compare the first visible surface against the independent path-traced camera image.
+2. **GPU acceleration structures and rays.** Build one bottom-level structure per mesh and a top-level structure over objects. Trace 64 rays per probe for every probe. Check hit distances, normals, material IDs, masks, transforms and sky misses against CPU rays before adding shading.
+3. **Hit lighting and blending.** Shade the hits using materials, sun, local lights with visibility, emission and the sky on misses. Accumulate directional light, distance and squared distance. Use 0.97 previous weight and 0.03 new weight for valid history. Initialize new data from observations.
+4. **Last-frame feedback.** Include indirect light from the previous completed probe update at ray hits. Keep read and write volumes distinct and publish only successful updates. Check energy stability and convergence against multi-bounce CPU transport.
+5. **Probe states.** Classify, relocate or disable invalid probes in solids. Reset affected history on changes. Track valid, relocated and inactive counts and test thin walls.
+6. **Fast changes.** Respond to moving lights, edits and streaming without leaving stale illumination. Measure settling, flicker, update time, memory and frame-time spikes.
+7. **Nested grids.** Add scrolling grids with fine spacing near the viewer and coarse spacing farther out. Preserve overlapping cells, initialize exposed cells and blend across boundaries. Test camera cuts, zoom and large worlds.
+
+The live path takes scene geometry, materials, lights and sky into the two-level GPU hierarchy and ray pass. Lighting reads last frame's probes. Blending writes this frame's volume for clustered forward shading and subsequent feedback. The CPU fill bypasses that update loop so lookup and shading can be measured independently.
+
+**Review** — Measure direct light, diffuse sky, diffuse bounce, direct diffuse illumination from emitters and reflected specular separately. Turning off the environment leaves point-light bounces intact. The original tracer's indirect layer also includes glossy transport. Use matched linear HDR contributions to check red and green wall transfer in the point room, the ceiling panel in the area room, and exposed versus sheltered surfaces in Bistro and Sponza.
+
+### 2. Local light shadows
+
+Add direct visibility for point and spot lights in clustered forward shading. Reuse stable light identities and GPU caster selection. Account for casters outside the camera view and budget shadow updates across moving lights.
+
+**Review** — Compare direct light alone in the point-light room and Bistro interior. Move a blocker and a spotlight independently, test cutouts and animated casters, and check shadow stability when the light list changes order or exceeds its budget.
+
+### 3. Scene reflections
+
+Reflect surrounding geometry on glossy and metallic surfaces. Vary sharpness with roughness and handle geometry that moves off screen. Blend with the environment fallback without counting the same specular energy twice.
+
+**Review** — Use the room's metal sphere and FlightHelmet. Compare specular HDR against the tracer while rotating the camera. Check the screen edges, newly visible surfaces and the response to a moving object.
+
+### 4. Area lights
+
+Start with a rectangular emitter matching the ceiling panel in the area-light room. Connect its visible emission, direct diffuse and specular lighting, soft shadows and contribution to GI. Count the panel's energy once.
+
+**Review** — Measure the panel and the receiving surfaces separately. The visible panel alone accounts for all Vulkan lighting in the original room capture. Compare light falloff, reflected shape, penumbra width and bounce while varying panel size and distance.
 
 ## Measurement record
 

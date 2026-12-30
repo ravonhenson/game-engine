@@ -13,6 +13,8 @@ layout(set=0,binding=0) uniform Frame {
     mat4 previousViewProjection; // unjittered
     vec4 temporalJitter; // render-pixel jitter, render dimensions
     uvec4 temporalFrame; // output dimensions, debug view, flags
+    vec4 probeOrigin; // first center in world space, spacing
+    uvec4 probeGrid; // XYZ counts (zero disables the volume), LightingView
 };
 
 // Shared with TemporalUniforms::Flag.

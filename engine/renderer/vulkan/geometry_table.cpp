@@ -68,8 +68,11 @@ VkResult GeometryFrame::build(Resources& r, const Pipelines& pipelines,
             custom,
             indexed};
 
-        return Description{state, mesh, g.revision, r.material(d.material, effect, actor),
-                           d.cast_shadows};
+        return Description{
+            state, mesh, g.revision,
+            r.material(d.material, effect, actor,
+                       effect == 0 || pipelines.effects[effect].program.emissive_parameters),
+            d.cast_shadows};
     };
 
     // A fixed topology is common for imported levels. Check actual handles,

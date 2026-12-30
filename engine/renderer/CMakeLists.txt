@@ -63,7 +63,7 @@ add_library(engine STATIC
     vulkan/vk_renderer.cpp)
 target_include_directories(engine PUBLIC include PRIVATE .)
 target_compile_definitions(engine PRIVATE SHADER_DIR="${shader_output}")
-target_link_libraries(engine PUBLIC engine_scene engine_input engine_profiling engine_render_graph
+target_link_libraries(engine PUBLIC engine_scene engine_probes engine_input engine_profiling engine_render_graph
     PRIVATE engine_asset_io engine_platform Vulkan::Vulkan)
 add_dependencies(engine shaders)
 

@@ -133,7 +133,7 @@ struct TextureMemory {
 };
 // Cumulative transfers in successfully submitted frames, excluding built-ins.
 struct Uploads {
-    uint64_t batches = 0, meshes = 0, images = 0, bytes = 0;
+    uint64_t batches = 0, meshes = 0, images = 0, bytes = 0, probe_volumes = 0;
 };
 struct RendererStats {
     bool indexed_textures      = false;  // Nonuniform sampled image arrays for built-in materials.

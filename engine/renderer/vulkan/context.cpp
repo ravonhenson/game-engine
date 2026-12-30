@@ -201,7 +201,7 @@ VkResult Context::createLogicalDevice(engine::profile::RendererStats& stats) {
         limits.maxPerStageDescriptorSamplers >= maps &&
         limits.maxPerStageDescriptorSampledImages >= maps &&
         limits.maxDescriptorSetSamplers >= maps && limits.maxDescriptorSetSampledImages >= maps &&
-        limits.maxPerStageResources >= maps + 3 && limits.maxBoundDescriptorSets >= 4;
+        limits.maxPerStageResources >= maps + 4 && limits.maxBoundDescriptorSets >= 4;
     VkPhysicalDeviceVulkan12Features timeline{
         .sType             = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
         .drawIndirectCount = stats.gpu_geometry,

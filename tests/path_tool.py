@@ -71,6 +71,47 @@ def compare(root):
     assert set(mask) <= {0.0, 1.0} and sum(mask) / 3 == data["metrics"]["beauty"]["opaque_pixels"]
 
 
+def probes(root):
+    from probe_review import inspect as inspect_probes
+
+    target = root / "lighting.html"
+    outputs = []
+    for scene in ("bounce", "room"):
+        folder = root / f"{scene} lighting"
+        outputs.append(folder)
+        run(root, scene, "--size", "96x96", "--grid", "2", "--samples", "32", "--bounces", "5",
+            "--probes", "--probe-resolution", "12", "--threads", "3", "--output", folder)
+        data = inspect_probes(folder, target, hdr=True)
+        assert data["volume"] == "12x12x12" and data["passes"] == 1
+        assert data["bytes"] == 12**3 * 2880
+        assert data["coverage"]["inside_fraction"] == 1
+        metrics = data["metrics"]
+        assert metrics["diffuse_on"]["mae_rgb"] < metrics["diffuse_off"]["mae_rgb"] * .6
+        assert metrics["bounce_off"]["vulkan_luminance"] == 0
+        assert metrics["bounce_on"]["vulkan_luminance"] > .025
+        assert metrics["sky_on"]["vulkan_luminance"] == 0
+        assert (metrics["emitters_on"]["vulkan_luminance"] > 0) == (scene == "room")
+        for term in ("primary", "specular"):
+            assert (folder / f"probe-off-{term}.pfm").read_bytes() == (
+                folder / f"probe-on-{term}.pfm").read_bytes()
+        for style in ("toon", "zine"):
+            assert (folder / f"probe-{style}-off.png").read_bytes() != (
+                folder / f"probe-{style}-on.png").read_bytes()
+        # Neutral back wall on either side, away from direct light and colored materials.
+        _, bounced = pfm(folder / "probe-on-bounce.pfm", (96, 96))
+        def patch(x, channel):
+            return sum(bounced[3*(y*96+i)+channel] for y in range(66, 71) for i in range(x-2, x+3))
+
+        assert patch(27, 0) > patch(27, 1) and patch(69, 1) > patch(69, 0)
+        assert len(base64.b64decode(data["images"]["diffuse_on"]["rgb"])) == 96*96*12
+        assert "rgb" not in data["images"]["toon_on"]
+    subprocess.run([sys.executable, "-B", review.with_name("probe_review.py"), *outputs,
+                    "--output", target], check=True)
+    html = target.read_text(encoding="utf-8")
+    assert "/*PROBE_DATA*/" not in html and "bounce%20lighting/probe-on-diffuse.png" in html
+    assert "room%20lighting/probe-zine-on.png" in html
+
+
 def offline(root):
     args = ["room", "--size", "39x25", "--bounces", "2", "--samples", "16",
             "--seed", "42", "--checkpoints", "--grid", "2"]
@@ -96,7 +137,8 @@ def offline(root):
     for flags in (["--samples", "0"], ["--size", "x5"], ["--size", "12x8193"],
                   ["--view", "2"], ["--exposure", "nan"], ["--exposure", "0"],
                   ["--bounces", "65"], ["--threads", "257"], ["--batch", "0"],
-                  ["--seed", "-1"], ["--grid", "3"], ["--grid", "2", "--samples", "3"],
+                  ["--seed", "-1"], ["--probe-passes", "0"], ["--probe-frames", "0"], ["--probe-resolution", "1"],
+                  ["--probe-resolution", "65"], ["--grid", "3"], ["--grid", "2", "--samples", "3"],
                   ["--output", first], ["--output", ""], ["--unknown"], ["--studio"]):
         run(root, "room", *flags, ok=False)
     assert (first / "reference.pfm").read_bytes() == saved
@@ -104,4 +146,4 @@ def offline(root):
 
 
 with tempfile.TemporaryDirectory() as work:
-    (compare if "--compare" in sys.argv else offline)(Path(work))
+    (probes if "--probes" in sys.argv else compare if "--compare" in sys.argv else offline)(Path(work))

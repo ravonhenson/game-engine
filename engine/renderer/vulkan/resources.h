@@ -124,9 +124,9 @@ struct Batch {
     uint32_t count = 1, base = 0, joints = 0;
     bool enabled = false, individual = false;
     VkBuffer indirect{};
-    VkDeviceSize offset = 0;
-    uint32_t selector   = 0;  // Shadow split, material ID or instanced model/LOD index.
-    bool defaultSurface = false;
+    VkDeviceSize offset     = 0;
+    uint32_t selector       = 0;  // Shadow split, material ID or instanced model/LOD index.
+    bool emissiveParameters = false;
 };
 // Views into the graph pool remain valid until resize or a scene boundary.
 struct FrameTargets {
@@ -157,9 +157,17 @@ struct TemporalUniforms {
     uint32_t frame[4]{};  // output width/height, debug view, flags
 };
 using MotionWord = std::array<uint32_t, 4>;
+struct ProbeUpload {
+    std::shared_ptr<const engine::ProbeVolume> source;
+    Buffer buffer;
+    bool pending = true;
+};
+
 // Everything writable by the host or renderer for a specific frame slot.
 struct FrameResources {
     Buffer camera, staging;
+    std::shared_ptr<ProbeUpload> probes;
+    bool probeDescriptor{};
     VkDeviceSize stagingCapacity{};
     bool transientStaging{};
     FrameTargets targets;
@@ -183,7 +191,9 @@ struct Resources {
     bool uploadsPending{};
     engine::profile::Uploads uploads;
     VkResult recordUploads(VkCommandBuffer cmd, FrameResources& frame);
-    void submitted(uint64_t submission);
+    void submitted(uint64_t submission, const FrameResources& frame);
+    VkResult bindProbes(FrameResources& frame,
+                        const std::shared_ptr<const engine::ProbeVolume>& volume);
     Image environment, white;
     VkSampler nearest{};
     VkDescriptorSetLayout frameLayout{};
@@ -232,12 +242,14 @@ struct Resources {
     VkResult makeStorage(Buffer& buffer, VkDeviceSize bytes, VkBufferUsageFlags extra = 0) {
         return makeBuffer(buffer, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | extra, false);
     }
-    MaterialData material(const engine::Material& mat, uint32_t effect, bool instanced) const;
+    MaterialData material(const engine::Material& mat, uint32_t effect, bool instanced,
+                          bool emissiveParameters) const;
     VkDescriptorSet texture(uint32_t id) const { return textures[id - 1].set; }
     void draw(VkCommandBuffer cmd, VkPipelineLayout pipelineLayout, const engine::Draw& object,
               Batch batch = {});
 
 private:
+    std::weak_ptr<ProbeUpload> latestProbes;
     static constexpr uint32_t pageSize = 128;
     std::vector<VkDescriptorPool> texturePools;
     VkResult place(Mesh& mesh, VkDeviceSize bytes);

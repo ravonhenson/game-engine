@@ -301,7 +301,7 @@ void Passes::drawScene(uint32_t imageIndex, std::span<const engine::Draw> draws)
             drawCount += batch.individual ? batch.count : 1u;
             if (geometry.measured)
                 geometry.direct(GeometryFrame::Pass::scene, resources.mesh(item.mesh).count, batch);
-            batch.defaultSurface = slot == 0;
+            batch.emissiveParameters = slot == 0 || effect.program.emissive_parameters;
             if (!batch.enabled) batch.selector = item.material.material_id.value;
             resources.draw(commandBuffer, pipelines.layout, item, batch);
         };

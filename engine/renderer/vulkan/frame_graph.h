@@ -83,11 +83,13 @@ public:
     void clear();
     void invalidate() {
         historySubmission_ = temporalSubmission_ = 0;
+        previousShading_                         = {};
+        currentShading_                          = {};
         prediction_                              = {};
     }
     const DepthHistory& prediction() const { return prediction_; }
-    uint64_t temporalPrevious(engine::EffectId effect) const {
-        return effect == temporalEffect_ ? temporalSubmission_ : 0;
+    uint64_t temporalPrevious(const engine::Lighting& lighting) const {
+        return previousShading_ == shading(lighting) ? temporalSubmission_ : 0;
     }
 
     VkResult prepare(Resources& resources, FrameResources& frame, const Instancing& instances,
@@ -110,7 +112,7 @@ private:
         bool scene, shadows, aa, capture, instances, indirect, compute, poses;
         bool driven, occlusion, predict, priorDepth, geometryStats;
         bool history, previous, recycled;
-        bool lights, reuseDepth, clustered, clusterStats, linear;
+        bool lights, probes, reuseDepth, clustered, clusterStats, linear;
         bool taa, temporalPrevious, temporalRecycled, diagnostics, transparency;
         uint32_t width, height;
         auto operator<=>(const Key&) const = default;
@@ -121,6 +123,7 @@ private:
         hdrReadback,
         prepass,
         lightTable,
+        probeVolume,
         pyramid,
         clusterLists,
         clusterCounts,
@@ -186,10 +189,20 @@ private:
     DepthHistory prediction_;
     uint32_t temporalDest_{};
     uint64_t temporalSubmission_{};
-    engine::EffectId temporalEffect_{};
+    // Both color histories depend on the last successful submission. A new
+    // static probe snapshot or a diagnostic layer is a shading discontinuity.
+    struct Shading {
+        engine::EffectId effect;
+        engine::LightingView view;
+        std::shared_ptr<const engine::ProbeVolume> probes;
+        bool operator==(const Shading&) const = default;
+    };
+    static Shading shading(const engine::Lighting& lighting) {
+        return {lighting.effect, lighting.lighting_view, lighting.probes};
+    }
+    Shading previousShading_{}, currentShading_{};
     float jitterX_{}, jitterY_{};
     uint64_t historySubmission_{};
-    engine::EffectId historyEffect_{}, currentEffect_{};
 
     std::vector<GraphBinding> bindings_;
     uint64_t activeBytes_{};

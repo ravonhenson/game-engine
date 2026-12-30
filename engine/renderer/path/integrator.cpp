@@ -121,7 +121,9 @@ struct Path {
         }
         return result;
     }
-    Vec3 connect(const Bsdf& eye, const Hit& start) const {
+    template <class Receiver>
+    Vec3 connect(Vec3 target, Vec3 origin, const Hit* start, Receiver evaluate,
+                 Vec3* diffuse) const {
         const auto n      = frame.locals.size();
         const auto& light = frame.locals[std::min(size_t(rng.next() * n), n - 1)];
         const float z     = 1 - rng.next() * (light.spot ? 1 - light.outer : 2);
@@ -137,19 +139,22 @@ struct Path {
         ++counts.rays;
         if (!world.intersect({light.position, direction}, light.range > 0 ? light.range : infinity,
                              rng, h, Query::fromLight) ||
-            h.object->material.unlit || (h.object == start.object && h.triangle == start.triangle))
+            h.object->material.unlit ||
+            (start && h.object == start->object && h.triangle == start->triangle))
             return {};
-        const Vec3 point = world_point(h), wi = unit(point - eye.s.point);
-        const auto f = eye.evaluate(wi);
+        const Vec3 point = world_point(h), wi = unit(point - target);
+        const auto f = evaluate(wi);
         if (f.pdf <= 0) return {};
         const auto surface = shade(h, -wi);
-        const auto sample  = local(light, Bsdf(surface, -wi), &eye.s.point);
+        const auto sample  = local(light, Bsdf(surface, -wi), &target);
         if (!(sample.pdf > 0)) return {};
-        const auto delta = point - eye.s.origin();
-        if (blocked(eye.s.origin(), unit(delta), length(delta), Query::visibility, &h)) return {};
-        return f.weighted * sample.value * (power(sample.pdf, f.pdf) / sample.pdf);
+        const auto delta = point - origin;
+        if (blocked(origin, unit(delta), length(delta), Query::visibility, &h)) return {};
+        const auto result = f.weighted * sample.value * (power(sample.pdf, f.pdf) / sample.pdf);
+        if (diffuse) *diffuse += f.diffuseFraction() * result;
+        return result;
     }
-    Vec3 sky(const Bsdf& bsdf, Vec3* hidden) const {
+    Vec3 sky(const Bsdf& bsdf, Vec3* hidden, Vec3* diffuse) const {
         if (frame.sky == 0) return {};
         float pdf{};
         const auto wi = world.environment.choose(rng, pdf);
@@ -159,49 +164,80 @@ struct Path {
         if (occluded && !hidden) return {};
         const auto value =
             f.weighted * world.environment.sky.sample(wi) * (frame.sky * power(pdf, f.pdf) / pdf);
-        if (!occluded) return value;
+        if (!occluded) {
+            if (diffuse) *diffuse += f.diffuseFraction() * value;
+            return value;
+        }
         *hidden += value;
         return {};
     }
-    Vec3 meshLight(const Bsdf& bsdf) const {
+    template <class Receiver>
+    Vec3 meshLight(Vec3 target, Vec3 origin, Receiver evaluate, Vec3* diffuse) const {
         if (world.emitters.empty()) return {};
         const auto& light = world.emitters[world.lights.choose(rng.next())];
         const float u = std::sqrt(rng.next()), v = rng.next();
         const Hit hit{&world.instances[light.object], light.triangle, {0, u * (1 - v), u * v}};
         const Vec3 point = world_point(hit);
-        const auto& s    = bsdf.s;
-        const auto to    = point - s.point;
+        const auto to    = point - target;
         const float d2   = length2(to);
         if (!(d2 > 0)) return {};
         const auto wi = to / std::sqrt(d2);
-        const auto f  = bsdf.evaluate(wi);
+        const auto f  = evaluate(wi);
         if (f.pdf <= 0) return {};
         const float pdf = world.emitterPdf(hit, d2, wi);
         if (!(pdf > 0)) return {};
         const float a = coverage(hit);
         if (a <= 0) return {};
-        const auto delta = point - s.origin();
-        if (blocked(s.origin(), unit(delta), length(delta), Query::visibility, &hit)) return {};
-        return f.weighted * emitted(hit) * (a * power(pdf, f.pdf) / pdf);
+        const auto delta = point - origin;
+        if (blocked(origin, unit(delta), length(delta), Query::visibility, &hit)) return {};
+        const auto value = f.weighted * emitted(hit) * (a * power(pdf, f.pdf) / pdf);
+        if (diffuse) *diffuse += f.diffuseFraction() * value;
+        return value;
     }
 };
 }  // namespace
 
 Sample integrate(const World& world, const Frame& frame, const Ray& camera, float farT,
-                 Sampler& rng, Counts& counts) {
+                 Sampler& rng, Counts& counts, ProbeHit* probe) {
     Path path{world, frame, rng, counts};
     Sample sample{};
+    // Each camera path has a single primary scattering event. Its diffuse
+    // fraction multiplies all subsequent transport, except the independently
+    // sampled primary light connection which has its own direction.
+    Vec3 fraction{}, firstConnection{};
     Ray ray         = camera;
-    Vec3 throughput = one, previous{};
-    float pdf       = 0;
+    Vec3 throughput = one, previous = camera.origin;
+    constexpr float spherePdf = 1 / (4 * pi);
+    float pdf                 = probe ? spherePdf : 0;
+    // A tiny bright fixture can occupy much less than one probe ray's solid
+    // angle. Reuse the light-side MIS strategy for this first segment as well.
+    // The receiver now samples a uniform sphere. Apply the cosine at deposit
+    // time, since each irradiance texel has its own normal.
+    if (probe) {
+        auto receiver = [](Vec3& direction) {
+            return [&direction](Vec3 wi) {
+                direction = wi;
+                return Evaluation{one * spherePdf, spherePdf, {}};
+            };
+        };
+        if (frame.settings.bounces && !frame.locals.empty())
+            probe->localConnection = path.connect(camera.origin, camera.origin, nullptr,
+                                                  receiver(probe->localDirection), nullptr);
+        probe->emitterConnection = path.meshLight(camera.origin, camera.origin,
+                                                  receiver(probe->emitterDirection), nullptr);
+    }
     for (uint32_t depth = 0;; ++depth) {
+        // A probe starts at the receiver, one segment farther along the path.
+        const uint32_t scattering = depth + uint32_t(probe != nullptr);
         Hit hit;
         ++counts.rays;
         if (!world.intersect(ray, depth ? infinity : farT, rng, hit)) {
             if (frame.sky > 0) {
                 const float weight = depth ? power(pdf, world.environment.pdf(ray.direction)) : 1;
-                (depth <= 1 ? sample.environment : sample.indirect) +=
+                const auto value =
                     throughput * world.environment.sky.sample(ray.direction) * (weight * frame.sky);
+                (depth <= 1 ? sample.environment : sample.indirect) += value;
+                if (depth == 1) sample.diffuseSky += fraction * value;
             }
             break;
         }
@@ -210,22 +246,33 @@ Sample integrate(const World& world, const Frame& frame, const Ray& camera, floa
         if (depth == 1 && frame.sky > 0)
             sample.blockedSky += throughput * world.environment.sky.sample(ray.direction) *
                                  (frame.sky * power(pdf, world.environment.pdf(ray.direction)));
-        if (!depth) sample.hit = true;
+        if (!depth) {
+            sample.hit = true;
+            if (probe) probe->distance = hit.bary.t;
+        }
         // Complete the complementary BSDF sample even at the depth limit.
         // A direct-only render includes reflections of the sky and emitters.
         if (hit.object->emitter != none || (!depth && hit.object->material.unlit)) {
             const auto contribution = emitted(hit);
             if (peak(contribution) > 0) {
                 const float weight =
-                    depth ? power(pdf, world.emitterPdf(hit, length2(world_point(hit) - previous),
-                                                        ray.direction))
-                          : 1;
-                (depth <= 1 ? sample.direct : sample.indirect) +=
-                    throughput * contribution * weight;
+                    (depth || probe)
+                        ? power(pdf, world.emitterPdf(hit, length2(world_point(hit) - previous),
+                                                      ray.direction))
+                        : 1;
+                const auto value = throughput * contribution * weight;
+                if (!depth && probe) {
+                    // Unlit surfaces are visible to the camera but do not emit.
+                    if (!hit.object->material.unlit) probe->emission = value;
+                } else {
+                    (depth <= 1 ? sample.direct : sample.indirect) += value;
+                    if (!depth) sample.primary += value;
+                    if (depth == 1) sample.diffuseEmitters += fraction * value;
+                }
             }
         }
-        if (depth > frame.settings.bounces || hit.object->material.unlit) break;
-        if (depth >= 3) {
+        if (scattering > frame.settings.bounces || hit.object->material.unlit) break;
+        if (scattering >= 3) {
             const float survive = std::clamp(peak(throughput), .05f, .95f);
             if (rng.next() >= survive) break;
             throughput = throughput / survive;
@@ -233,22 +280,33 @@ Sample integrate(const World& world, const Frame& frame, const Ray& camera, floa
         const auto s = shade(hit, -ray.direction);
         const Bsdf bsdf(s, -ray.direction);
         const auto delta = path.punctual(bsdf, previous, hit.object->casts ? pdf : 0);
-        const auto mesh  = path.meshLight(bsdf);
+        if (!depth) sample.primary += delta;
+        const auto evaluate = [&](Vec3 wi) { return bsdf.evaluate(wi); };
+        const auto mesh     = path.meshLight(s.point, s.origin(), evaluate,
+                                         depth ? nullptr : &sample.diffuseEmitters);
         (depth ? sample.indirect : sample.direct) += throughput * (delta + mesh);
         (depth ? sample.indirect : sample.environment) +=
-            throughput * path.sky(bsdf, depth ? nullptr : &sample.blockedSky);
-        if (depth < frame.settings.bounces && !frame.locals.empty())
-            sample.indirect += throughput * path.connect(bsdf, hit);
-        if (depth == frame.settings.bounces && !frame.sky && world.emitters.empty()) break;
+            throughput * path.sky(bsdf, depth ? nullptr : &sample.blockedSky,
+                                  depth ? nullptr : &sample.diffuseSky);
+        if (scattering < frame.settings.bounces && !frame.locals.empty()) {
+            const auto connected =
+                throughput * path.connect(s.point, s.origin(), &hit, evaluate,
+                                          depth ? nullptr : &sample.diffuseBounce);
+            if (!depth) firstConnection = connected;
+            sample.indirect += connected;
+        }
+        if (scattering == frame.settings.bounces && !frame.sky && world.emitters.empty()) break;
         const auto wi = bsdf.sample(rng);
         const auto f  = bsdf.evaluate(wi);
         if (!(f.pdf > 0)) break;
+        if (!depth) fraction = f.diffuseFraction();
         throughput = throughput * (f.weighted / f.pdf);
         if (peak(throughput) <= 0) break;
         pdf      = f.pdf;
         previous = s.point;
         ray      = {s.origin(), wi};
     }
+    sample.diffuseBounce += fraction * (sample.indirect - firstConnection);
     return sample;
 }
 }  // namespace engine::trace::detail

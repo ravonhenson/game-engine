@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <iostream>
 
 #include "embedded_fixture.h"
@@ -59,4 +60,37 @@ int main() {
     CHECK(view.play(scene) && view.warning().find("lost.png") != std::string::npos);
     mesh->model = Asset{"assembly.gltf"};
     CHECK(view.play(scene) && view.warning().empty());
+
+    Scene rig;
+    rig.add("Camera").components["Camera"] = CameraSettings{};
+    rig.add("Dark").components["Sun"]      = Sun{.intensity = 0, .ambient = 0, .shadows = false};
+    auto& target                           = rig.add("Receiver");
+    target.pose().position.z               = -4;
+    target.components["Mesh"]              = MeshRenderer{.color = {1, 1, 1}};
+    auto& group                            = rig.add("Parent");
+    group.pose().position.z                = -2;
+    const auto parentId                    = group.id;
+    for (int i = 0; i < 40; ++i) {
+        auto& point  = rig.add("Bulb");
+        point.parent = parentId;
+        point.components["PointLight"] =
+            Point{i == 0 ? Vec3{1, 0, 0} : Vec3{0, 1, 0}, (i == 0 || i == 39) ? 4.f : 0.f, 3.f};
+    }
+    auto& lamp                   = rig.add("Spot");
+    lamp.parent                  = parentId;
+    lamp.components["SpotLight"] = Spot{{0, 0, 1}, 4, 3};
+    auto center                  = [&] {
+        platform::Pixels image;
+        if (!view.play(rig, file) || !platform::load_image(file, image))
+            return std::array<uint8_t, 3>{};
+        const auto i = (image.width * (image.height / 2) + image.width / 2) * 4;
+        return std::array{image.rgba[i], image.rgba[i + 1], image.rgba[i + 2]};
+    };
+    const auto rgb = center();
+    CHECK(std::ranges::any_of(app.inspect_graph().plan.steps,
+                              [](const auto& step) { return step.name == "Light assignment"; }));
+    CHECK(rgb[0] > 80 && rgb[1] > 80 && rgb[2] > 80);
+    lamp.pose().rotation.y = 180;
+    const auto rg          = center();
+    CHECK(rg[0] == rgb[0] && rg[1] == rgb[1] && rg[2] < 3);
 }

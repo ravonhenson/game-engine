@@ -16,6 +16,8 @@ struct Passes {
     Resources& resources;
     const FrameResources& frame;
     const Instancing& instances;
+    const ClusterPipelines& clusterPipelines;
+    const ClusterFrame& clusters;
     FrameProfiler& profiler;
     const engine::Lighting& lighting;
     const engine::Camera& camera;
@@ -24,9 +26,11 @@ struct Passes {
     uint32_t drawCount = 0;
 
     void record(const FrameGraph& graph, uint32_t imageIndex, std::span<const engine::Draw> draws,
-                VkBuffer readback);
+                VkBuffer readback, VkBuffer linear);
 
 private:
+    void sceneViewport();
+    void drawDepth(std::span<const engine::Draw> draws);
     void drawShadow(std::span<const engine::Draw> draws);
     void fullscreen(uint32_t index, bool antialias);
     void drawScene(uint32_t imageIndex, std::span<const engine::Draw> draws);

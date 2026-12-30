@@ -19,10 +19,12 @@ struct VulkanState {
     gpu::Resources resources;
     gpu::FrameGraph graph;
     gpu::Instancing::Pipeline culling;
+    gpu::ClusterPipelines clusterPipelines;
     struct FrameSlot {
         gpu::FrameCommands commands;
         gpu::FrameResources data;
         gpu::Instancing instances;
+        gpu::ClusterFrame clusters;
     };
     std::array<FrameSlot, gpu::maxFramesInFlight> frames;
     gpu::AssetCache assets;
@@ -35,7 +37,8 @@ struct VulkanState {
     bool releaseAssets();
     VkResult drawFrame(const engine::Camera& camera = {}, std::span<const engine::Draw> draws = {},
                        engine::PointLight light = {}, const engine::Lighting& lighting = {},
-                       const char* capture = nullptr, const engine::InstanceScene& population = {});
+                       const char* capture = nullptr, const engine::InstanceScene& population = {},
+                       engine::HdrImage* hdr = nullptr);
 
 private:
     bool scene_        = false;
@@ -45,5 +48,6 @@ private:
     }
     VkResult rebuild();
     VkResult render(const engine::Camera&, std::span<const engine::Draw>, engine::PointLight,
-                    const engine::Lighting&, const char*, const engine::InstanceScene&);
+                    const engine::Lighting&, const char*, const engine::InstanceScene&,
+                    engine::HdrImage*);
 };

@@ -52,6 +52,21 @@ int main() try {
     });
     reject([&] { schema.component<Health>("Other"); });
     reject([&] { schema.component<Health>("Transform"); });
+    {
+        Scene rig;
+        for (int i = 0; i < 20; ++i) {
+            auto& lamp                    = rig.add("Lamp");
+            lamp.components["PointLight"] = Point{.power = 3, .range = float(i)};
+            lamp.components["SpotLight"]  = Spot{.angle = 45};
+        }
+        const auto roundTrip = decode(encode(rig, schema), schema);
+        require(roundTrip.objects.size() == 20 &&
+                    roundTrip.objects.back().get<Point>("PointLight")->range == 19 &&
+                    roundTrip.objects.front().get<Spot>("SpotLight")->angle == 45,
+                "multiple point and spot lights");
+        rig.objects.front().get<Spot>("SpotLight")->angle = 91;
+        reject([&] { (void)encode(rig, schema); });
+    }
     Document doc(schema, p);
     const auto original         = encode(doc.scene(), schema);
     auto& object                = doc.edit().add("Hero \"one\"");

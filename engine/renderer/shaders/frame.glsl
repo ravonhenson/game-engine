@@ -5,13 +5,22 @@ layout(set=0,binding=0) uniform Frame {
     vec4 radiance;  // sun radiance, exposure
     vec4 options;   // shadows enabled, half-width, depth range, atlas tile size (0 for single)
     vec4 effectParams[8]; // application parameters shared by both fragment stages
-    vec4 pointLights[32]; // position/range, RGB intensity. Count in intensity.w
-    vec4 shadowCenter;
-    uvec4 frameInfo; // history valid, primary light ID, sun ID, reserved
-    uvec4 pointIds[4];
+    vec4 shadowCenter; // xyz shadow bounds center, w primary light radius squared
+    uvec4 frameInfo; // history valid, primary light ID, sun ID, total local lights
+    uvec4 clusterGrid; // tile counts XY, slice count (zero for all lights), tile side
+    uvec4 clusterStorage; // mask groups per cell, pyramid tile offset, framebuffer width and height
+    vec4 clusterDepth; // near, far, log2(near), log2 step
 };
 
-uint pointLightId(uint i) { return pointIds[i/4u][i%4u]; }
+// Two vec4s per light preserve pointLights[2*i] and pointLights[2*i+1].rgb.
+// The second half of the buffer stores direction and cone data in the same order.
+// Points precede spots. intensity.w retains the point count for older surfaces.
+layout(std430,set=0,binding=7) readonly buffer LightTable { vec4 pointLights[]; };
+uint pointLightId(uint i) { return floatBitsToUint(pointLights[2u*i+1u].w); }
+vec4 lightCone(uint i) { return pointLights[2u*(frameInfo.w+i)]; }
+vec4 lightShape(uint i) { return pointLights[2u*(frameInfo.w+i)+1u]; }
+uint clusterCount() { return clusterGrid.x*clusterGrid.y*clusterGrid.z; }
+uint clusterIndex(uvec3 p) { return (p.z*clusterGrid.y+p.y)*clusterGrid.x+p.x; }
 
 const float PI=3.14159265;
 vec3 lightSpace(vec3 p) {

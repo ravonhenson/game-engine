@@ -96,9 +96,15 @@ Schema::Schema() {
     component<CameraSettings>("Camera").unique().field("Exposure", &CameraSettings::exposure, .05f,
                                                        5);
     component<Point>("PointLight")
-        .unique()
         .color("Color", &Point::color)
-        .field("Power", &Point::power, 0, 100);
+        .field("Power", &Point::power, 0, 100)
+        .field("Range", &Point::range, 0, 10000);
+    component<Spot>("SpotLight")
+        .color("Color", &Spot::color)
+        .field("Power", &Spot::power, 0, 100)
+        .field("Range", &Spot::range, 0, 10000)
+        .field("Angle", &Spot::angle, 1, 90)
+        .field("Softness", &Spot::softness, .01f, 1);
     component<Spin>("Spin").field("Speed", &Spin::speed, -360, 360);
     system([](World& world, const Tick& tick) {
         world.each<Pose, const Spin>([&](Entity, Pose& pose, const Spin& spin) {

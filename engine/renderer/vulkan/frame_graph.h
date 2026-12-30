@@ -5,6 +5,7 @@
 #include <map>
 
 #include "engine/render_graph.h"
+#include "vulkan/clusters.h"
 #include "vulkan/instancing.h"
 #include "vulkan/swapchain.h"
 
@@ -51,7 +52,20 @@ private:
 
 class FrameGraph {
 public:
-    enum class Operation { cull, shadows, scene, resolve, antialias, capture, present };
+    enum class Operation {
+        cull,
+        shadows,
+        depth,
+        pyramid,
+        clusters,
+        scene,
+        hdrCapture,
+        resolve,
+        antialias,
+        capture,
+        clusterCounts,
+        present
+    };
     // Called with the device idle. Retain history on same-size swapchain recovery.
     bool resize(VkExtent2D extent, VkFormat format);
     void clear();
@@ -59,6 +73,7 @@ public:
 
     VkResult prepare(Resources& resources, FrameResources& frame, const Instancing& instances,
                      const Swapchain& target, uint32_t slot, uint32_t image, const Buffer& capture,
+                     const Buffer& linear, const ClusterFrame& clusters,
                      const engine::Lighting& lighting, bool scene, bool history);
     const auto& steps() const { return current_->plan.steps; }
     Operation operation(engine::graph::PassId id) const {
@@ -74,11 +89,18 @@ private:
     struct Key {
         bool scene, shadows, aa, capture, instances, indirect, compute, poses;
         bool history, previous, recycled;
+        bool lights, reuseDepth, clustered, clusterStats, linear;
         auto operator<=>(const Key&) const = default;
     };
     enum class Source {
         window,
         readback,
+        hdrReadback,
+        prepass,
+        lightTable,
+        pyramid,
+        clusterLists,
+        clusterCounts,
         camera,
         environment,
         shadow,

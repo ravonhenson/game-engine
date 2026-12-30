@@ -43,6 +43,14 @@ State state(Access a, bool depth) {
                     VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
                         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                     VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+        case depthRead:
+            return {
+                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                    VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
         case sample:
             return {VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
                     depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
@@ -53,13 +61,17 @@ State state(Access a, bool depth) {
         case present:
             return {VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR};
         case uniformRead:
-            return {VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            return {VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                     VK_ACCESS_2_UNIFORM_READ_BIT};
         case computeRead:
             return {VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT};
         case computeWrite:
             return {VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                     VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT};
+        case fragmentRead:
+            return {VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT};
         case vertexRead:
             return {VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT};
         case indirectRead:
@@ -74,7 +86,9 @@ State state(Access a, bool depth) {
 
 VkResult TargetPool::bind(Resources& r, VkFormat format, const Plan& plan) {
     bound_.clear();
-    for (const auto d : plan.transients) {
+    for (auto d : plan.transients) {
+        // Capturing linear pixels should reuse the same HDR target as normal frames.
+        if (d.description.format == Format::hdr) d.transfer_source = true;
         const auto match = std::ranges::find_if(images_, [&](const Entry& e) {
             return e.format == format && e.spec == d &&
                    std::ranges::find(bound_, e.image.get()) == bound_.end();
@@ -150,18 +164,57 @@ FrameGraph::Program FrameGraph::compile(Key key, const Image& env) const {
         auto casters = inputs;
         casters.push_back({atlas, depthWrite});
         pass(Operation::shadows, "Shadows", std::move(casters));
-        if (key.shadows) inputs.push_back({atlas, sample});
         if (key.instances)
             inputs.push_back({input(identities, "Model IDs", vertexRead), vertexRead});
         if (key.indirect) inputs.push_back({drawArgs, indirectRead});
+        auto pre = z;
+        if (key.clustered || key.reuseDepth) {
+            // Custom fragments may discard or replace depth. In a mixed frame
+            // only standard coverage contributes to Hi-Z. The final pass can
+            // then clear and reuse the same physical image for its own depth.
+            if (!key.reuseDepth)
+                pre = resource(prepass, "Occluder depth", transient,
+                               {Format::depth, extent_.width, extent_.height});
+            auto geometry = inputs;
+            geometry.push_back({pre, depthWrite});
+            pass(Operation::depth, "Depth prepass", std::move(geometry));
+        }
+        const auto table =
+            key.lights ? input(lightTable, "Local lights", fragmentRead) : ResourceId::invalid;
+        if (key.clustered) {
+            const auto hz    = input(pyramid, "Depth pyramid", undefined);
+            const auto lists = input(clusterLists, "Cluster lists", undefined);
+            pass(Operation::pyramid, "Depth pyramid", {{pre, depthRead}, {hz, computeWrite}});
+            std::vector<Use> assign{{frame, uniformRead}, {hz, computeRead}, {lists, computeWrite}};
+            if (key.lights) assign.push_back({table, computeRead});
+            pass(Operation::clusters, "Light assignment", std::move(assign));
+            inputs.push_back({lists, fragmentRead});
+            if (key.clusterStats) {
+                const auto counts = input(clusterCounts, "Cluster count readback", undefined);
+                pass(Operation::clusterCounts, "Cluster stats",
+                     {{lists, transferRead}, {counts, transferWrite}});
+                finish.push_back({counts, hostRead});
+            }
+        }
+        if (key.lights) inputs.push_back({table, fragmentRead});
+        if (key.shadows) inputs.push_back({atlas, sample});
         inputs.push_back({sky, sample});
         inputs.push_back({target, colorWrite});
-        inputs.push_back({z, depthWrite});
+        inputs.push_back({z, key.reuseDepth ? depthRead : depthWrite});
         pass(Operation::scene, "Scene", std::move(inputs));
 
+        if (key.linear) {
+            const auto pixels = resource(hdrReadback, "Linear pixels", external, {Format::buffer});
+            pass(Operation::hdrCapture, "HDR capture",
+                 {{target, transferRead}, {pixels, transferWrite}});
+            finish.push_back({pixels, hostRead});
+        }
         const auto ldr = key.aa ? resource(resolved, "Resolved color", transient, display) : output;
-        std::vector<Use> resolveInputs{
-            {frame, uniformRead}, {sky, sample}, {target, sample}, {z, sample}, {ldr, colorWrite}};
+        std::vector<Use> resolveInputs{{frame, uniformRead},
+                                       {sky, sample},
+                                       {target, sample},
+                                       {z, key.reuseDepth ? depthRead : sample},
+                                       {ldr, colorWrite}};
         if (key.previous)
             resolveInputs.push_back(
                 {resource(previous, "Previous HDR", history, color, sample), sample});
@@ -205,8 +258,9 @@ void FrameGraph::clear() {
 
 VkResult FrameGraph::prepare(Resources& r, FrameResources& frame, const Instancing& instances,
                              const Swapchain& target, uint32_t slot, uint32_t image,
-                             const Buffer& capture, const engine::Lighting& lighting, bool scene,
-                             bool history) {
+                             const Buffer& capture, const Buffer& linear,
+                             const ClusterFrame& clusters, const engine::Lighting& lighting,
+                             bool scene, bool history) {
     const auto streams = instances.streams();
     auto& dest         = history_[destination_];
     currentEffect_     = lighting.effect;
@@ -220,7 +274,12 @@ VkResult FrameGraph::prepare(Resources& r, FrameResources& frame, const Instanci
                           streams.palette != nullptr,
                           history,
                           history && historySubmission_ && currentEffect_ == historyEffect_,
-                          history && dest.written};
+                          history && dest.written,
+                          !lighting.points.empty() || !lighting.spots.empty(),
+                          clusters.reuseDepth,
+                          clusters.active(),
+                          clusters.measured,
+                          linear.handle != VK_NULL_HANDLE};
 
     auto [it, newPlan] = programs_.try_emplace(key_);
     if (newPlan) it->second = compile(key_, r.environment);
@@ -237,7 +296,7 @@ VkResult FrameGraph::prepare(Resources& r, FrameResources& frame, const Instanci
         activeBytes_ += pool[i]->size;
     if (history && !dest.image) {
         auto next = std::make_unique<Image>();
-        VK_TRY(create(r, *next, format_, {Format::hdr, extent_.width, extent_.height}));
+        VK_TRY(create(r, *next, format_, {Format::hdr, extent_.width, extent_.height}, true));
         dest.image = std::move(next);
     }
 
@@ -255,7 +314,16 @@ VkResult FrameGraph::prepare(Resources& r, FrameResources& frame, const Instanci
             case Source::camera: stream = &frame.camera; break;
             case Source::environment: view = &r.environment; break;
             case Source::shadow: targets.shadow = view; break;
-            case Source::depth: targets.depth = view; break;
+            case Source::depth:
+                if (key_.reuseDepth) targets.prepass = view;
+                targets.depth = view;
+                break;
+            case Source::prepass: targets.prepass = view; break;
+            case Source::lightTable: stream = &clusters.lights; break;
+            case Source::pyramid: stream = &clusters.hierarchy; break;
+            case Source::clusterLists: stream = &clusters.lists; break;
+            case Source::clusterCounts: stream = &clusters.counts; break;
+            case Source::hdrReadback: stream = &linear; break;
             case Source::hdr:
                 if (history) view = dest.image.get();
                 targets.hdr = view;

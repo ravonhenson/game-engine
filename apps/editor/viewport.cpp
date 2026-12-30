@@ -50,7 +50,8 @@ void icon(ImDrawList* list, ImVec2 center, const Object& object) {
                             IM_COL32_WHITE, 1);
         list->AddTriangleFilled({center.x + 2, center.y}, {center.x + 7, center.y - 4},
                                 {center.x + 7, center.y + 4}, IM_COL32_WHITE);
-    } else if (object.components.contains("Sun") || object.components.contains("PointLight")) {
+    } else if (object.components.contains("Sun") || object.components.contains("PointLight") ||
+               object.components.contains("SpotLight")) {
         list->AddCircleFilled(center, 4, amber);
         for (int i = 0; i < 8; ++i) {
             const float a = i * std::numbers::pi_v<float> / 4;

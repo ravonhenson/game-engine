@@ -10,6 +10,7 @@
 namespace gpu {
 
 class Instancing;
+class ClusterFrame;
 class FrameProfiler {
 public:
     explicit FrameProfiler(engine::profile::RendererStats& counters) : stats(counters) {}
@@ -38,7 +39,7 @@ public:
     // Collect the prior use of this slot exactly once, even on a failed retry.
     bool pending(uint32_t index) const { return measurements_[index].pending != 0; }
     VkResult collect(VkDevice device, uint32_t index, Instancing& instances,
-                     engine::profile::Frame& result);
+                     const ClusterFrame& clusters, engine::profile::Frame& result);
 
 private:
     engine::profile::RendererStats& stats;

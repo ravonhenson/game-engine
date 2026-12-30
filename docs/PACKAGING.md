@@ -55,8 +55,10 @@ Use the default source export for games that load arbitrary paths at runtime, us
   directories in the asset tree. Export rejects symlinks, invalid scene data,
   and missing model or texture files named in Mesh components.
 - The `shaders/` folder contains the compiled engine SPIR-V files. If the
-  project has `shaders/scene.frag`, export runs `glslc` on it and replaces
-  only the package's `scene.frag.spv`. Follow the existing
+  project has `shaders/scene.frag`, export compiles it to `shaders/project.frag.spv`
+  alongside the built-in shaders. The player loads that override like the editor.
+  This lets the renderer distinguish custom discard rules from standard cutout coverage.
+  Follow the existing
   [surface interface](../engine/renderer/shaders/surface.glsl). Quoted
   includes resolve relative to the including file, then in the engine
   shader directory. A compilation error stops export and prints the compiler

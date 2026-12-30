@@ -20,14 +20,10 @@ vec3 direct(vec3 n,vec3 v,vec3 l,vec3 diffuse,vec3 f0,float roughness) {
     return (1.-F)*diffuse*(nl/PI)+D*G*F/(4.*nv);
 }
 
-float rangeWeight(float d2,float range) {
-    if(range<=0.) return 1.;
-    float t=d2/(range*range);
-    return clamp(1.-t*t,0.,1.);
-}
-
 void main() {
     vec4 texel=texture(albedo,texCoord);
+    // Depth EQUAL must not turn a tie with the far clear value into coverage.
+    if(gl_FragCoord.z>=1.) discard;
     float opacity=materialOpacity(surfaceFlags,texel.a*vertexOpacity);
     vec3 base=texel.rgb*color.rgb;
     if((surfaceFlags&16u)!=0u) {
@@ -47,14 +43,15 @@ void main() {
     vec3 delta=lightPosition.xyz-world;
     vec3 point=delta/max(length(delta),.001);
     float d2=dot(delta,delta);
-    lit+=direct(n,v,point,diffuse,f0,rough)*intensity.rgb*rangeWeight(d2,lightPosition.w)/(1.+d2);
-    for(int i=0;i<int(intensity.w);i++) {
-        vec4 source=pointLights[i*2];
-        vec3 offset=source.xyz-world;
-        float r2=max(dot(offset,offset),.0001);
-        float attenuation=rangeWeight(r2,source.w)/r2;
+    lit+=direct(n,v,point,diffuse,f0,rough)*intensity.rgb*rangeWeight(d2,lightPosition.w)
+         /max(shadowCenter.w+d2,.0001);
+    LightList list=fragmentLights();
+    for(uint i=0u;i<list.count;++i) {
+        uint j=nextLight(list);
+        vec3 direction;
+        float attenuation=lightWeight(j,world,direction);
         if(attenuation>0.)
-            lit+=direct(n,v,offset*inversesqrt(r2),diffuse,f0,rough)*pointLights[i*2+1].rgb*attenuation;
+            lit+=direct(n,v,direction,diffuse,f0,rough)*pointLights[2u*j+1u].rgb*attenuation;
     }
 
     // Split-sum specular IBL with an analytic fit to the integrated BRDF.

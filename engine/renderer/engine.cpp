@@ -1,5 +1,6 @@
 #include "engine/engine.h"
 
+#include <cmath>
 #include <iostream>
 #include <stdexcept>
 #include <utility>
@@ -153,14 +154,28 @@ bool Engine::reload_surface(const std::string& path) {
     return true;
 }
 bool Engine::render(const Camera& camera, std::span<const Draw> objects, PointLight light,
-                    Lighting lighting, const char* capture, const InstanceScene& instances) {
+                    Lighting lighting, const char* capture, const InstanceScene& instances,
+                    HdrImage* hdr) {
     if (!impl) return false;
-    if (lighting.points.size() > Lighting::max_points) return false;
-    for (const auto& p : lighting.points) {
-        if (!std::isfinite(p.range) || p.range < 0 || !std::isfinite(p.position.x) ||
-            !std::isfinite(p.position.y) || !std::isfinite(p.position.z) ||
-            !std::isfinite(p.intensity.x) || !std::isfinite(p.intensity.y) ||
-            !std::isfinite(p.intensity.z))
+    const auto limit = impl->state->resources.maxLights;
+    if (lighting.light_mode < LightMode::automatic ||
+        lighting.light_mode > LightMode::single_pass || lighting.points.size() > limit ||
+        lighting.spots.size() > limit - lighting.points.size())
+        return false;
+    auto finite = [](Vec3 v) {
+        return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+    };
+    auto validLight = [&](const auto& p) {
+        return finite(p.position) && finite(p.intensity) && std::isfinite(p.range) &&
+               p.range >= 0 && std::isfinite(p.radius) && p.radius >= 0;
+    };
+    if (!validLight(light)) return false;
+    for (const auto& p : lighting.points)
+        if (!validLight(p)) return false;
+    for (const auto& p : lighting.spots) {
+        const auto length2 = dot(p.direction, p.direction);
+        if (!validLight(p) || !(length2 > 0 && std::isfinite(length2)) ||
+            !(p.inner_angle >= 0 && p.inner_angle < p.outer_angle && p.outer_angle <= 1.57079633f))
             return false;
     }
     const auto center = lighting.shadow_center;
@@ -169,7 +184,8 @@ bool Engine::render(const Camera& camera, std::span<const Draw> objects, PointLi
         dot(lighting.sun_direction, lighting.sun_direction) < 1e-8f || lighting.exposure < 0 ||
         !(lighting.shadow_extent > 0) || !(camera.nearest > 0) ||
         !(camera.farthest > camera.nearest) || !(camera.focal_length > 0) ||
-        !std::isfinite(camera.focal_length))
+        !std::isfinite(camera.focal_length) || !std::isfinite(camera.farthest) ||
+        !finite(camera.position) || !std::isfinite(camera.yaw) || !std::isfinite(camera.pitch))
         return false;
     const auto& effects = impl->state->pipelines.effects;
     if (lighting.effect.slot >= effects.size()) return false;
@@ -209,7 +225,7 @@ bool Engine::render(const Camera& camera, std::span<const Draw> objects, PointLi
                 return false;
     }
     const auto result =
-        impl->state->drawFrame(camera, objects, light, lighting, capture, instances);
+        impl->state->drawFrame(camera, objects, light, lighting, capture, instances, hdr);
     if (result != VK_SUCCESS) std::cerr << "Draw failed (" << result << ")\n";
     return result == VK_SUCCESS;
 }

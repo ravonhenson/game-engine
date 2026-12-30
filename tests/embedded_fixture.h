@@ -72,9 +72,11 @@ inline void write(const fs::path& root) {
         R"("cameras":[{"type":"perspective","perspective":{"yfov":1.0,"znear":0.125,"zfar":80}}],)");
     withCamera.insert(withCamera.find(R"("name":"Left")"),
                       R"("camera":0,"extensions":{"KHR_lights_punctual":{"light":0}},)");
+    withCamera.insert(withCamera.find(R"("name":"Right")"),
+                      R"("extensions":{"KHR_lights_punctual":{"light":1}},)");
     withCamera.insert(
         1,
-        R"("extensionsUsed":["KHR_lights_punctual"],"extensionsRequired":["KHR_lights_punctual"],"extensions":{"KHR_lights_punctual":{"lights":[{"type":"point","color":[0.5,1,0],"intensity":8,"range":5}]}},)");
+        R"("extensionsUsed":["KHR_lights_punctual"],"extensionsRequired":["KHR_lights_punctual"],"extensions":{"KHR_lights_punctual":{"lights":[{"type":"point","color":[0.5,1,0],"intensity":8,"range":5},{"type":"spot","intensity":6,"spot":{"innerConeAngle":0.2,"outerConeAngle":0.4}}]}},)");
     std::ofstream(root / "camera.gltf") << withCamera;
     variant("points.gltf", R"("scene":1)", R"("scene":0)");
     variant("late-texture.gltf", R"("children":[1,2,3])", R"("children":[3,1,2])");

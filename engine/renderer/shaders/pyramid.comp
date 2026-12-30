@@ -1,0 +1,22 @@
+#version 450
+// Level zero is the D32 attachment. Subsequent levels occupy contiguous
+// ranges in the pyramid, rounded up so no edge texel can disappear.
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=4) uniform sampler2D prepassDepth;
+layout(std430,set=0,binding=9) buffer Pyramid { float depths[]; };
+layout(push_constant) uniform Reduce {
+    uint width, height, source, destination;
+};
+
+float readDepth(uvec2 p) {
+    if(source==0xffffffffu) return texelFetch(prepassDepth,ivec2(p),0).r;
+    return depths[source+p.y*width+p.x];
+}
+void main() {
+    uvec2 outPixel=gl_GlobalInvocationID.xy;
+    uvec2 p=outPixel*2u;
+    if (p.x>=width || p.y>=height) return;
+    uvec2 q=min(p+1u,uvec2(width,height)-1u);
+    float d=max(max(readDepth(p),readDepth(q)),max(readDepth(uvec2(p.x,q.y)),readDepth(uvec2(q.x,p.y))));
+    depths[destination+outPixel.y*((width+1u)/2u)+outPixel.x]=d;
+}

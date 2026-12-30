@@ -89,8 +89,9 @@ void main() {
         assert (output / name).read_bytes() == (project / name).read_bytes(), name
     for source in (build / "shaders").glob("*.spv"):
         assert source.read_bytes() == (plain / "shaders" / source.name).read_bytes()
-        changed = source.read_bytes() != (output / "shaders" / source.name).read_bytes()
-        assert changed == (source.name == "scene.frag.spv")
+        assert source.read_bytes() == (output / "shaders" / source.name).read_bytes()
+    assert not (plain / "shaders/project.frag.spv").exists()
+    assert (output / "shaders/project.frag.spv").read_bytes() != (output / "shaders/scene.frag.spv").read_bytes()
     assert all(f.suffix == ".spv" for f in (output / "shaders").iterdir())
     output.rename(folder / "Moved Game")
 

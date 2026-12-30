@@ -195,6 +195,8 @@ std::vector<engine::Draw> AssetCache::CachedModel::instantiate(engine::ModelInfo
         *out = info;
         for (auto& light : out->points)
             light.light_id = engine::LightId::create();
+        for (auto& light : out->spots)
+            light.light_id = engine::LightId::create();
         for (auto& light : out->directionals)
             light.light_id = engine::LightId::create();
     }
@@ -251,6 +253,12 @@ std::vector<engine::Draw> AssetCache::loadModel(const char* path, engine::ModelI
             if (light.type == assets::Light::Type::point)
                 model.info.points.push_back(
                     {engine::affine::origin(node.world), light.intensity, light.range});
+            if (light.type == assets::Light::Type::spot) {
+                const auto d = engine::affine::column(node.world, 2);
+                model.info.spots.push_back({engine::affine::origin(node.world), light.intensity,
+                                            light.range, d * (-1.f / std::hypot(d.x, d.y, d.z)),
+                                            light.inner, light.outer});
+            }
             if (light.type == assets::Light::Type::directional) {
                 // The shader wants the direction *to* the light. glTF emits along -Z.
                 const auto d = engine::affine::column(node.world, 2);

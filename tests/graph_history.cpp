@@ -76,13 +76,15 @@ int animation(uint32_t slots) {
         return std::abs(sum - f.previous_gpu_ms.value_or(0)) < .000001;
     };
     platform::Pixels pixels;
+    HdrImage hdr;
     graph::Inspection info;
     auto draw = [&](unsigned pose, bool capture, bool current, uint64_t previous) -> int {
         CHECK(app.poll(input));
         soldier.position.x        = -.9f + .6f * (pose % 4);
         bones[1][12]              = -.22f + .15f * (pose % 4);
         lighting.parameters[0][0] = current ? 1.f : 0.f;
-        CHECK(app.render(camera, {}, {}, lighting, capture ? path : nullptr, instances));
+        CHECK(app.render(camera, {}, {}, lighting, capture ? path : nullptr, instances,
+                         capture ? &hdr : nullptr));
         info = app.inspect_graph();
         CHECK(info.frame_slot == schedules.size() % slots);
         CHECK(info.submission == schedules.size() + 1 && info.previous_history == previous);
@@ -111,7 +113,12 @@ int animation(uint32_t slots) {
             CHECK(measured(stats.frame));
         else
             CHECK(stats.frame.previous_passes.empty());
-        if (capture) CHECK(platform::load_image(path, pixels));
+        if (capture) {
+            CHECK(platform::load_image(path, pixels));
+            CHECK(hdr.width == pixels.width && hdr.height == pixels.height &&
+                  hdr.rgba.size() == hdr.width * hdr.height * 4 &&
+                  std::ranges::any_of(hdr.rgba, [](float x) { return x > 0; }));
+        }
         return 0;
     };
 
@@ -129,7 +136,8 @@ int animation(uint32_t slots) {
     }
     CHECK(info.pooled_bytes == slots * info.active_transient_bytes &&
           info.pooled_images == 2 * slots);
-    lighting.effect = {1};
+    lighting.effect     = {1};
+    lighting.light_mode = LightMode::clustered;
     uint64_t firstHistoryBytes{};
     for (unsigned i = 0; i < 14; ++i) {
         // Leave intervening frames asynchronous. Every sampled pose differs

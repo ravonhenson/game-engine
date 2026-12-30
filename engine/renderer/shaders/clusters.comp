@@ -1,0 +1,82 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "frame.glsl"
+layout(local_size_x=32) in;
+layout(std430,set=0,binding=8) writeonly buffer ClusterLists { uint clusterEntries[]; };
+layout(std430,set=0,binding=9) readonly buffer Pyramid { float depths[]; };
+
+// One workgroup per tile. Each lane first computes the depth slices touched
+// by a single light. The second phase transposes this batch into sorted
+// per-slice lists. No subgroup-size assumptions or global append counters.
+shared uint intersections[32];
+
+uint sliceAt(float depth) {
+    float s=(log2(max(depth,clusterDepth.x))-clusterDepth.z)/clusterDepth.w;
+    return uint(clamp(floor(s),0.,float(clusterGrid.z-1u)));
+}
+
+uint lightSlices(uint i,vec2 lo,vec2 hi,vec2 lowerLength,vec2 upperLength,
+                 vec3 x,vec3 y,vec3 w) {
+    if(i>=frameInfo.w) return 0u;
+    vec4 light=pointLights[2u*i];
+    if(light.w==0.) return 0xffffffffu;
+    vec3 center=light.xyz-eye.xyz;
+    float radius=light.w;
+    if(i>=uint(intensity.w)) {
+        // A tighter enclosing sphere for the finite spherical sector.
+        vec4 shape=lightShape(i);
+        center+=lightCone(i).xyz*shape.z;
+        radius=shape.w;
+    }
+    // Expand for rounding in world transforms, projection and log slicing.
+    float z=dot(w,center);
+    radius+=2e-5*(1.+abs(z)+radius+max(max(abs(eye.x),abs(eye.y)),abs(eye.z)));
+    if(z+radius<clusterDepth.x || z-radius>clusterDepth.y) return 0u;
+    vec2 clip=vec2(dot(x,center),dot(y,center));
+    if(any(lessThan(clip,lo*z-radius*lowerLength)) ||
+       any(greaterThan(clip,hi*z+radius*upperLength))) return 0u;
+    uint first=sliceAt(z-radius),last=sliceAt(z+radius);
+    return ((1u<<(last+1u))-1u) & (0xffffffffu<<first);
+}
+
+void main() {
+    uvec2 tile=gl_WorkGroupID.xy;
+    uint lane=gl_LocalInvocationIndex;
+    uint index=clusterIndex(uvec3(tile,lane));
+    float z=exp2(clusterDepth.z+float(lane)*clusterDepth.w);
+    float farthest=depths[clusterStorage.y+tile.y*clusterGrid.x+tile.x];
+    float clipNear=(1.-clusterDepth.x/z)/(1.-clusterDepth.x/clusterDepth.y);
+    // A single clear pixel keeps the entire depth range. Do not clip lists
+    // in front of the nearest opaque hit, where transparent surfaces can draw.
+    bool live=lane<clusterGrid.z && clipNear<=farthest+2e-6;
+    vec2 stepXY=vec2(2.*float(clusterGrid.w))/vec2(clusterStorage.zw);
+    vec2 lo=vec2(tile)*stepXY-1.;
+    vec2 hi=min(lo+stepXY,vec2(1.));
+    mat4 rows=transpose(viewProjection);
+    vec3 x=rows[0].xyz,y=rows[1].xyz,w=rows[3].xyz;
+    vec2 scale2=vec2(dot(x,x),dot(y,y));
+    vec2 lowerLength=sqrt(scale2+lo*lo),upperLength=sqrt(scale2+hi*hi);
+    uint count=0u, groups=0u;
+    for(uint base=0u; base<frameInfo.w; base+=32u) {
+        intersections[lane]=lightSlices(base+lane,lo,hi,lowerLength,upperLength,x,y,w);
+        barrier();
+        if(live) {
+            uint mask=0u;
+            for(uint k=0u;k<32u;++k)
+                mask|=((intersections[k]>>lane)&1u)<<k;
+            if(mask!=0u) {
+                if(groups<clusterStorage.x) {
+                    uint at=(1u+2u*groups)*clusterCount()+index;
+                    clusterEntries[at]=base;
+                    clusterEntries[at+clusterCount()]=mask;
+                }
+                groups++;
+                count+=bitCount(mask);
+            }
+        }
+        barrier();
+    }
+    // Even after overflow keep counting so the profiler reports true demand.
+    if(groups>clusterStorage.x) count|=0x80000000u;
+    if(lane<clusterGrid.z) clusterEntries[index]=live ? count : 0xffffffffu;
+}

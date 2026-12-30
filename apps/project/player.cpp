@@ -55,6 +55,11 @@ int main(int argc, char** argv) try {
     Engine app;
     if (!app.open(1280, 780, p.name.c_str(), {}, (p.root / "assets").generic_string().c_str()))
         return 1;
+    // Use the same override path as the editor so a fragment with arbitrary
+    // discard rules never inherits the built-in surface's camera prepass.
+    const auto surface = folder / "shaders/project.frag.spv";
+    if (!folder.empty() && fs::is_regular_file(surface) && !app.reload_surface(surface.string()))
+        return 1;
     if (preview) {
         const auto output = argv[argc - 1];
         if (fs::path(output).extension() != ".png" || fs::exists(output))

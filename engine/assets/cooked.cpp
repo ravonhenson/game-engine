@@ -70,7 +70,7 @@ struct Reader {
         stream.seekg(0);
         check(number() == magic, "incorrect cooked file signature");
         version = number();
-        check(version == 2 || version == cooked_version,
+        check(version >= 2 && version <= cooked_version,
               "unsupported cooked version, recook the source");
     }
     void blob(void* data, size_t size) {
@@ -197,6 +197,10 @@ void write_model(Writer& w, const Model& model) {
             const auto rgb      = node.light.intensity;
             const float light[] = {rgb.x, rgb.y, rgb.z, node.light.range};
             w.blob(light, sizeof(light));
+            if (node.light.type == Light::Type::spot) {
+                const float angles[] = {node.light.inner, node.light.outer};
+                w.blob(angles, sizeof(angles));
+            }
         }
     }
     hierarchy.finish();
@@ -255,6 +259,13 @@ Model read_model(Reader& r, bool materials) {
                 r.blob(light, sizeof(light));
                 node.light.intensity = {light[0], light[1], light[2]};
                 node.light.range     = light[3];
+                if (node.light.type == Light::Type::spot) {
+                    check(r.version >= 4, "spot light in earlier cooked version");
+                    float angles[2];
+                    r.blob(angles, sizeof(angles));
+                    node.light.inner = angles[0];
+                    node.light.outer = angles[1];
+                }
             }
         }
         node.world = hierarchy.add(node);

@@ -23,7 +23,8 @@ void emblem(ImVec2 p) {
 }
 void icon(const Object& o, ImVec2 p) {
     auto* d = ImGui::GetWindowDrawList();
-    if (o.components.contains("Sun") || o.components.contains("PointLight")) {
+    if (o.components.contains("Sun") || o.components.contains("PointLight") ||
+        o.components.contains("SpotLight")) {
         const auto ink = IM_COL32(255, 194, 95, 255);
         d->AddCircle(p, 4, ink, 16, 1.8f);
         for (int i = 0; i < 8; ++i) {
@@ -231,7 +232,8 @@ void Workspace::hierarchy() {
     ImGui::Separator();
     if (button("+   Add entity", -1, true)) ImGui::OpenPopup("Add entity");
     if (ImGui::BeginPopup("Add entity")) {
-        for (auto name : {"Empty", "Cube", "Sphere", "Cylinder", "Sun", "PointLight", "Camera"}) {
+        for (auto name :
+             {"Empty", "Cube", "Sphere", "Cylinder", "Sun", "PointLight", "SpotLight", "Camera"}) {
             const bool single = schema_.types().contains(name) && schema_.type(name).unique;
             if (ImGui::MenuItem(name, nullptr, false, !single || !contains(scene(), name)))
                 add(name, std::string_view(name) == "Sphere"     ? 1

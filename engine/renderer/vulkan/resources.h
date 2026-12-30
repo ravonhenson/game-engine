@@ -23,6 +23,7 @@ struct Allocation {
 struct Buffer : Allocation {
     VkDevice device{};
     VkBuffer handle{};
+    VkDeviceSize capacity{};  // Logical buffer size, excluding allocation padding.
     Buffer()                         = default;
     Buffer(const Buffer&)            = delete;
     Buffer& operator=(const Buffer&) = delete;
@@ -80,8 +81,12 @@ struct Batch {
 };
 // Views into the graph pool remain valid until resize or a scene boundary.
 struct FrameTargets {
-    const Image *depth{}, *hdr{}, *resolved{}, *shadow{}, *previous{};
+    const Image *prepass{}, *depth{}, *hdr{}, *resolved{}, *shadow{}, *previous{};
     bool operator==(const FrameTargets&) const = default;
+};
+struct ClusterUniforms {
+    uint32_t grid[4]{}, storage[4]{};
+    float depth[4]{};
 };
 // Everything writable by the host or renderer for a specific frame slot.
 struct FrameResources {
@@ -101,6 +106,7 @@ struct Resources {
     engine::profile::TextureMemory textureMemory;
     uint64_t rejectedBytes{};
     bool bcSupported{};
+    uint32_t maxStorageBytes{}, maxLights{};
     VkPhysicalDevice physical{};
     VkDevice device{};
     VkQueue queue{};
@@ -145,10 +151,13 @@ struct Resources {
     VkResult bindTexture(const ImageSlots& slots);
     VkResult updateCamera(Buffer& camera, const engine::Camera& eye, float aspect,
                           engine::PointLight light, const engine::Lighting& lighting,
-                          bool historyValid);
+                          bool historyValid, const ClusterUniforms& clusters);
     const Mesh& mesh(engine::Mesh handle) const { return *meshes[handle.id - 1]; }
     VkResult makeStream(Buffer& buffer, VkDeviceSize bytes, VkBufferUsageFlags extra) {
         return makeBuffer(buffer, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | extra, true);
+    }
+    VkResult makeStorage(Buffer& buffer, VkDeviceSize bytes, VkBufferUsageFlags extra = 0) {
+        return makeBuffer(buffer, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | extra, false);
     }
     void draw(VkCommandBuffer cmd, VkPipelineLayout pipelineLayout, const engine::Draw& object,
               Batch batch = {});

@@ -103,6 +103,7 @@ The siege is the first demo for an engine shared by our games. Review each chang
 - [x] [Recover from rejected GPU submissions](tests/frame_recovery.mm) without waiting on an unsignaled timeline value or counting a failed submission.
 - [x] [Schedule one or two frames in flight](docs/RENDER_BENCHMARKS.md#frame-scheduling-comparison) with independent upload commands and submission-indexed profiling.
 - [x] [Compile the frame graph](engine/renderer/README.md#render-graph) with resource lifetimes, synchronization, pass inspection, [stable scene IDs](engine/renderer/README.md#scene-identities) and [previous-frame history](tests/graph_history.cpp).
+- [x] Add [clustered forward rendering](engine/renderer/README.md#clustered-forward-rendering) with a depth prepass, depth pyramid, GPU point and spot light assignment and [linear HDR comparisons](docs/RENDER_BENCHMARKS.md#clustered-forward-measurements).
 - [x] [Separate the Vulkan frame loop](engine/renderer/README.md#frame-lifecycle) from device setup, presentation, pipelines, draw passes and profiling.
 - [x] Add [CI builds](.github/workflows/ci.yml), local desktop regression tests and [per-frame CPU visibility checks](research/BATTLEFIELD.md#live-presentation-and-benchmark-checks).
 - [x] [Review the handoff to networking](research/SIMULATION.md#handoff-to-networking). Support interpolation from two consecutive ticks without looking ahead in a recording.

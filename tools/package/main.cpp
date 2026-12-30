@@ -107,16 +107,15 @@ void copy_scenes(const Project& project, const fs::path& dest, Cooker* cooker = 
 void export_shaders(const fs::path& root, const fs::path& dest) {
     const auto shader = root / "shaders/scene.frag";
     fs::create_directories(dest / "shaders");
-    for (auto name :
-         {"triangle.vert.spv", "triangle.frag.spv", "scene.vert.spv", "scene.frag.spv",
-          "shadow.vert.spv", "shadow_mask.vert.spv", "shadow_mask.frag.spv", "fullscreen.vert.spv",
-          "tone.frag.spv", "antialias.frag.spv", "cull.comp.spv"}) {
+    for (auto name : {"triangle.vert.spv", "triangle.frag.spv", "scene.vert.spv", "scene.frag.spv",
+                      "shadow.vert.spv", "shadow_mask.vert.spv", "shadow_mask.frag.spv",
+                      "fullscreen.vert.spv", "tone.frag.spv", "antialias.frag.spv", "cull.comp.spv",
+                      "depth.vert.spv", "pyramid.comp.spv", "clusters.comp.spv"}) {
         const auto output = dest / "shaders" / name;
-        if (std::string_view(name) == "scene.frag.spv" && fs::exists(shader))
-            project_shader::compile(shader, output);
-        else
-            fs::copy_file(fs::path(SHADER_DIR) / name, output);
+        fs::copy_file(fs::path(SHADER_DIR) / name, output);
     }
+    // The player must know that a project fragment has custom depth coverage.
+    if (fs::exists(shader)) project_shader::compile(shader, dest / "shaders/project.frag.spv");
 }
 }  // namespace
 

@@ -17,16 +17,14 @@ struct FrameUniforms {
     engine::Mat4 viewProjection;
     float eye[4], lightPosition[4], intensity[4], sun[4], radiance[4], options[4];
     engine::EffectParameters parameters;
-    std::array<std::array<float, 4>, 2 * engine::Lighting::max_points> points{};
     float shadowCenter[4];
     uint32_t frameInfo[4];
-    std::array<std::array<uint32_t, 4>, engine::Lighting::max_points / 4> pointIds{};
+    ClusterUniforms clusters;
 };
 static_assert(offsetof(FrameUniforms, parameters) == 160 &&
-              offsetof(FrameUniforms, points) == 288 &&
-              offsetof(FrameUniforms, shadowCenter) == 800 &&
-              offsetof(FrameUniforms, frameInfo) == 816 &&
-              offsetof(FrameUniforms, pointIds) == 832 && sizeof(FrameUniforms) == 896);
+              offsetof(FrameUniforms, shadowCenter) == 288 &&
+              offsetof(FrameUniforms, frameInfo) == 304 &&
+              offsetof(FrameUniforms, clusters) == 320 && sizeof(FrameUniforms) == 368);
 static_assert(sizeof(Object) == 128);
 
 void Allocation::release(VkDevice device) {
@@ -42,11 +40,13 @@ void Buffer::swap(Buffer& other) noexcept {
     std::swap(static_cast<Allocation&>(*this), static_cast<Allocation&>(other));
     std::swap(device, other.device);
     std::swap(handle, other.handle);
+    std::swap(capacity, other.capacity);
 }
 void Buffer::reset() {
     if (handle) vkDestroyBuffer(device, handle, nullptr);
     release(device);
-    handle = {};
+    handle   = {};
+    capacity = 0;
 }
 VkResult Buffer::write(const void* data, VkDeviceSize size) {
     void* mapped = nullptr;
@@ -88,7 +88,8 @@ VkResult Resources::allocate(Allocation& allocation, VkMemoryRequirements req,
 
 VkResult Resources::makeBuffer(Buffer& buffer, VkDeviceSize size, VkBufferUsageFlags usage,
                                bool host) {
-    buffer.device = device;
+    buffer.device   = device;
+    buffer.capacity = size;
     const VkBufferCreateInfo info{
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = usage};
     VK_TRY(vkCreateBuffer(device, &info, nullptr, &buffer.handle));
@@ -147,7 +148,11 @@ VkResult Resources::init(VkCommandBuffer cmd, uint32_t frameCount,
     VkPhysicalDeviceFeatures features{};
     vkGetPhysicalDeviceFeatures(physical, &features);
     bcSupported = features.textureCompressionBC;
-    VkDescriptorSetLayoutBinding bindings[7]{};
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(physical, &props);
+    maxStorageBytes = props.limits.maxStorageBufferRange;
+    maxLights       = maxStorageBytes / 64;  // Four vec4s per light in frame.glsl.
+    VkDescriptorSetLayoutBinding bindings[9]{};
     for (unsigned i = 0; i < 7; ++i)
         bindings[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
                        VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
@@ -156,18 +161,22 @@ VkResult Resources::init(VkCommandBuffer cmd, uint32_t frameCount,
         .bindingCount = assets::map_count,
         .pBindings    = bindings};
     VK_TRY(vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &layout));
-    // The frame binds one uniform and six images.
-    layoutInfo.bindingCount = 7;
+    // Separate compute layout keeps culling and lighting storage bindings independent.
+    for (uint32_t i : {7u, 8u})
+        bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
+                       nullptr};
+    layoutInfo.bindingCount = 9;
     bindings[0]             = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
                                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     VK_TRY(vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &frameLayout));
     const VkDescriptorPoolSize sizes[] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, frameCount},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, frameCount * 6}};
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, frameCount * 6},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, frameCount * 2}};
     const VkDescriptorPoolCreateInfo poolInfo{
         .sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets       = frameCount,
-        .poolSizeCount = 2,
+        .poolSizeCount = 3,
         .pPoolSizes    = sizes};
     VK_TRY(vkCreateDescriptorPool(device, &poolInfo, nullptr, &framePool));
     VkSamplerCreateInfo sampleInfo{.sType      = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -178,8 +187,6 @@ VkResult Resources::init(VkCommandBuffer cmd, uint32_t frameCount,
     // Oblique surfaces cover many texels along one axis. Keep the other
     // axis sharp on devices with anisotropic texture filtering.
     if (features.samplerAnisotropy) {
-        VkPhysicalDeviceProperties props{};
-        vkGetPhysicalDeviceProperties(physical, &props);
         sampleInfo.anisotropyEnable = VK_TRUE;
         sampleInfo.maxAnisotropy    = std::min(8.f, props.limits.maxSamplerAnisotropy);
     }
@@ -219,8 +226,9 @@ VkResult Resources::init(VkCommandBuffer cmd, uint32_t frameCount,
 }
 
 VkResult Resources::initFrame(FrameResources& frame) {
-    VK_TRY(
-        makeBuffer(frame.camera, sizeof(FrameUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true));
+    VK_TRY(makeBuffer(frame.camera, sizeof(FrameUniforms),
+                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                      true));
     const VkDescriptorSetAllocateInfo alloc{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
                                             .descriptorPool     = framePool,
                                             .descriptorSetCount = 1,
@@ -594,7 +602,7 @@ VkResult Resources::discardAfter(engine::profile::ResidentAssets keep) {
 // Column-major projection * view. Vulkan depth is [0,1], screen Y points down.
 VkResult Resources::updateCamera(Buffer& camera, const engine::Camera& eye, float aspect,
                                  engine::PointLight light, const engine::Lighting& lighting,
-                                 bool historyValid) {
+                                 bool historyValid, const ClusterUniforms& clusters) {
     FrameUniforms frame{
         engine::view_projection(eye.position, eye.yaw, eye.pitch, aspect, eye.nearest, eye.farthest,
                                 eye.focal_length),
@@ -609,17 +617,11 @@ VkResult Resources::updateCamera(Buffer& camera, const engine::Camera& eye, floa
          lighting.shadow_extent * (48.f / 13.f),
          lighting.shadow_passes() > 1 ? shadowSize * .5f : 0.f},
         lighting.parameters,
-        {},
-        {lighting.shadow_center.x, lighting.shadow_center.y, lighting.shadow_center.z, 0.f},
-        {historyValid ? 1u : 0u, light.light_id.value, lighting.sun_id.value, 0u}};
-    if (lighting.points.size() > engine::Lighting::max_points)
-        return VK_ERROR_INITIALIZATION_FAILED;
-    for (size_t i = 0; i < lighting.points.size(); ++i) {
-        const auto& l                = lighting.points[i];
-        frame.points[2 * i]          = {l.position.x, l.position.y, l.position.z, l.range};
-        frame.pointIds[i / 4][i % 4] = l.light_id.value;
-        frame.points[2 * i + 1]      = {l.intensity.x, l.intensity.y, l.intensity.z, 0.f};
-    }
+        {lighting.shadow_center.x, lighting.shadow_center.y, lighting.shadow_center.z,
+         light.radius > 0 ? light.radius * light.radius : 1.f},
+        {historyValid ? 1u : 0u, light.light_id.value, lighting.sun_id.value,
+         uint32_t(lighting.points.size() + lighting.spots.size())},
+        clusters};
     return camera.write(&frame, sizeof(frame));
 }
 void Resources::draw(VkCommandBuffer cmd, VkPipelineLayout pipelineLayout, const engine::Draw& item,

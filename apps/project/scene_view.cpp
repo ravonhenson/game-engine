@@ -135,6 +135,7 @@ void View::refresh() {
     meshes_.clear();
     models_.clear();
     textures_.clear();
+    lightIds_.clear();
     grid_ = {};
     initialize();
 }
@@ -142,11 +143,16 @@ void View::refresh() {
 bool View::draw(const Scene& scene, const Hierarchy& tree, Camera camera, const char* capture,
                 bool grid) {
     Lighting light;
-    PointLight point{};
+    points_.clear();
+    spots_.clear();
     light.shadows      = false;
     light.sun_radiance = {};
     items_.clear();
     warning_.clear();
+    auto identify = [](LightId& id) {
+        if (!id) id = LightId::create();
+        return id;
+    };
     for (const auto& o : scene.objects) {
         const auto& world = tree.at(o.id).world;
         if (const auto* c = o.get<CameraSettings>("Camera")) {
@@ -158,9 +164,19 @@ bool View::draw(const Scene& scene, const Hierarchy& tree, Camera camera, const 
             light.sun_radiance   = sun->color * sun->intensity;
             light.environment    = sun->ambient;
             light.shadows        = sun->shadows;
+            light.sun_id         = identify(lightIds_[o.id].sun);
         }
         if (const auto* bulb = o.get<Point>("PointLight")) {
-            point = {affine::origin(world), bulb->color * bulb->power};
+            // Preserve the original point light's 1/(1+d^2) attenuation.
+            points_.push_back({affine::origin(world), bulb->color * bulb->power, bulb->range,
+                               identify(lightIds_[o.id].point), 1});
+        }
+        if (const auto* spot = o.get<Spot>("SpotLight")) {
+            const float outer = spot->angle * radians;
+            const auto id     = identify(lightIds_[o.id].spot);
+            spots_.push_back({affine::origin(world), spot->color * spot->power, spot->range,
+                              affine::column(world, 2) * -1.f, outer * (1 - spot->softness), outer,
+                              id, 1});
         }
         const auto* model = o.get<MeshRenderer>("Mesh");
         if (!model || !model->visible) continue;
@@ -205,6 +221,8 @@ bool View::draw(const Scene& scene, const Hierarchy& tree, Camera camera, const 
         guide.material.emission = .32f;
         items_.push_back(guide);
     }
-    return app_.render(camera, items_, point, light, capture);
+    light.points = points_;
+    light.spots  = spots_;
+    return app_.render(camera, items_, {}, light, capture);
 }
 }  // namespace project_view

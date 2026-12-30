@@ -1,5 +1,7 @@
 #include "vulkan/vk_renderer.h"
 
+#include <algorithm>
+#include <bit>
 #include <chrono>
 #include <thread>
 
@@ -8,6 +10,16 @@
 #include "vulkan/state.h"
 
 namespace {
+// Convert all binary16 encodings, including subnormals and non-finite values.
+// A bad shader must remain visible to the linear-image comparison.
+float fromHalf(uint16_t h) {
+    const uint32_t sign     = uint32_t(h & 0x8000) << 16;
+    const uint32_t exponent = (h >> 10) & 31, mantissa = h & 1023;
+    if (exponent == 0) return (sign ? -1.f : 1.f) * float(mantissa) * 0x1p-24f;
+    const uint32_t e = exponent == 31 ? 255 : exponent + 112;
+    return std::bit_cast<float>(sign | (e << 23) | (mantissa << 13));
+}
+
 VkResult beginCommands(VkCommandBuffer cmd) {
     const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                          .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
@@ -25,6 +37,7 @@ VulkanState::~VulkanState() {
     target.clear(device);
     for (auto& slot : frames)
         slot.instances.clear(device);
+    clusterPipelines.clear(device);
     culling.clear(device);
     resources.clear();
     // Context is the first member, so the device outlives all its resources.
@@ -44,11 +57,12 @@ VkResult VulkanState::init(platform::Window* window, bool scene, const assets::P
         resources.queue    = context.queue;
         VK_TRY(resources.init(frames.front().commands.upload, frameCount, panorama));
         VK_TRY(culling.init(context.device));
+        VK_TRY(clusterPipelines.init(context.device, frameCount));
         for (uint32_t i = 0; i < frameCount; ++i) {
             VK_TRY(resources.initFrame(frames[i].data));
             VK_TRY(frames[i].instances.init(resources, culling));
         }
-        ++stats.pipelines_created;
+        stats.pipelines_created += 3;
     }
     return rebuild();
 }
@@ -81,6 +95,7 @@ bool VulkanState::releaseAssets() {
     for (auto& slot : frames) {
         slot.data.targets = {};
         slot.data.resetStaging();
+        slot.clusters.release();
     }
     return true;
 }
@@ -95,7 +110,7 @@ VkResult VulkanState::drainProfiles(std::vector<engine::profile::Frame>& complet
         auto& slot = frames[index];
         engine::profile::Frame result;
         VK_TRY(context.wait(slot.commands.submission));
-        VK_TRY(profiler.collect(context.device, index, slot.instances, result));
+        VK_TRY(profiler.collect(context.device, index, slot.instances, slot.clusters, result));
         completed.push_back(result);
     }
     return VK_SUCCESS;
@@ -103,9 +118,10 @@ VkResult VulkanState::drainProfiles(std::vector<engine::profile::Frame>& complet
 
 VkResult VulkanState::drawFrame(const engine::Camera& camera, std::span<const engine::Draw> draws,
                                 engine::PointLight light, const engine::Lighting& lighting,
-                                const char* capture, const engine::InstanceScene& population) {
+                                const char* capture, const engine::InstanceScene& population,
+                                engine::HdrImage* hdr) {
     if (terminal_ != VK_SUCCESS) return terminal_;
-    auto result = render(camera, draws, light, lighting, capture, population);
+    auto result = render(camera, draws, light, lighting, capture, population, hdr);
     profiler.finish();
     if (result == VK_ERROR_DEVICE_LOST || result == VK_ERROR_SURFACE_LOST_KHR) terminal_ = result;
     return result;
@@ -113,7 +129,8 @@ VkResult VulkanState::drawFrame(const engine::Camera& camera, std::span<const en
 
 VkResult VulkanState::render(const engine::Camera& camera, std::span<const engine::Draw> draws,
                              engine::PointLight light, const engine::Lighting& lighting,
-                             const char* capture, const engine::InstanceScene& population) {
+                             const char* capture, const engine::InstanceScene& population,
+                             engine::HdrImage* hdr) {
     auto& frame       = stats.frame;
     frame             = {};
     const bool timing = profiler.enabled();
@@ -121,22 +138,27 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
     int width, height;
     platform::framebuffer_size(context.window, width, height);
     if (width <= 0 || height <= 0) {
-        if (capture) return VK_ERROR_OUT_OF_DATE_KHR;
+        if (capture || hdr) return VK_ERROR_OUT_OF_DATE_KHR;
         std::this_thread::sleep_for(std::chrono::milliseconds(30));
         return VK_SUCCESS;
     }
     if (target.stale || width != int(target.extent.width) || height != int(target.extent.height))
         VK_TRY(rebuild());
 
-    gpu::Buffer readback;
+    gpu::Buffer readback, linear;
+    if (hdr) {
+        if (!scene_) return VK_ERROR_FEATURE_NOT_PRESENT;
+        VK_TRY(resources.makeReadback(
+            linear, VkDeviceSize(target.extent.width) * target.extent.height * 8));
+    }
     if (capture) {
         if (!target.canCapture) return VK_ERROR_FEATURE_NOT_PRESENT;
         VK_TRY(resources.makeReadback(
             readback, VkDeviceSize(target.extent.width) * target.extent.height * 4));
     }
     // Slot selection follows successful submissions, independent of swapchain image order.
-    const uint32_t slot               = nextSlot();
-    auto& [commands, data, instances] = frames[slot];
+    const uint32_t slot                         = nextSlot();
+    auto& [commands, data, instances, clusters] = frames[slot];
     {
         engine::profile::Scope timer(timing, frame.fence_ms);
         VK_TRY(context.wait(commands.submission));
@@ -149,7 +171,7 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
         engine::profile::Scope timer(timing, frame.acquire_ms);
         acquired = target.acquire(device, slot, imageIndex);
     }
-    if (acquired == VK_ERROR_OUT_OF_DATE_KHR) return capture ? acquired : rebuild();
+    if (acquired == VK_ERROR_OUT_OF_DATE_KHR) return capture || hdr ? acquired : rebuild();
     if (acquired != VK_SUBOPTIMAL_KHR) VK_TRY(acquired);
 
     if (timing) {
@@ -159,7 +181,7 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
         VK_TRY(vkGetSemaphoreCounterValue(device, context.completed, &completed));
         frame.outstanding_at_prepare = static_cast<uint32_t>(stats.submitted - completed);
         engine::profile::Scope timer(true, frame.instances_ms);
-        VK_TRY(profiler.collect(device, slot, instances, frame));
+        VK_TRY(profiler.collect(device, slot, instances, clusters, frame));
     }
     if (scene_) {
         const float aspect = float(target.extent.width) / target.extent.height;
@@ -169,13 +191,31 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
     {
         engine::profile::Scope timer(timing, frame.record_ms);
         const bool history = scene_ && pipelines.effects[lighting.effect.slot].program.history;
-        VK_TRY(graph.prepare(resources, data, instances, target, slot, imageIndex, readback,
-                             lighting, scene_, history));
+        if (scene_) {
+            auto standard = [&](const engine::Draw& draw) {
+                return draw.material.alpha.mode == engine::AlphaMode::blend ||
+                       pipelines.standardCoverage(draw, lighting);
+            };
+            const bool known = (lighting.points.empty() && lighting.spots.empty() &&
+                                lighting.light_mode == engine::LightMode::automatic) ||
+                               (pipelines.effects.size() == 1 &&
+                                pipelines.effects.front().program.surface.empty()) ||
+                               (std::ranges::all_of(draws, standard) &&
+                                (population.instances.empty() ||
+                                 std::ranges::all_of(population.models, [&](const auto& m) {
+                                     return standard(m.near_mesh) && standard(m.far_mesh);
+                                 })));
+            VK_TRY(clusters.prepare(resources, target.extent, camera, lighting, known,
+                                    profiler.timesPasses()));
+        }
+        VK_TRY(graph.prepare(resources, data, instances, target, slot, imageIndex, readback, linear,
+                             clusters, lighting, scene_, history));
         VK_TRY(profiler.preparePasses(device, slot, graph.steps().size()));
         if (scene_) {
             const float aspect = float(target.extent.width) / target.extent.height;
             VK_TRY(resources.updateCamera(data.camera, camera, aspect, light, lighting,
-                                          data.targets.previous != nullptr));
+                                          data.targets.previous != nullptr, clusters.uniforms));
+            clusters.bind(resources, data, clusterPipelines, slot);
         }
     }
     if (resources.uploadsPending) {
@@ -190,9 +230,10 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
         engine::profile::Scope timer(timing, frame.record_ms);
         VK_TRY(beginCommands(commands.graphics));
         if (!resources.uploadsPending) profiler.begin(commands.graphics, slot);
-        gpu::Passes passes{commands.graphics, target,   pipelines, resources, data,   instances,
-                           profiler,          lighting, camera,    scene_,    overlay};
-        passes.record(graph, imageIndex, draws, readback.handle);
+        gpu::Passes passes{
+            commands.graphics, target,   pipelines, resources, data,   instances, clusterPipelines,
+            clusters,          profiler, lighting,  camera,    scene_, overlay};
+        passes.record(graph, imageIndex, draws, readback.handle, linear.handle);
         profiler.end(commands.graphics);
         VK_TRY(vkEndCommandBuffer(commands.graphics));
         if (timing) instances.setDrawCount(passes.drawCount);
@@ -218,8 +259,18 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
     }
     profiler.presented();
     bool saved = true;
+    if (capture || hdr) VK_TRY(context.wait(submission));
+    if (hdr) {
+        hdr->width  = target.extent.width;
+        hdr->height = target.extent.height;
+        hdr->rgba.resize(size_t(hdr->width) * hdr->height * 4);
+        void* mapped = nullptr;
+        VK_TRY(vkMapMemory(device, linear.memory, 0, VK_WHOLE_SIZE, 0, &mapped));
+        const auto* data16 = static_cast<const uint16_t*>(mapped);
+        std::transform(data16, data16 + hdr->rgba.size(), hdr->rgba.begin(), fromHalf);
+        vkUnmapMemory(device, linear.memory);
+    }
     if (capture) {
-        VK_TRY(context.wait(submission));
         void* pixels = nullptr;
         VK_TRY(vkMapMemory(device, readback.memory, 0, VK_WHOLE_SIZE, 0, &pixels));
         saved = platform::save_bgra(capture, target.extent.width, target.extent.height, pixels);

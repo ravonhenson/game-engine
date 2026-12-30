@@ -6,7 +6,7 @@
 
 namespace assets {
 // Versioned little-endian data. The reader never falls back to source assets.
-inline constexpr uint32_t cooked_version = 3;
+inline constexpr uint32_t cooked_version = 4;
 inline constexpr auto model_extension    = ".emodel";
 inline constexpr auto texture_extension  = ".etex";
 

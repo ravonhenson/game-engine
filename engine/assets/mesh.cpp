@@ -282,7 +282,8 @@ static bool import_gltf(const char* path, Model& out, bool materials, std::strin
         if (ext == "KHR_lights_punctual" &&
             std::ranges::all_of(std::span(data->lights, data->lights_count), [](const auto& light) {
                 return light.type == cgltf_light_type_point ||
-                       light.type == cgltf_light_type_directional;
+                       light.type == cgltf_light_type_directional ||
+                       light.type == cgltf_light_type_spot;
             }))
             continue;
         if (ext == "KHR_materials_unlit" || ext == "KHR_materials_emissive_strength" ||
@@ -344,12 +345,20 @@ static bool import_gltf(const char* path, Model& out, bool materials, std::strin
                     node.camera = {camera.yfov, camera.znear, camera.has_zfar ? camera.zfar : 0.f};
                     require(node.camera.yfov && node.camera.valid(), "invalid perspective camera");
                 }
-                if (const auto* l = source->light; l && (l->type == cgltf_light_type_directional ||
-                                                         l->type == cgltf_light_type_point)) {
-                    const auto type = l->type == cgltf_light_type_point ? Light::Type::point
-                                                                        : Light::Type::directional;
+                if (const auto* l = source->light) {
+                    require(l->type == cgltf_light_type_directional ||
+                                l->type == cgltf_light_type_point ||
+                                l->type == cgltf_light_type_spot,
+                            "unknown punctual light");
+                    const auto type = l->type == cgltf_light_type_point  ? Light::Type::point
+                                      : l->type == cgltf_light_type_spot ? Light::Type::spot
+                                                                         : Light::Type::directional;
                     const engine::Vec3 color{l->color[0], l->color[1], l->color[2]};
                     node.light = {type, color * l->intensity, l->range};
+                    if (type == Light::Type::spot) {
+                        node.light.inner = l->spot_inner_cone_angle;
+                        node.light.outer = l->spot_outer_cone_angle;
+                    }
                     require(node.light.valid(), "invalid punctual light");
                 }
                 require(!source->has_mesh_gpu_instancing,

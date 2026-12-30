@@ -169,8 +169,12 @@ int main() {
     lamp.range = 1;
     CHECK(capture({&receiver, 1}, b));
     CHECK(channel(a, 0) > 100 && channel(a, 1) < 4 && channel(b, 0) < 4);
-    std::array<PointLight, Lighting::max_points + 1> tooMany{};
-    lighting.points = tooMany;
+    std::array<PointLight, 65> many{};
+    many.back()     = {{0, 0, -3}, {12, 0, 0}, 6};
+    lighting.points = many;
+    CHECK(capture({&receiver, 1}, b));
+    CHECK(channel(b, 0) == channel(a, 0));
+    many.back().range = -1;
     CHECK(!app.render({}, {&receiver, 1}, {}, lighting));
     return 0;
 }

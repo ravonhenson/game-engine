@@ -31,6 +31,7 @@ enum class Access {
     acquired,  // Initial states. Acquired images must wait for the window system.
     colorWrite,
     depthWrite,
+    depthRead,  // Read-only attachment tests and shader reads, including compute.
     sample,
     transferRead,
     present,
@@ -38,6 +39,7 @@ enum class Access {
     computeRead,
     computeWrite,
     vertexRead,
+    fragmentRead,
     indirectRead,
     transferWrite,
     hostRead

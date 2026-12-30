@@ -34,14 +34,15 @@ int main() {
         prepare_texture(5, 7, TextureUse::color, std::vector<uint8_t>(5 * 7 * 4, 255), true);
     p.prepared[0] = p.prepared[4] = image;
     model.nodes.push_back({.name = "parent", .count = 1});
-    auto& n     = model.nodes.emplace_back();
-    n.name      = "child";
-    n.parent    = 0;
-    n.count     = 1;
-    n.local[12] = 2;
-    n.camera    = {1.1f, .1f, 200.f};
-    n.light     = {Light::Type::directional, {1, .75f, .5f}, 0};
-    p.alpha     = {engine::AlphaMode::mask, .7f, .4f};
+    model.nodes.front().light = {Light::Type::spot, {4, 3, 2}, 8, .25f, .5f};
+    auto& n                   = model.nodes.emplace_back();
+    n.name                    = "child";
+    n.parent                  = 0;
+    n.count                   = 1;
+    n.local[12]               = 2;
+    n.camera                  = {1.1f, .1f, 200.f};
+    n.light                   = {Light::Type::directional, {1, .75f, .5f}, 0};
+    p.alpha                   = {engine::AlphaMode::mask, .7f, .4f};
     CHECK(write_cooked(file, model, error) && write_cooked(map, image->texture, error));
     TextureData loaded;
     CHECK(read_cooked(map, loaded, error) && loaded.bytes == image->texture.bytes &&
@@ -53,8 +54,11 @@ int main() {
     p.geometry.indices.back() = 2;
     p.roughness               = std::numeric_limits<float>::quiet_NaN();
     CHECK(!write_cooked(file, model, error) && error.find("material") != std::string::npos);
-    p.roughness   = .5f;
-    n.camera.zfar = .01f;
+    p.roughness                     = .5f;
+    model.nodes.front().light.inner = .5f;
+    CHECK(!write_cooked(file, model, error) && error.find("punctual") != std::string::npos);
+    model.nodes.front().light.inner = .25f;
+    n.camera.zfar                   = .01f;
     CHECK(!write_cooked(file, model, error) && error.find("perspective") != std::string::npos);
     n.camera.zfar  = 200;
     p.alpha.factor = -1;
@@ -75,6 +79,9 @@ int main() {
     Library library(folder);
     auto copy = library.model("unit.emodel");
     CHECK(copy && copy->name == model.name && copy->nodes[1].world[12] == 2);
+    const auto& spot = copy->nodes.front().light;
+    CHECK(spot.type == Light::Type::spot && spot.range == 8 && spot.inner == .25f &&
+          spot.outer == .5f);
     const auto& part = copy->front();
     CHECK(part.roughness == 1 && part.emissive[0] == 1.75f);
     CHECK(part.alpha.mode == engine::AlphaMode::mask && part.alpha.factor == .7f &&

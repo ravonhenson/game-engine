@@ -22,6 +22,7 @@ endfunction()
 set(shader_output "${PROJECT_BINARY_DIR}/shaders")
 engine_compile_shaders(shaders "${shader_output}"
     shaders/triangle.vert shaders/triangle.frag shaders/scene.vert shaders/scene.frag
+    shaders/depth.vert shaders/pyramid.comp shaders/clusters.comp
     shaders/shadow.vert shaders/shadow_mask.vert shaders/shadow_mask.frag
     shaders/fullscreen.vert shaders/tone.frag shaders/antialias.frag shaders/cull.comp)
 
@@ -29,6 +30,7 @@ add_library(engine STATIC
     engine.cpp
     package.cpp
     vulkan/asset_cache.cpp
+    vulkan/clusters.cpp
     vulkan/context.cpp
     vulkan/environment.cpp
     vulkan/frame_graph.cpp

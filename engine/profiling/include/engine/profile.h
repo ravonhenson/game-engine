@@ -76,6 +76,12 @@ struct ShadowStats {
     std::array<ShadowCascade, capacity> cascades{};
     std::optional<double> gpu_ms;
 };
+// Cluster counts are read back only with graph profiling, after slot completion.
+struct ClusterStats {
+    uint32_t lights{}, unbounded{}, tiles_x{}, tiles_y{}, slices{}, group_capacity{};
+    uint32_t active{}, occupied{}, overflow{}, maximum{};
+    uint64_t references{}, light_bytes{}, pyramid_bytes{}, list_bytes{}, readback_bytes{};
+};
 struct Frame {
     // One-based ID for all previous_* values. Zero when there was no result to collect.
     uint64_t completed_submission = 0;
@@ -91,6 +97,7 @@ struct Frame {
     std::optional<ShadowStats> previous_shadows;
     // In execution order, including each pass's incoming barriers. Graph detail only.
     std::vector<PassTiming> previous_passes;
+    std::optional<ClusterStats> previous_clusters;
     // The upload batch, then the interval to the first pass. Both can include queue waits.
     uint64_t previous_upload_bytes = 0;
     std::optional<double> previous_upload_gpu_ms, previous_before_graph_ms;

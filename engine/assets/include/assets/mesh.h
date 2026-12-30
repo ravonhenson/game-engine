@@ -65,12 +65,15 @@ struct Perspective {
 };
 // Linear RGB intensity, in candela for points and lux for directionals.
 struct Light {
-    enum class Type : uint32_t { none, point, directional };
+    enum class Type : uint32_t { none, point, directional, spot };
     Type type{};
     engine::Vec3 intensity{};
     float range{};
+    float inner{}, outer{};
     bool valid() const {
-        if (type > Type::directional) return false;
+        if (type > Type::spot) return false;
+        if (type == Type::spot && !(inner >= 0 && inner < outer && outer <= 1.57079633f))
+            return false;
         for (float value : {intensity.x, intensity.y, intensity.z, range})
             if (!std::isfinite(value) || value < 0) return false;
         return true;

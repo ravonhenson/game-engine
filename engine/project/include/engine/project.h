@@ -46,7 +46,12 @@ struct CameraSettings {
 };
 struct Point {
     Vec3 color{1, .55f, .25f};
-    float power = 8;
+    float power = 8, range = 0;
+};
+struct Spot {
+    Vec3 color{1, .9f, .75f};
+    float power = 12, range = 10;
+    float angle = 30, softness = .25f;  // Outer half-angle in degrees, fractional edge width.
 };
 struct Spin {
     float speed = 45;

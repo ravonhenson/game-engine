@@ -74,6 +74,13 @@ int main() {
     CHECK(app.poll(input));
     CHECK(bake(catalog, "camera.gltf", "camera.emodel"));
     engine::LightId previousLight{};
+    // Place a neutral receiver downstream of the imported spotlight.
+    // The source and cooked cones must reach it with identical radiance.
+    const engine::Draw receiver{
+        app.load_mesh(ASSET_DIR "block.gltf"), {app.white_texture()}, {1.6f, 0, -8}};
+    const engine::Camera observer{{1.6f, 0, -4}};
+    engine::HdrImage lit;
+    float referenceBlue{};
     for (const auto& file : {root / "camera.gltf", prepared / "camera.emodel"}) {
         for (int iteration = 0; iteration < 2; ++iteration) {
             engine::ModelInfo info;
@@ -83,6 +90,28 @@ int main() {
                   info.points[0].range == 5);
             CHECK(info.points[0].position == info.views[0].camera.position);
             CHECK(info.points[0].light_id && info.points[0].light_id != previousLight);
+            CHECK(info.spots.size() == 1);
+            const auto& spot = info.spots.front();
+            CHECK(spot.light_id && spot.light_id != info.points[0].light_id && spot.range == 0);
+            CHECK(spot.position == engine::Vec3{1.6f, 0, -5} &&
+                  spot.direction == engine::Vec3{0, 0, -1});
+            CHECK(spot.inner_angle == .2f && spot.outer_angle == .4f && spot.intensity.x == 6);
+            if (!iteration) {
+                engine::Lighting rig{.sun_radiance = {},
+                                     .environment  = 0,
+                                     .shadows      = false,
+                                     .points       = info.points,
+                                     .spots        = info.spots,
+                                     .light_mode   = engine::LightMode::clustered};
+                CHECK(app.render(observer, {&receiver, 1}, {}, rig, nullptr, {}, &lit));
+                const auto index = 4 * ((lit.height / 2) * lit.width + lit.width / 2) + 2;
+                const auto blue  = lit.rgba.at(index);
+                CHECK(blue > .1f && (!referenceBlue || blue == referenceBlue));
+                referenceBlue = blue;
+                rig.spots     = {};
+                CHECK(app.render(observer, {&receiver, 1}, {}, rig, nullptr, {}, &lit));
+                CHECK(lit.rgba.at(index) == 0);
+            }
             previousLight   = info.points[0].light_id;
             const auto& eye = info.views[0].camera;
             CHECK(eye.position == engine::Vec3{-1.6f, 0, -5} && eye.nearest == .125f &&

@@ -2,10 +2,11 @@
 
 This is the plan for the shared renderer. Each stage has an observable result and a way to check it. Use the [benchmark scenes](RENDER_BENCHMARKS.md), the globe's streaming route and the animated battlefield as different workloads. Keep one working comparison path while introducing each change.
 
-**Status** — Stages 1 and 2 are implemented. Stage 2 is ready for review. The next stage is clustered forward rendering. Stages 3 through 6 remain planned.
+**Status** — Stages 1 through 3 are implemented. Stage 3 is ready for review. Temporal rendering and anti-aliasing come next. Stages 4 through 6 remain planned.
 
 - Stage 1 has [scheduling measurements](RENDER_BENCHMARKS.md#frame-scheduling-comparison), [frame lifecycle notes](../engine/renderer/README.md#frame-lifecycle), an [animation comparison](../tests/frame_slots.cpp) and [recovery tests](../tests/frame_recovery.mm).
 - Stage 2 has [graph measurements](RENDER_BENCHMARKS.md#render-graph-measurements), [resource and history rules](../engine/renderer/README.md#render-graph) and [scene ID conventions](../engine/renderer/README.md#scene-identities).
+- Stage 3 has [clustered lighting measurements](RENDER_BENCHMARKS.md#clustered-forward-measurements), [shader and depth rules](../engine/renderer/README.md#clustered-forward-rendering) and [linear image checks](../tests/cluster_lights.cpp).
 
 ## 1. Frame scheduling and synchronization
 
@@ -37,6 +38,10 @@ Add a depth prepass with matching cutout coverage. Use that depth for a hierarch
 Remove the project editor's single-point-light restriction and the fixed per-frame light array limit. Keep an all-lights shader as a reference.
 
 **Review** — Compare linear HDR results before tone mapping with a stated numerical tolerance. Test sparse, dense and overlapping light distributions, animated lights, transparency and cluster boundaries. Measure assignment cost, lighting cost, occupancy, overflow and memory separately.
+
+**Implementation** — The [camera depth pass](../engine/renderer/vulkan/passes.cpp) shares geometry placement and mask coverage with the color pass. A [maximum-depth pyramid](../engine/renderer/shaders/pyramid.comp) limits [GPU light assignment](../engine/renderer/shaders/clusters.comp) to potentially visible slices. The [surface helpers](../engine/renderer/shaders/lights.glsl) preserve light order and fall back to the full list on overflow. The editor, player and asset pipeline support multiple point lights and spotlights. Sun shadows stay directional. Ambient occlusion and GPU object culling can build on this depth data later.
+
+The [pyramid test](../tests/cluster_depth.cpp) checks every level against an analytic scene. The [lighting test](../tests/cluster_lights.cpp) compares linear RGBA with an absolute tolerance of 0.001 per channel, including moving lights, skinning, cutout and blended surfaces, custom shaders and overflow. The [export test](../tests/asset_package.py) checks a relocated game against an independent reference shader.
 
 ## 4. Temporal rendering and anti-aliasing
 

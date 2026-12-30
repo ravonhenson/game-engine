@@ -53,7 +53,25 @@ struct PointLight {
     Vec3 position, intensity;
     float range{};  // zero for no distance cutoff
     LightId light_id{};
+    // Optional softening, attenuation uses 1 / (distance^2 + radius^2).
+    // Zero uses inverse-square in Lighting::points and the legacy unit
+    // radius for the separate primary light passed directly to render().
+    float radius{};
 };
+
+// Direction points away from the source. Cone half-angles are in radians.
+struct SpotLight {
+    Vec3 position, intensity;
+    float range{};
+    Vec3 direction{0, 0, -1};
+    float inner_angle = 0, outer_angle = .78539816f;
+    LightId light_id{};
+    float radius{};
+};
+
+// "all" shares the prepass with clustered rendering for reference comparisons.
+// "single_pass" evaluates every light with the original depth-writing pass.
+enum class LightMode { automatic, clustered, all, single_pass };
 
 struct Lighting {
     Vec3 sun_direction{-.6f, 1.f, .45f};
@@ -65,14 +83,14 @@ struct Lighting {
     float shadow_extent   = 13;     // world units on each side of the shadow map center
     bool cascaded_shadows = false;  // Two camera-relative splits and a world-space outer split.
     bool antialiasing     = true;   // Smooth scene edges before the overlay.
-    // Borrowed through render(). The built-in forward pass uses inverse square
-    // falloff for glTF lights in addition to the legacy single light.
-    static constexpr size_t max_points = 16;
+    // Borrowed through render(). Range zero is unbounded for both light types.
     std::span<const PointLight> points{};
     // Reject ordinary meshes outside each light tile. Disable for reference captures.
     bool cull_shadow_casters = true;
     Vec3 shadow_center{0, 2, 0};  // Center of the single map or outer cascade.
     LightId sun_id{};
+    std::span<const SpotLight> spots{};
+    LightMode light_mode = LightMode::automatic;
     uint32_t shadow_passes() const { return shadows ? (cascaded_shadows ? 3u : 1u) : 0u; }
 };
 

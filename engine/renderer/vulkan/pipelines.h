@@ -11,7 +11,12 @@ struct Pipelines {
     // Only slot zero owns the defaults. Other slots inherit omitted stages.
     std::vector<Effect> effects{1};
     VkPipelineLayout layout{};
-    VkPipeline shadow{}, maskedShadow{}, antialias{};
+    VkPipeline shadow{}, maskedShadow{}, depth{}, maskedDepth{}, prepassed{}, antialias{};
+    bool standardCoverage(const engine::Draw& item, const engine::Lighting& lighting) const {
+        const auto slot = item.material.effect.value_or(lighting.effect).slot;
+        // User fragments can discard pixels or write their own depth.
+        return effects.front().program.surface.empty() && effects[slot].program.surface.empty();
+    }
     VkFormat format = VK_FORMAT_UNDEFINED;
 
     VkResult init(VkDevice device, VkFormat swapchainFormat, bool scene, const Resources& resources,

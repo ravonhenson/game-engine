@@ -13,6 +13,7 @@
 #include <string_view>
 #include <vector>
 
+#include "bench_lights.h"
 #include "engine/engine.h"
 
 namespace {
@@ -36,6 +37,9 @@ struct Options {
     size_t view    = 0;
     bool benchmark = false, aa = true, shadows = true, studio = false;
     bool profileShadows = false, profileGraph = false, cullShadows = true;
+    unsigned lights    = 0;
+    LightMode mode     = LightMode::automatic;
+    bool compareLights = false, animate = false, overlap = false;
     RendererOptions renderer;
     Options(int argc, char** argv) {
         const auto usage =
@@ -44,7 +48,8 @@ struct Options {
             "[--size 1280x720] [--benchmark] [--profile-shadows|--profile-graph] [--preview "
             "NEW.png] [--no-aa] "
             "[--no-shadows] [--no-shadow-culling] [--no-validation] [--frames-in-flight 1|2] "
-            "[--studio]";
+            "[--studio] [--lights N] [--light-mode auto|clustered|all|single] [--animate-lights] "
+            "[--overlap] [--compare-lights]";
         if (argc < 2) throw std::invalid_argument(usage);
         scene = argv[1];
         for (int i = 2; i < argc; ++i) {
@@ -55,6 +60,12 @@ struct Options {
                 benchmark = profileShadows = true;
             else if (flag == "--profile-graph")
                 benchmark = profileGraph = true;
+            else if (flag == "--compare-lights")
+                compareLights = true;
+            else if (flag == "--animate-lights")
+                animate = true;
+            else if (flag == "--overlap")
+                overlap = true;
             else if (flag == "--studio")
                 studio = true;
             else if (flag == "--no-aa")
@@ -67,7 +78,25 @@ struct Options {
                 shadows = false;
             else if (++i == argc)
                 throw std::invalid_argument(usage);
-            else if (flag == "--frames-in-flight") {
+            else if (flag == "--lights") {
+                lights = positive(argv[i]);
+                if (lights > 1'000'000)
+                    throw std::invalid_argument(
+                        "Benchmark supports up to one million generated lights");
+            } else if (flag == "--light-mode") {
+                const std::string_view value = argv[i];
+                if (value == "single")
+                    mode = LightMode::single_pass;
+                else if (value == "all")
+                    mode = LightMode::all;
+                else if (value == "clustered")
+                    mode = LightMode::clustered;
+                else if (value == "auto")
+                    mode = LightMode::automatic;
+                else
+                    throw std::invalid_argument(
+                        "Expected --light-mode auto, clustered, all or single");
+            } else if (flag == "--frames-in-flight") {
                 renderer.frames_in_flight = positive(argv[i]);
                 if (renderer.frames_in_flight > 2)
                     throw std::invalid_argument("--frames-in-flight must be 1 or 2");
@@ -88,6 +117,8 @@ struct Options {
             } else
                 throw std::invalid_argument(usage);
         }
+        if ((animate || overlap) && !lights)
+            throw std::invalid_argument("--animate-lights and --overlap require --lights N");
         if (profileGraph && profileShadows)
             throw std::invalid_argument("Choose one profiling detail level");
     }
@@ -321,8 +352,22 @@ int main(int argc, char** argv) try {
             point.intensity = point.intensity * (1.f / 2200);
         light.points = info.points;
     }
+    if (!options.studio && file == options.scene) {
+        light.points = info.points;
+        light.spots  = info.spots;
+    }
+    light.light_mode = options.mode;
+    bench::LightRig rig;
     std::cout << "Environment " << (panorama ? panorama : "analytic") << "   point lights "
-              << light.points.size() << "\n";
+              << (options.lights ? options.lights - options.lights / 4 : light.points.size())
+              << "   spot lights " << (options.lights ? options.lights / 4 : light.spots.size())
+              << "   lighting "
+              << (options.mode == LightMode::single_pass ? "single"
+                  : options.mode == LightMode::clustered ? "clustered"
+                  : options.mode == LightMode::all       ? "all"
+                                                         : "auto")
+              << (options.animate ? "   moving" : "") << (options.overlap ? "   overlapping" : "")
+              << "\n";
     if (options.view >= info.views.size())
         throw std::invalid_argument("View out of range, scene has " +
                                     std::to_string(info.views.size()));
@@ -340,19 +385,22 @@ int main(int argc, char** argv) try {
               << app.stats().assets.texture_sets << " texture sets   "
               << std::chrono::duration_cast<std::chrono::milliseconds>(loaded - start).count()
               << " ms CPU load\n";
-    const bool interactive = !options.benchmark && options.preview.empty();
+    const bool interactive =
+        !options.benchmark && !options.compareLights && options.preview.empty();
     if (interactive)
         std::cout << "Right drag to look, WASD to move, Q/E down/up, Shift for speed, C for next "
-                     "camera, R to reset, Esc to quit\n";
+                     "camera, R to reset, L for clustered or all lights, Esc to quit\n";
     FlyCamera fly;
     fly.speed              = std::clamp(radius * .4f, .01f, 4.f);
     fly.fast_speed         = fly.speed * 4;
     fly.normalize_diagonal = true;
     Input input;
     unsigned frame = 0;
+    size_t rigView = info.views.size();
     std::vector<double> times, records, intervals, waits, acquires, latency, presents;
     ShadowSamples shadowSamples;
     GraphSamples graphSamples;
+    bench::ClusterSamples clusterSamples;
     uint64_t completed  = 0;
     unsigned overlapped = 0;
     auto measure        = [&](const profile::Frame& result) {
@@ -368,6 +416,7 @@ int main(int argc, char** argv) try {
         times.push_back(*result.previous_gpu_ms);
         if (options.profileShadows) shadowSamples.add(result, light.shadow_passes());
         if (options.profileGraph) graphSamples.add(result);
+        if (result.previous_clusters) clusterSamples.add(*result.previous_clusters);
     };
     auto lastRendered    = Clock::now();
     auto last            = Clock::now();
@@ -380,6 +429,12 @@ int main(int argc, char** argv) try {
                 reset();
             }
             if (input.pressed(Key::R)) reset();
+            if (input.pressed(Key::L)) {
+                light.light_mode =
+                    light.light_mode == LightMode::all ? LightMode::clustered : LightMode::all;
+                std::cout << "Lighting "
+                          << (light.light_mode == LightMode::all ? "all" : "clustered") << "\n";
+            }
             const auto mouse = input.drag(MouseButton::Right);
             fly.move(
                 eye,
@@ -387,7 +442,20 @@ int main(int argc, char** argv) try {
                  AxisBinding{Key::E, Key::Q}.read(input), mouse.x, mouse.y, input.held(Key::Shift)},
                 std::min(.1f, std::chrono::duration<float>(now - last).count()));
         }
-        last = now;
+        last              = now;
+        const float phase = !options.animate ? 0.f
+                            : interactive    ? std::chrono::duration<float>(now - loaded).count()
+                                             : frame * (1.f / 60.f);
+        // Keep synthetic scene generation outside fixed-view timing samples.
+        if (options.animate || rigView != view) {
+            rig.update(light, info.views[view].camera, float(options.width) / options.height,
+                       radius, options.lights, options.overlap, phase);
+            rigView = view;
+        }
+        if (options.compareLights && !options.benchmark && options.preview.empty()) {
+            bench::compare(app, eye, draws, light);
+            return 0;
+        }
         const bool capture =
             !options.preview.empty() && frame == (options.benchmark ? warmup + samples : 2u);
         if (!app.render(eye, draws, {}, light, capture ? options.preview.c_str() : nullptr))
@@ -411,7 +479,10 @@ int main(int argc, char** argv) try {
                           << "   present " << stats.frame.present_ms;
             std::cout << "\n" << std::flush;
         }
-        if (capture) std::cout << "Saved " << options.preview << "\n";
+        if (capture) {
+            std::cout << "Saved " << options.preview << "\n";
+            if (options.compareLights) bench::compare(app, eye, draws, light);
+        }
         if (options.benchmark) {
             if (stats.submitted != uint64_t(frame) + 1)
                 throw std::runtime_error("Skipped benchmark frame, keep the window visible");
@@ -443,6 +514,7 @@ int main(int argc, char** argv) try {
                     throw std::runtime_error("Incomplete benchmark");
                 if (options.profileShadows) shadowSamples.print();
                 if (options.profileGraph) graphSamples.print(app.inspect_graph());
+                clusterSamples.print(samples);
                 std::cout << "Prior submission pending at preparation " << overlapped << "/"
                           << samples << "\n";
                 report(records, "CPU record");
@@ -458,7 +530,10 @@ int main(int argc, char** argv) try {
                           << std::count_if(intervals.begin(), intervals.end(),
                                            [](double t) { return t > 33; })
                           << "\n";
-                if (options.preview.empty()) return 0;
+                if (options.preview.empty()) {
+                    if (options.compareLights) bench::compare(app, eye, draws, light);
+                    return 0;
+                }
             }
         } else if (capture)
             return 0;

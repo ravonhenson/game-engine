@@ -1,5 +1,6 @@
 #pragma once
 #include <map>
+#include <unordered_map>
 
 #include "engine/engine.h"
 #include "engine/hierarchy.h"
@@ -36,6 +37,13 @@ private:
     std::map<std::string, Cached<Texture>> textures_;
     std::map<std::string, Cached<std::vector<Draw>>> models_;
     std::vector<Draw> items_;
+    std::vector<PointLight> points_;
+    std::vector<SpotLight> spots_;
+    // One entity can carry multiple types of light.
+    struct LightIds {
+        LightId sun, point, spot;
+    };
+    std::unordered_map<Id, LightIds> lightIds_;
     std::string warning_;
 };
 }  // namespace project_view

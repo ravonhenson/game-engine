@@ -33,6 +33,14 @@ struct ModelInfo {
     std::vector<Directional> directionals;
     Vec3 min{}, max{};
     uint64_t triangles{};
+    std::vector<SpotLight> spots;
+};
+
+// Optional synchronous readback before tone mapping, spatial AA or UI.
+// Interleaved linear RGBA, top row first. Packed effects return their raw output.
+struct HdrImage {
+    uint32_t width{}, height{};
+    std::vector<float> rgba;
 };
 
 struct RendererOptions {
@@ -95,7 +103,7 @@ public:
     [[nodiscard]] bool render(const Camera& camera, std::span<const Draw> objects,
                               PointLight light = {}, Lighting lighting = {},
                               const char* capture_png        = nullptr,
-                              const InstanceScene& instances = {});
+                              const InstanceScene& instances = {}, HdrImage* hdr = nullptr);
 
 private:
     friend class OverlayRenderer;

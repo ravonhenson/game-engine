@@ -76,6 +76,27 @@ int main() {
           r.steps[2].barriers.front().after == hostRead);
     CHECK(!r.transient_bytes);
 
+    Graph lighting;
+    auto pre   = lighting.resource("prepass", transient, {Format::depth, 71, 39});
+    auto hz    = lighting.resource("hierarchy", persistent, buffer);
+    auto lists = lighting.resource("lists", persistent, buffer);
+    lighting.pass("depth", {{pre, depthWrite}});
+    lighting.pass("pyramid", {{pre, depthRead}, {hz, computeWrite}});
+    lighting.pass("assignment", {{hz, computeRead}, {lists, computeWrite}});
+    lighting.pass("color", {{pre, depthRead}, {lists, fragmentRead}}, true);
+    lighting.pass("report", {{lists, transferRead}}, true);
+    auto lit = lighting.compile();
+    CHECK(lit && lit.steps.size() == 5 && lit.transients.size() == 1);
+    CHECK(lit.steps[1].barriers.front().before == depthWrite &&
+          lit.steps[1].barriers.front().after == depthRead);
+    CHECK(lit.steps[2].barriers.front().before == computeWrite &&
+          lit.steps[2].barriers.front().after == computeRead);
+    CHECK(lit.steps[3].barriers.size() == 1 && lit.steps[3].barriers.front().after == fragmentRead);
+    CHECK(lit.steps[4].barriers.front().before == computeWrite &&
+          lit.steps[4].barriers.front().after == transferRead);
+    lighting.pass("bad depth", {{lists, depthRead}}, true);
+    CHECK(!lighting.compile());
+
     Graph invalid;
     auto x = invalid.resource("input", transient, rgba);
     auto y = invalid.resource("result", transient, rgba);

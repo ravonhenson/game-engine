@@ -33,7 +33,13 @@ Use `./build/editor "$game"` to reopen it. Creation requires a new or empty fold
 | ⌘Z, ⇧⌘Z, ⌘S | Undo one edit, redo, save |
 | Tab, Esc | Toggle panels, cancel a drag, stop Play or clear selection |
 
-Set the game camera by selecting **Main Camera → Align to current view**. Use **Guides** to toggle the grid and markers. Each scene supports one camera, one sun and one point light. The camera keeps a level horizon. Clicking a model tests its imported triangles, so you can select another mesh through a gap. **F** frames the selected mesh using its actual bounds.
+Set the game camera by selecting **Main Camera → Align to current view**. Use **Guides** to toggle the grid and markers. Each scene supports one camera, one sun and multiple point lights and spotlights. The camera keeps a level horizon. Clicking a model tests its imported triangles, so you can select another mesh through a gap. **F** frames the selected mesh using its actual bounds.
+
+### Local lights
+
+Choose **Add entity → PointLight** for light in every direction or **SpotLight** for a cone. Move the light and set **Color**, **Power** and **Range**. A positive range fades to zero at that distance and allows the renderer to skip the light in distant clusters. A range of zero has no cutoff. Existing point lights retain their original falloff.
+
+Rotate a spotlight to aim its local negative Z axis. **Angle** is the outer half-angle in degrees. **Softness** sets the fraction of that angle used to fade the edge. At 30° and 0.25, full intensity extends to 22.5° and falls to zero at 30°. Both light types follow their parent. Only the sun casts shadows. Custom project surfaces can [read the same local light lists](../engine/renderer/README.md#clustered-forward-rendering) as the built-in surface.
 
 ## Work with scenes
 

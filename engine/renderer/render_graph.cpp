@@ -15,14 +15,16 @@ bool supports(const Resource& r, Access a) {
     const auto f = r.description.format;
     switch (a) {
         case colorWrite: return f == Format::hdr || f == Format::surface;
+        case depthRead:
         case depthWrite: return f == Format::depth;
-        case sample:
-        case transferRead: return f != Format::buffer;
+        case sample: return f != Format::buffer;
+        case transferRead: return true;
         case present:
         case acquired: return f == Format::surface && r.lifetime == Lifetime::external;
         case uniformRead:
         case computeRead:
         case computeWrite:
+        case fragmentRead:
         case vertexRead:
         case indirectRead:
         case transferWrite:

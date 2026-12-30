@@ -65,6 +65,7 @@ void Workspace::add(const std::string& kind, int shape) {
         object.components[kind] = schema_.type(kind).defaults;
         object.pose().position  = {0, 3, 1};
         if (kind == "Sun") object.pose().rotation = {-48, 38, 0};
+        if (kind == "SpotLight") object.pose().rotation.x = -65;
         if (kind == "Camera")
             object.pose() = project_view::camera_pose(viewport_.eye, affine::identity);
     }

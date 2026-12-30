@@ -9,7 +9,7 @@ Run these from the repository root in PowerShell. The three scenes and six mater
 .\build\win\render_bench.exe helmet
 ```
 
-Right-drag to look around, use WASD to move and Q/E to go down or up. Hold Shift for speed. C cycles the asset's cameras, R resets the current view, and Esc exits. Sponza has six cameras. The Bistro scenes each have one.
+Right-drag to look around, use WASD to move and Q/E to go down or up. Hold Shift for speed. C cycles the asset's cameras, R resets the current view, L compares clustered and all-lights shading, and Esc exits. Sponza has six cameras. The Bistro scenes each have one.
 
 ## Compare builds
 
@@ -35,6 +35,105 @@ Each timing run also reports CPU command recording for the same 120 frames. That
 - `--no-shadow-culling` restores all eligible caster draws to every tile, preserving lighting, filtering and shadow resolution. `--no-shadows` disables shadow rendering and sampling.
 - `--profile-shadows` implies `--benchmark`. It adds GPU timestamps before the first tile and after each tile, and reports the submitted geometry, including the alpha-masked subset. The total comes from the outermost timestamps on each frame. It excludes shadow lookups in the main lighting pass. The per-tile readings are intervals between completion markers, so GPU overlap can affect attribution. Use ordinary `--benchmark` for whole-frame comparisons.
 - `--profile-graph` implies `--benchmark`. It reports the first upload, timing before the first pass, per-pass GPU and CPU times, generated barrier counts, removed passes, resource lifetimes and physical attachment memory. Choose one of the two detailed profiling modes per run.
+
+## Clustered forward measurements
+
+Stage 3 assigns local lights on the GPU. Run these commands from the repository root to try moving lights, compare fixed views and force list overflow.
+
+```powershell
+.\build\win\render_bench.exe bistro --lights 256 --animate-lights --no-validation
+.\build\win\render_bench.exe bistro --lights 1024 --light-mode clustered --profile-graph --compare-lights --no-validation
+.\build\win\render_bench.exe bistro --lights 1024 --light-mode all --profile-graph --no-validation
+.\build\win\render_bench.exe sponza --lights 512 --animate-lights --profile-graph --compare-lights --no-validation
+.\build\win\render_bench.exe helmet --size 400x230 --lights 1088 --overlap --profile-graph --compare-lights
+ctest --test-dir build\win -R "cluster_|graph_history|material_pixels|project_material|asset_package" --output-on-failure
+```
+
+- **L** toggles clustered and all-lights shading during flight. The generated lights stay anchored to the selected asset camera as you move. Use a fixed camera and stationary lights to compare images.
+- `--lights N` replaces authored local lights with a deterministic [test distribution](../tools/bench_lights.h). Every fourth source is a spotlight. Positions follow repeatable sequences distributed through the view. `--overlap` gathers the lights near the center and expands their ranges. `--animate-lights` moves sources and rotates beams with elapsed time in flight or a fixed 1/60 second step in a benchmark. Without `--lights`, a model supplied by file path uses its own active point lights and spotlights unless `--studio` is set.
+- `--light-mode auto` is the default. It uses clustered shading from 32 finite local lights. `clustered` forces GPU assignment. `all` evaluates every light with the same built-in depth prepass. `single` evaluates every light in a single depth-writing scene pass. See [depth and overflow behavior](../engine/renderer/README.md#clustered-forward-rendering).
+- `--compare-lights` renders a clustered and an all-lights frame with identical inputs. It reads the RGBA16F targets before tone mapping, spatial AA or UI and fails for nonfinite values or absolute error above **0.001 in any channel**. Without timing it runs just the comparison unless a PNG was also requested. With timing the pair follows the measured samples, using the final light positions. With a preview the comparison follows the PNG. The comparison does not contribute to timing.
+- `--profile-graph` measures the prepass, reduction, assignment, counter copy and scene separately. The scene includes geometry, materials, lighting and transparency. Counts arrive with their completed submission. Use ordinary `--benchmark` to omit the diagnostic copy and extra pass markers.
+
+### Results with 1,024 lights
+
+Windows Release working tree based on `43e43ab`, MSVC 19.44, RTX 4070 SUPER, NVIDIA 596.49. Both scenes use view 1 at 1280×720, two frames in flight, normal shadows, spatial AA, 768 generated points and 256 spots. Timing runs disable Vulkan validation. Each launch warms up for 30 frames and measures 120. The following graph profiles use four pairs per scene, alternating which mode ran first. Times are milliseconds. Percentiles are the medians of the per-launch nearest-rank percentiles. Worst is the largest sample across launches.
+
+| Scene | Mode | GPU p50 | GPU p95 | GPU p99 | CPU record p50 | Frame p50 | Frame p95 | Frame p99 | Worst frame |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Bistro exterior | All | 9.990 | 10.492 | 11.288 | 1.491 | 12.092 | 16.677 | 17.230 | 20.048 |
+| Bistro exterior | Clustered | 4.634 | 4.999 | 5.181 | 1.408 | 13.335 | 13.919 | 14.222 | 14.621 |
+| Sponza | All | 14.911 | 17.088 | 17.999 | 0.470 | 14.910 | 17.230 | 17.934 | 18.704 |
+| Sponza | Clustered | 4.078 | 6.095 | 6.150 | 0.371 | 13.335 | 13.696 | 13.860 | 15.313 |
+
+The clustered GPU median was lower in every pair. The GPU interval fell by 54% for Bistro and 73% for Sponza. Display pacing affects the application intervals. For example, the median Bistro frame interval rose while its p95 fell. None of these 1,920 measured intervals exceeded 33 ms.
+
+| GPU pass p50 | Bistro all | Bistro clustered | Sponza all | Sponza clustered |
+| --- | ---: | ---: | ---: | ---: |
+| Depth prepass | 0.649 | 0.748 | 0.469 | 0.649 |
+| Depth pyramid | — | 0.018 | — | 0.019 |
+| Light assignment | — | 0.051 | — | 0.050 |
+| Diagnostic copy | — | 0.005 | — | 0.005 |
+| Scene | 8.359 | 2.810 | 13.233 | 2.348 |
+
+The prepass, reduction and assignment have real costs. Both comparison modes share the prepass so their scene timings isolate the effect of iterating shorter lists. Pass intervals include incoming barriers and can overlap other work. Independent medians do not add up to a frame time.
+
+### Ordinary timing
+
+For a second series, replace `--profile-graph --compare-lights` with `--benchmark`. Each mode ran three times, rotating which ran first. The camera, rig, shadow settings, validation and sample counts stayed the same. Here `single` measures the cost of shading every local light without the camera prepass. `all` adds depth reuse and `clustered` also reduces the light candidates.
+
+| Scene | Mode | GPU p50 | GPU p95 | GPU p99 | CPU record p50 | Frame p50 | Frame p95 | Frame p99 | Worst frame | Over 33 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Bistro | Single | 29.938 | 33.227 | 34.680 | 1.386 | 30.020 | 33.196 | 34.547 | 35.917 | 25 |
+| Bistro | All | 10.465 | 11.171 | 11.837 | 1.486 | 10.848 | 19.272 | 20.012 | 21.020 | 0 |
+| Bistro | Clustered | 4.626 | 4.922 | 4.987 | 1.516 | 13.332 | 13.726 | 13.886 | 14.118 | 0 |
+| Sponza | Single | 28.683 | 31.120 | 32.435 | 0.400 | 28.721 | 31.026 | 32.397 | 33.789 | 1 |
+| Sponza | All | 14.875 | 17.195 | 17.474 | 0.412 | 14.902 | 17.257 | 17.573 | 18.504 | 0 |
+| Sponza | Clustered | 4.072 | 6.095 | 6.142 | 0.434 | 13.341 | 13.569 | 13.892 | 15.534 | 0 |
+
+Both steps reduced GPU time in these dense scenes. The second geometry pass also raised median CPU recording time compared with the single pass. Small light sets may cost more to cluster than they save. The 32-light automatic threshold is a starting point for profiling on other hardware.
+
+### Automatic selection
+
+The smaller workloads repeated the ordinary comparison at 8, 32 and 64 lights with two pairs of launches per case. For example, run `.\build\win\render_bench.exe bistro --lights 32 --light-mode single --benchmark --no-validation` and repeat with `--light-mode clustered`. Reverse the order for the second pair. Each time below is the median of two per-launch medians in milliseconds.
+
+| Scene | Lights | Single GPU | Clustered GPU | Single CPU record | Clustered CPU record | Pairs with lower clustered GPU time |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Bistro | 8 | 3.091 | 2.580 | 1.186 | 1.506 | 1/2 |
+| Bistro | 32 | 3.702 | 2.636 | 1.159 | 1.496 | 2/2 |
+| Bistro | 64 | 4.333 | 2.661 | 1.182 | 1.491 | 2/2 |
+| Sponza | 8 | 3.718 | 4.067 | 0.320 | 0.432 | 0/2 |
+| Sponza | 32 | 4.443 | 4.065 | 0.334 | 0.427 | 2/2 |
+| Sponza | 64 | 4.848 | 4.327 | 0.330 | 0.423 | 2/2 |
+
+Clustering reduced the GPU median in all eight pairs at 32 and 64 lights, with higher CPU recording costs. At eight lights it won only one of four pairs. The single-pass Bistro median at eight lights changed from 2.112 to 4.069 ms between launches. This variation and the extra CPU cost favor retaining the single pass for small sets. The two modes remain selectable for different workloads.
+
+### Occupancy, storage and image agreement
+
+At 1280×720 the grid has 40×23 tiles and 24 depth slices, or 22,080 cells. An active cell survives the depth test. An occupied cell has at least one candidate. Mean is the number of candidates per active cell. Peak includes all candidates, even when a list falls back to evaluating every light.
+
+| Scene and local lights | Active | Occupied | Mean | Peak | Overflow per frame | List bytes per slot |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Bistro exterior, 8 | 13,729 | 12,577 | 1.05 | 3 | 0 | 264,960 |
+| Bistro exterior, 1,024 | 13,729 | 13,412 | 79.95 | 219 | 0 | 5,740,800 |
+| Sponza, 1,024 | 9,141 | 9,064 | 64.70 | 147 | 0 | 5,740,800 |
+| Sponza, 512 moving | 9,141 | 9,059.22 | 32.58 | 82 | 0 | 2,914,560 |
+| Bistro interior, 4 authored unbounded | 14,745 | 14,745 | 4.00 | 4 | 0 | 264,960 |
+| Flight Helmet, 1,088 overlapping at 400×230 | 2,482 | 1,972 | 736.81 | 1,088 | 932 | 648,960 |
+
+The additional cases each used one graph-profile launch. Sparse and interior cases forced clustering. The overlap case used Vulkan synchronization validation. At 1,024 lights each slot also allocated 65,536 bytes for the light table, 1,228,976 for the pyramid and 88,320 for the diagnostic copy. With two slots this cost 13.46 MiB more than all-lights evaluation, which already has the table. The camera prepass reused the scene depth allocation. Ordinary rendering saved the 88,320-byte copy per slot.
+
+All eight dense HDR comparisons matched exactly, including 3,686,400 channels per comparison. Sparse, animated, unbounded and forced-overflow cases had zero maximum absolute error and zero RMS error too. The 932 overflowing cells used the full table, preserving even the final light. Also checked a one-slot Bistro run and a 901×549 Sponza view 4 under synchronization validation. The [GPU regression test](../tests/cluster_lights.cpp) uses lit and dark pixel controls and checks an eight-pose moving sequence, both sides of tile and depth boundaries, coplanar draws, transparency in front of and through cutouts, skinned geometry, sparse high indices, overflow and mixed custom surfaces. The [depth test](../tests/cluster_depth.cpp) checked 226,138 GPU samples across two slots at three window sizes with no error at or above 0.000001, including retries after rejected submissions.
+
+### Comparison with previous rendering
+
+All 15 default PNGs matched the Stage 2 files byte for byte under validation. These cover both Bistro scenes, six Sponza cameras and seven material views. Forcing clustering with the original lights preserved Bistro exterior and Sponza view 1 exactly. Bistro interior differed from the single pass by one green code value at two pixels out of 921,600. The same difference occurred with the prepass and all lights, with only one changed pixel when spatial AA was off. The clustered and all-lights paths agreed exactly before tone mapping. The remaining difference is between depth paths.
+
+A separate source glTF and cooked version 4 comparison used 36 points and 12 spotlights around the repository's block mesh. Both files reported the same light counts and produced identical PNGs. Removing the local lights changed 412,177 pixels. The [cooked model test](../tests/cooked_model.cpp) also verifies a spotlight on a separate receiver with and without the cone. The [package test](../tests/asset_package.py) checks a project surface that discards pixels and selects one visible spot from 41 lights.
+
+One Stage 3 globe check used `.\build\win\globe.exe --zoom-bench --profile-graph --no-validation --frames-in-flight 2` on the same machine. At 1280×800, seed 37, it reached 5.47 m with no stalled descent frames. The 510 measured intervals had a median of 13.33 ms, p95 of 14.20 ms, p99 of 15.06 ms and worst of 15.56 ms. The logged schedules skipped the camera prepass and light assignment. This single run did not reproduce the earlier [slot waits and streaming spikes](#pass-timing-and-image-storage). Those intermittent issues remain open.
+
+The [editor guide](EDITOR.md#local-lights) covers authoring lights. Captures and logs are local under `build/benchmarks/clustered/`. Use `final-*` for the four paired graph profiles, `ordinary-*` for the three-mode timing series, `curve-*` for light counts around the threshold, `checked-*` for the default image comparisons, and `delta-*` for the interior depth comparison. These numbers describe one Windows GPU. Other GPUs and platforms need independent timing and image checks.
 
 ## Render graph measurements
 
@@ -183,7 +282,7 @@ These are measured draw-list counts and imported Vulkan texture allocations on t
 
 The engine prefilters a Radiance panorama into an atlas with 256×128 texels per band, with six reflection roughness levels and one diffuse level. It caps bright samples at 16 in linear space during filtering to limit duplicate sunlight. The physical cameras retain their position, yaw, pitch and vertical field of view. The runner raises the Bistro near plane from 1 mm to 5 cm for depth precision. It uses the static FBX pose.
 
-The renderer currently lacks local reflections, glass transmission, refraction and shadows from point lights. Blended primitives sort by bounds center. Overlapping triangles inside a single draw can still disagree with ideal transparency order. The exterior and the interior use the regular FBX releases. The extra wine scene and its nested liquid materials remain available in the original ORCA files.
+The renderer currently lacks local reflections, glass transmission, refraction and shadows from local lights. Blended primitives sort by bounds center. Overlapping triangles inside a single draw can still disagree with ideal transparency order. The exterior and the interior use the regular FBX releases. The extra wine scene and its nested liquid materials remain available in the original ORCA files.
 
 ## Shadow culling results
 

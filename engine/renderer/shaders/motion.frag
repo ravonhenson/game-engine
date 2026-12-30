@@ -5,7 +5,7 @@
 #include "motion.glsl"
 
 // The fused prepass must discard cutouts before committing a depth write.
-layout(set=1,binding=0) uniform sampler2D albedo;
+#include "texture_table.glsl"
 layout(location=0) in vec2 texCoord;
 layout(location=1) in float vertexOpacity;
 layout(location=2) flat in uint flags;

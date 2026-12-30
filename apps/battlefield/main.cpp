@@ -44,6 +44,15 @@ Options parse(int argc, char** argv) {
             opt.renderer.validation = false;
             continue;
         }
+        if (flag == "--cascades") {
+            r.cascades = true;
+            continue;
+        }
+        if (flag == "--profile-graph") {
+            opt.benchmark  = true;
+            r.profileGraph = true;
+            continue;
+        }
         if (flag == "--benchmark") {
             opt.benchmark = true;
             continue;
@@ -142,7 +151,8 @@ int run(const Options& opt) {
     if (r.camera == "overview") eye = {{-22, 48, 0}, 1.5707963f, -1.2f};
     Lighting light{{-.74f, 1, .53f}, {4.6f, 4.08f, 3.55f}};
     if (dusk) light = {{.405f, .264f, 1}, {6.8f, 3.35f, 1.45f}};
-    light.shadow_extent = 58;
+    light.shadow_extent    = 58;
+    light.cascaded_shadows = r.cascades;
     sandbox::Style style{.outline_pixels = 1, .fog_density = .004f};
     auto draw = [&](double time, const char* path = nullptr) {
         const auto start = profile::Clock::now();
@@ -212,10 +222,11 @@ int main(int argc, char** argv) try {
 #endif
                  "battlefield [--replay FILE | --players N --ticks N --seed N] [--time SECONDS] "
                  "[--fps N]\n"
-                 "    [--scene dusk|classic] [--camera breach|gate|overview]\n"
+                 "    [--scene dusk|classic] [--camera breach|gate|overview] [--cascades]\n"
                  "    [--mode individual|instanced|indirect|gpu|occlusion]\n"
-                 "    [--capture FILE.png | --benchmark --frames N --warmup N]\n"
-                 "    [--aa off|spatial|temporal] [--taa-view color|motion|rejection|weight] "
+                 "    [--capture FILE.png | --benchmark [--profile-graph] --frames N --warmup N]\n"
+                 "    [--geometry auto|legacy|reference|gpu|hiz|predict] [--aa "
+                 "off|spatial|temporal] [--taa-view color|motion|rejection|weight] "
                  "[--scale 0.5..1]\n"
                  "    [--frames-in-flight 1|2] [--no-validation]\n";
     return 1;

@@ -67,10 +67,16 @@ MotionHistory::Surface::Surface(const Resources& r, const Draw& d, EffectId effe
       material(d.material.material_id),
       texture(d.material.texture),
       effect(d.material.effect.value_or(effectId)),
-      revision(r.mesh(d.mesh).revision) {}
+      revision(r.mesh(d.mesh).revision) {
+    if (d.lod) {
+        alternate         = d.lod->mesh.geometry_id;
+        alternateRevision = r.mesh(d.lod->mesh).revision;
+    }
+}
 
 bool MotionHistory::Surface::matches(const Surface& p, const Motion& motion) const {
-    return !motion.reset && geometry == p.geometry && material == p.material &&
+    return !motion.reset && geometry == p.geometry && alternate == p.alternate &&
+           alternateRevision == p.alternateRevision && material == p.material &&
            texture == p.texture && effect == p.effect &&
            (revision == p.revision || !motion.previous_positions.empty());
 }

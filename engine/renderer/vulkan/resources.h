@@ -3,6 +3,7 @@
 
 #include <array>
 #include <deque>
+#include <list>
 #include <memory>
 #include <vector>
 
@@ -48,10 +49,34 @@ struct Image : Allocation {
     ~Image();
     void reset();
 };
+// Pages share a single vertex/index binding. A mesh owns a range until
+// its last possible user has passed the submission timeline.
+struct MeshPage {
+    struct Range {
+        VkDeviceSize start, size;
+        bool free;
+    };
+    Buffer buffer;
+    engine::profile::MeshMemory* memory{};
+    ~MeshPage();
+    std::list<Range> ranges;
+    using Iterator = std::list<Range>::iterator;
+    Iterator claim(VkDeviceSize bytes);
+    void release(Iterator range);
+};
 struct Mesh {
     engine::GeometryId geometry_id{};
-    Buffer vertices;
+    std::shared_ptr<MeshPage> page;
+    MeshPage::Iterator range;
     VkDeviceSize indexOffset{};
+    uint32_t firstIndex() const { return uint32_t(indexOffset / sizeof(uint32_t)); }
+    int32_t baseVertex() const { return int32_t(range->start / sizeof(assets::Vertex)); }
+    Mesh() = default;
+    ~Mesh() {
+        if (page) page->release(range);
+    }
+    Mesh(const Mesh&)            = delete;
+    Mesh& operator=(const Mesh&) = delete;
     std::vector<std::byte> pending;
     bool generated = false;
     uint32_t count{}, vertexCount{}, maxJoint{};
@@ -62,16 +87,37 @@ constexpr VkFormat confidenceFormat = VK_FORMAT_R8_UNORM;
 constexpr VkFormat metadataFormat   = VK_FORMAT_R32G32_UINT;
 constexpr VkFormat hdrFormat        = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr uint32_t shadowSize       = 2048;
+using ImageSlots =
+    std::array<uint32_t, assets::map_count>;  // Zero selects the built-in white image.
 struct Texture {
     VkDescriptorSet set{};
     bool hasNormal{}, normalXY{};
+    ImageSlots maps;
 };
-using ImageSlots =
-    std::array<uint32_t, assets::map_count>;  // Zero selects the built-in white image.
+// Keep the page size and map order in sync with texture_table.glsl.
+constexpr uint32_t texturePageWidth       = 256;
+constexpr uint32_t texturePageDescriptors = texturePageWidth * assets::map_count;
+static_assert(texturePageDescriptors == 1280);
+struct TexturePage {
+    TexturePage()                              = default;
+    TexturePage(const TexturePage&)            = delete;
+    TexturePage& operator=(const TexturePage&) = delete;
+    VkDevice device{};
+    VkDescriptorPool pool{};
+    VkDescriptorSet set{};
+    ~TexturePage() {
+        if (pool) vkDestroyDescriptorPool(device, pool, nullptr);
+    }
+};
+using TexturePages = std::vector<std::shared_ptr<TexturePage>>;
+struct MaterialData {
+    std::array<float, 4> tint, parameters, maps;
+    uint32_t flags, material, texture, effect;
+    bool operator==(const MaterialData&) const = default;
+};
 struct Object {
     engine::Mat4 model;
-    float tint[4];
-    float parameters[4], maps[4];
+    std::array<float, 4> tint, parameters, maps;
     uint32_t batch[4];
 };
 struct Batch {
@@ -104,6 +150,8 @@ struct TemporalUniforms {
     };
     bool has(Flag bit) const { return (frame[3] & bit) != 0; }
     void set(Flag bit) { frame[3] |= bit; }
+    engine::Frustum visibility(const engine::Camera& camera, float aspect, bool temporal) const;
+    engine::Mat4 projection(const engine::Camera& camera, float aspect) const;
     engine::Mat4 previousViewProjection{};
     float jitter[4]{};    // jitter in render pixels, render width/height
     uint32_t frame[4]{};  // output width/height, debug view, flags
@@ -124,6 +172,7 @@ struct FrameResources {
 };
 struct Resources {
     engine::profile::Allocations allocations;
+    engine::profile::MeshMemory meshMemory;
     engine::profile::TextureMemory textureMemory;
     uint64_t rejectedBytes{};
     bool bcSupported{};
@@ -141,12 +190,13 @@ struct Resources {
     VkResult initFrame(FrameResources& frame);
     void bindFrame(FrameResources& frame, FrameTargets targets);
     VkSampler sampler{};
-    VkDescriptorSetLayout layout{};
+    VkDescriptorSetLayout layout{}, indexedLayout{};
     VkDescriptorPool framePool{};
     VkResult makeReadback(Buffer& target, VkDeviceSize bytes) {
         return makeBuffer(target, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
     }
-    VkResult init(VkCommandBuffer upload, uint32_t frameCount, const assets::Panorama* panorama);
+    VkResult init(VkCommandBuffer upload, uint32_t frameCount, const assets::Panorama* panorama,
+                  bool indexedTextures = false);
     void clear();
     VkResult makeImage(Image& image, VkExtent2D extent, VkFormat format, VkImageUsageFlags usage,
                        uint32_t levels = 1, bool imported = false);
@@ -170,6 +220,7 @@ struct Resources {
     VkResult upload(const assets::Geometry& geometry, bool generated = false, uint32_t replace = 0);
     VkResult upload(const std::shared_ptr<const assets::TextureData>& pixels);
     VkResult bindTexture(const ImageSlots& slots);
+    VkResult texturePages(TexturePages& frame);
     VkResult updateCamera(Buffer& camera, const engine::Camera& eye, float aspect,
                           engine::PointLight light, const engine::Lighting& lighting,
                           bool historyValid, const ClusterUniforms& clusters,
@@ -181,12 +232,16 @@ struct Resources {
     VkResult makeStorage(Buffer& buffer, VkDeviceSize bytes, VkBufferUsageFlags extra = 0) {
         return makeBuffer(buffer, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | extra, false);
     }
+    MaterialData material(const engine::Material& mat, uint32_t effect, bool instanced) const;
+    VkDescriptorSet texture(uint32_t id) const { return textures[id - 1].set; }
     void draw(VkCommandBuffer cmd, VkPipelineLayout pipelineLayout, const engine::Draw& object,
               Batch batch = {});
 
 private:
     static constexpr uint32_t pageSize = 128;
     std::vector<VkDescriptorPool> texturePools;
+    VkResult place(Mesh& mesh, VkDeviceSize bytes);
+    std::array<std::vector<std::weak_ptr<MeshPage>>, 2> pages;
     std::vector<std::unique_ptr<Mesh>> meshes;
     struct RetiredMesh {
         uint64_t after;
@@ -197,6 +252,7 @@ private:
     void retire(std::unique_ptr<Mesh>& mesh);
     std::vector<std::unique_ptr<Image>> images;
     std::vector<Texture> textures;
+    TexturePages indexedPages;
 
     VkResult allocate(Allocation& allocation, VkMemoryRequirements requirements,
                       VkMemoryPropertyFlags flags);

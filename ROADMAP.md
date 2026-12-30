@@ -1,6 +1,6 @@
 # Engine and castle siege roadmap
 
-The [six-stage renderer roadmap](docs/RENDERER_ROADMAP.md) covers the shared rendering architecture, from frame scheduling through a reference path tracer. Its stages are independent of the Siege research numbering below.
+The [six-stage renderer roadmap](docs/RENDERER_ROADMAP.md) covers the shared rendering architecture, from frame scheduling through a reference path tracer. Stages 1 through 5 are implemented, including [GPU-driven geometry](docs/RENDER_BENCHMARKS.md#gpu-driven-geometry-measurements). Stage 5 is ready for review. The renderer stages are independent of the Siege research numbering below.
 
 Engine development starts with the [scene editor](#scene-editor), followed by [character systems](#11-character-systems). The ten Siege research milestones below track the multiplayer study separately. Their open experiments can continue independently.
 

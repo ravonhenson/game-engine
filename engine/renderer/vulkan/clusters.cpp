@@ -139,9 +139,10 @@ VkResult ClusterFrame::upload(Resources& r, const engine::Lighting& lighting) {
 
 VkResult ClusterFrame::prepare(Resources& r, VkExtent2D size, const engine::Camera& camera,
                                const engine::Lighting& lighting, bool standardCoverage,
-                               bool profile) {
-    uniforms = {};
-    stats_   = {};
+                               bool profile, bool needDepth) {
+    pyramidBytes_ = 0;
+    uniforms      = {};
+    stats_        = {};
     levels_.clear();
     measured = reuseDepth = false;
     VK_TRY(upload(r, lighting));
@@ -150,12 +151,12 @@ VkResult ClusterFrame::prepare(Resources& r, VkExtent2D size, const engine::Came
     if (lighting.light_mode == single_pass) return VK_SUCCESS;
     // Temporal AA can produce depth alongside velocity for standard coverage,
     // including frames which do not need any local light assignment.
-    if (lighting.light_mode == automatic && stats_.lights - stats_.unbounded < 32) {
-        reuseDepth = standardCoverage && lighting.antialiasing && lighting.temporal_aa;
-        return VK_SUCCESS;
-    }
-    reuseDepth = standardCoverage;
-    if (lighting.light_mode == all) return VK_SUCCESS;
+    const bool small = lighting.light_mode == automatic && stats_.lights - stats_.unbounded < 32;
+    const bool assignLights = !small && lighting.light_mode != all;
+    const bool partial      = needDepth && lighting.geometry == engine::GeometryMode::predict;
+    reuseDepth              = standardCoverage && !partial &&
+                 (needDepth || !small || (lighting.antialiasing && lighting.temporal_aa));
+    if (!assignLights && !needDepth) return VK_SUCCESS;
 
     // Increase tile size at very high resolutions to bound memory per slot.
     uint32_t tile       = tileSize;
@@ -179,6 +180,9 @@ VkResult ClusterFrame::prepare(Resources& r, VkExtent2D size, const engine::Came
         offset += w * h;
         if (w == 1 && h == 1) break;
     }
+    pyramidBytes_ = VkDeviceSize(offset) * sizeof(float);
+    VK_TRY(reserve(r, hierarchy, pyramidBytes_));
+    if (!assignLights) return VK_SUCCESS;
     stats_.tiles_x = divide(size.width, tile);
     stats_.tiles_y = divide(size.height, tile);
     stats_.slices  = slices;
@@ -186,7 +190,6 @@ VkResult ClusterFrame::prepare(Resources& r, VkExtent2D size, const engine::Came
     // ordinary light-count changes and cap the worst case at 64 words per cell.
     stats_.group_capacity = std::min(maxGroups, std::bit_ceil((stats_.lights + 31u) / 32u));
     const auto countBytes = VkDeviceSize(cellCount()) * sizeof(uint32_t);
-    VK_TRY(reserve(r, hierarchy, VkDeviceSize(offset) * sizeof(float)));
     VK_TRY(reserve(r, lists, countBytes * (2 * stats_.group_capacity + 1)));
     measured = profile;
     if (measured) VK_TRY(reserve(r, counts, countBytes, true));
@@ -225,7 +228,7 @@ void ClusterFrame::bind(const Resources& r, const FrameResources& frame,
     buffer(frame.frameSet, 7, 0);
     buffer(frame.frameSet, 8, 1);
     VkDescriptorImageInfo depth{};
-    if (active()) {
+    if (hasPyramid()) {
         computeSet_ = pipelines.sets[slot];
         buffer(computeSet_, 0, 2);
         buffer(computeSet_, 7, 0);

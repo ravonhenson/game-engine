@@ -39,6 +39,18 @@ public:
         baseMagnitude_ = norm(origin_) + norm(light.shadow_center) + half_;
     }
 
+    // Three vec4s shared with geometry_cull.comp. A zero extent disables
+    // this rejection test when a reliable projection cannot be formed.
+    struct Parameters {
+        engine::Vec3 x;
+        float half;
+        engine::Vec3 y;
+        float magnitude;
+        engine::Vec3 origin;
+        float pad;
+    };
+    Parameters parameters() const { return {x_, half_, y_, baseMagnitude_, origin_, 0}; }
+
     bool excludes(const engine::Mat4& model, engine::Vec3 center, engine::Vec3 half) const {
         using namespace engine;
         if (!(half_ > 0)) return false;

@@ -2,6 +2,7 @@
 
 #include "vulkan/check.h"
 #include "vulkan/clusters.h"
+#include "vulkan/geometry.h"
 #include "vulkan/instancing.h"
 
 namespace gpu {
@@ -100,7 +101,8 @@ void FrameProfiler::submitted(uint64_t submission, uint64_t uploadBytes) {
 }
 
 VkResult FrameProfiler::collect(VkDevice device, uint32_t index, Instancing& instances,
-                                const ClusterFrame& clusters, engine::profile::Frame& result) {
+                                const ClusterFrame& clusters, const GeometryFrame& geometry,
+                                engine::profile::Frame& result) {
     auto& [shadows, passes, pending, uploadBytes, firstPass] = measurements_[index];
     if (!pending) return VK_SUCCESS;
     if (const auto pool = queries_[index].pool) {
@@ -132,6 +134,7 @@ VkResult FrameProfiler::collect(VkDevice device, uint32_t index, Instancing& ins
         VK_TRY(clusters.collect(device, result));
     }
     VK_TRY(instances.collect(device, result));
+    VK_TRY(geometry.collect(device, instances, result));
     result.completed_submission = pending;
     pending                     = 0;
     return VK_SUCCESS;

@@ -10,6 +10,10 @@ struct Pipelines {
     };
     // Only slot zero owns the defaults. Other slots inherit omitted stages.
     std::vector<Effect> effects{1};
+    struct Indexed {
+        VkPipeline surface{}, prepassed{}, blended{}, maskedShadow{}, maskedDepth{};
+        VkPipeline motion{}, motionDepth{}, motionBlend{};
+    } indexed;
     VkPipelineLayout layout{};
     VkPipeline shadow{}, maskedShadow{}, depth{}, maskedDepth{}, prepassed{}, antialias{};
     VkPipeline motion{}, motionDepth{}, motionBlend{}, motionSky{}, temporal{}, temporalPresent{};

@@ -2,12 +2,13 @@
 
 This is the plan for the shared renderer. Each stage has an observable result and a way to check it. Use the [benchmark scenes](RENDER_BENCHMARKS.md), the globe's streaming route and the animated battlefield as different workloads. Keep one working comparison path while introducing each change.
 
-**Status** — Stages 1 through 4 are implemented. Stage 4 is ready for review. GPU-driven geometry and the reference path tracer remain planned.
+**Status** — Stages 1 through 5 are implemented. Stage 5 is ready for review. The reference path tracer remains planned.
 
 - Stage 1 has [scheduling measurements](RENDER_BENCHMARKS.md#frame-scheduling-comparison), [frame lifecycle notes](../engine/renderer/README.md#frame-lifecycle), an [animation comparison](../tests/frame_slots.cpp) and [recovery tests](../tests/frame_recovery.mm).
 - Stage 2 has [graph measurements](RENDER_BENCHMARKS.md#render-graph-measurements), [resource and history rules](../engine/renderer/README.md#render-graph) and [scene ID conventions](../engine/renderer/README.md#scene-identities).
 - Stage 3 has [clustered lighting measurements](RENDER_BENCHMARKS.md#clustered-forward-measurements), [shader and depth rules](../engine/renderer/README.md#clustered-forward-rendering) and [linear image checks](../tests/cluster_lights.cpp).
 - Stage 4 includes [motion and history rules](../engine/renderer/README.md#temporal-anti-aliasing), [reprojection tests](../tests/temporal_rendering.cpp), [coverage tests](../tests/temporal_quality.cpp) and [moving comparisons](RENDER_BENCHMARKS.md#temporal-rendering-measurements).
+- Stage 5 has [geometry measurements](RENDER_BENCHMARKS.md#gpu-driven-geometry-measurements), [selection and history rules](../engine/renderer/README.md#gpu-driven-geometry), [visibility and recovery tests](../tests/geometry_rendering.cpp) and [HDR comparisons](../tools/bench_geometry.h).
 
 ## 1. Frame scheduling and synchronization
 
@@ -40,7 +41,7 @@ Remove the project editor's single-point-light restriction and the fixed per-fra
 
 **Review** — Compare linear HDR results before tone mapping with a stated numerical tolerance. Test sparse, dense and overlapping light distributions, animated lights, transparency and cluster boundaries. Measure assignment cost, lighting cost, occupancy, overflow and memory separately.
 
-**Implementation** — The [camera depth pass](../engine/renderer/vulkan/passes.cpp) shares geometry placement and mask coverage with the color pass. A [maximum-depth pyramid](../engine/renderer/shaders/pyramid.comp) limits [GPU light assignment](../engine/renderer/shaders/clusters.comp) to potentially visible slices. The [surface helpers](../engine/renderer/shaders/lights.glsl) preserve light order and fall back to the full list on overflow. The editor, player and asset pipeline support multiple point lights and spotlights. Sun shadows stay directional. Ambient occlusion and GPU object culling can build on this depth data later.
+**Implementation** — The [camera depth pass](../engine/renderer/vulkan/passes.cpp) shares geometry placement and mask coverage with the color pass. A [maximum-depth pyramid](../engine/renderer/shaders/pyramid.comp) limits [GPU light assignment](../engine/renderer/shaders/clusters.comp) to potentially visible slices. The [surface helpers](../engine/renderer/shaders/lights.glsl) preserve light order and fall back to the full list on overflow. The editor, player and asset pipeline support multiple point lights and spotlights. Sun shadows stay directional. Stage 5 shares the depth pyramid with object culling. Ambient occlusion can reuse it later.
 
 The [pyramid test](../tests/cluster_depth.cpp) checks every level against an analytic scene. The [lighting test](../tests/cluster_lights.cpp) compares linear RGBA with an absolute tolerance of 0.001 per channel, including moving lights, skinning, cutout and blended surfaces, custom shaders and overflow. The [export test](../tests/asset_package.py) checks a relocated game against an independent reference shader.
 
@@ -54,7 +55,7 @@ Generate motion vectors from current and previous camera transforms, object tran
 
 ## 5. GPU-driven geometry
 
-Build shared geometry and material tables. Generate visibility, LOD selection and indirect draw lists on the GPU for ordinary meshes and instances. Use separate light-space visibility for shadow casters, including off-camera casters. A current-frame depth pyramid can reduce later shading work. To reduce the prepass itself, evaluate previous-depth prediction with conservative recovery.
+The renderer shares mesh buffer pages, geometry and material tables. Compute shaders select LOD, test visibility and generate counted indirect lists for ordinary meshes and animated instances. Each shadow tile tests its own casters, including objects outside the camera view. Compatible dense workloads use GPU lists automatically. Current-frame depth rejection and previous-depth prediction are opt-in. Prediction retests all candidates against current depth before color.
 
 **Review** — Compare visibility and shadows with an unculled reference while moving through dense scenes. Measure CPU submission, GPU culling, emitted draws and triangles for both camera and shadow passes. Watch for disappearing geometry when occluders move.
 
@@ -66,4 +67,4 @@ Start with progressive offline rendering of a fixed scene. Share geometry, trans
 
 ## Measurement record
 
-For every stage, retain a reproducible command, scene and camera, source and build settings, hardware, validation mode, warmup and sample counts, frame timings, image comparisons and known gaps. The [renderer implementation guide](../engine/renderer/README.md) describes current behavior. Later stages above are planned work.
+For every stage, retain a reproducible command, scene and camera, source and build settings, hardware, validation mode, warmup and sample counts, frame timings, image comparisons and known gaps. The [renderer implementation guide](../engine/renderer/README.md) describes current behavior. The remaining stage is planned work.

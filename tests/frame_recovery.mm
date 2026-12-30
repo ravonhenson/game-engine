@@ -42,6 +42,47 @@ VKAPI_ATTR VkResult VKAPI_CALL loseDevice(VkQueue, uint32_t, const VkSubmitInfo2
     return VK_ERROR_DEVICE_LOST;
 }
 
+int textureBoundary(VulkanState& state) {
+    using namespace engine;
+    auto& r = state.resources;
+    // Bind white at the final slot of one page and green at slot zero of
+    // the next. Both objects share a mesh and otherwise identical material.
+    while (r.resident().texture_sets < gpu::texturePageWidth)
+        CHECK(r.bindTexture({}) == VK_SUCCESS);
+    const auto green = assets::prepare_texture(1, 1, assets::TextureUse::color,
+                                               std::vector<uint8_t>{0, 255, 0, 255}, false);
+    CHECK(r.upload(std::make_shared<assets::TextureData>(green)) == VK_SUCCESS);
+    CHECK(r.bindTexture({uint32_t(r.resident().images)}) == VK_SUCCESS);
+    assets::Geometry quad;
+    quad.vertices = {{{-.5f, -.5f, 0}, {0, 0, 1}},
+                     {{.5f, -.5f, 0}, {0, 0, 1}},
+                     {{.5f, .5f, 0}, {0, 0, 1}},
+                     {{-.5f, .5f, 0}, {0, 0, 1}}};
+    quad.indices  = {0, 1, 2, 0, 2, 3};
+    Mesh mesh;
+    CHECK(state.assets.setMesh(mesh, quad));
+    std::array draws{Draw{mesh, {{gpu::texturePageWidth}, {1, 1, 1}}, {-.7f, 0, 0}},
+                     Draw{mesh, {{gpu::texturePageWidth + 1}, {1, 1, 1}}, {.7f, 0, 0}}};
+    for (auto& d : draws)
+        d.material.unlit = true;
+    const Camera camera{{0, 0, 4}, 0, 0, .05f, 100, 2};
+    Lighting light;
+    light.shadows  = false;
+    light.geometry = GeometryMode::gpu;
+    HdrImage image;
+    CHECK(state.drawFrame(camera, draws, {}, light, nullptr, {}, &image) == VK_SUCCESS);
+    auto channel = [&](float x, unsigned c) {
+        const auto column = uint32_t(.5f * image.width + .25f * x * image.height);
+        return image.rgba.at(4 * ((image.height / 2) * image.width + column) + c);
+    };
+    CHECK(channel(-.7f, 0) > .9f && channel(.7f, 0) < .01f && channel(.7f, 1) > .9f);
+    const auto expected = image.rgba;
+    light.geometry      = GeometryMode::reference;
+    CHECK(state.drawFrame(camera, draws, {}, light, nullptr, {}, &image) == VK_SUCCESS);
+    CHECK(image.rgba == expected);
+    return 0;
+}
+
 int test(engine::profile::Detail detail, uint32_t slots) {
     using namespace engine;
     std::unique_ptr<platform::Window, decltype(&platform::destroy_window)> window(
@@ -190,6 +231,49 @@ int test(engine::profile::Detail detail, uint32_t slots) {
     state.resources.freeRetired(stats.submitted);
     CHECK(state.resources.allocations.live + 1 == withMesh);
 
+    if (stats.gpu_geometry) {
+        Lighting light;
+        light.geometry = GeometryMode::predict;
+        auto predict   = [&] { return state.drawFrame({}, {}, {}, light, nullptr, scene); };
+        CHECK(predict() == VK_SUCCESS && !state.graph.inspect().previous_depth);
+        const auto accepted        = stats.submitted;
+        const auto submittedBuffer = state.graph.prediction().buffer;
+        CHECK(submittedBuffer && state.graph.prediction().submission == accepted);
+        // Replacing a partially filled descriptor page cannot invalidate the
+        // current slot. A rejected resize cannot publish a new history buffer.
+        CHECK(state.assets.loadTexture(ASSET_DIR "battlefield/coral.png").id);
+        light.render_scale   = .75f;
+        state.context.submit = reject;
+        CHECK(predict() == VK_ERROR_OUT_OF_HOST_MEMORY);
+        CHECK(stats.submitted == accepted && state.graph.prediction().buffer == submittedBuffer);
+        state.context.submit = submit;
+        light.render_scale   = 1;
+        CHECK(predict() == VK_SUCCESS && state.graph.inspect().previous_depth == accepted);
+        CHECK(state.graph.prediction().buffer == submittedBuffer);
+        if (slots == 2) {
+            const auto& left  = state.frames[0].geometry;
+            const auto& right = state.frames[1].geometry;
+            CHECK(left.table.handle != right.table.handle);
+            CHECK(left.early.args.handle != right.early.args.handle);
+            CHECK(left.late.selected.handle != right.late.selected.handle);
+        }
+        CHECK(predict() == VK_SUCCESS && state.graph.inspect().previous_depth == accepted + 1);
+        CHECK(draw() == VK_SUCCESS && !state.graph.prediction().buffer);
+    }
+
+    if (stats.gpu_geometry && slots == 2 && detail == profile::Detail::cpu) {
+        // Automatic mode must retain the direct path if a combined table is too large.
+        std::vector<Draw> repeated(128, draws.front());
+        const auto limit                = state.resources.maxStorageBytes;
+        state.resources.maxStorageBytes = 4096;
+        CHECK(state.drawFrame({}, repeated) == VK_SUCCESS);
+        CHECK(!state.frames[(stats.submitted - 1) % slots].geometry.enabled);
+        state.resources.maxStorageBytes = limit;
+        CHECK(state.drawFrame({}, repeated) == VK_SUCCESS);
+        CHECK(state.frames[(stats.submitted - 1) % slots].geometry.enabled);
+    }
+    if (stats.indexed_textures && slots == 2 && detail == profile::Detail::shadows)
+        CHECK(textureBoundary(state) == 0);
     const auto last = stats.submitted;
     state.context.submit = loseDevice;
     CHECK(draw() == VK_ERROR_DEVICE_LOST);

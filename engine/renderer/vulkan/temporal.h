@@ -24,6 +24,8 @@ private:
         engine::Texture texture;
         engine::EffectId effect;
         uint64_t revision;
+        engine::GeometryId alternate{};
+        uint64_t alternateRevision{};
         Surface(const Resources&, const engine::Draw&, engine::EffectId);
         bool matches(const Surface& previous, const engine::Motion& motion) const;
     };

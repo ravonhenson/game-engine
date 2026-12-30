@@ -106,7 +106,7 @@ private:
 // A snapshot of the most recently accepted submission. Byte counts are actual
 // device allocations. Imported window images have no engine-owned allocation.
 struct Inspection {
-    uint64_t submission = 0, previous_history = 0, previous_temporal = 0;
+    uint64_t submission = 0, previous_history = 0, previous_temporal = 0, previous_depth = 0;
     uint32_t render_width = 0, render_height = 0;
     float jitter_x = 0, jitter_y = 0;  // Render pixels, positive right/down.
     uint32_t frame_slot = 0, pooled_images = 0, history_images = 0;

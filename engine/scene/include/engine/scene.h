@@ -73,6 +73,10 @@ struct SpotLight {
 // "single_pass" evaluates every light with the original depth-writing pass.
 enum class LightMode { automatic, clustered, all, single_pass };
 
+// Automatic keeps the original submission modes for small workloads.
+// Reference disables visibility rejection but preserves LOD and draw order.
+enum class GeometryMode { automatic, legacy, reference, gpu, hiz, predict };
+
 enum class TemporalView { color, motion, rejection, weight };
 
 struct Lighting {
@@ -87,7 +91,7 @@ struct Lighting {
     bool antialiasing     = true;   // Smooth scene edges before the overlay.
     // Borrowed through render(). Range zero is unbounded for both light types.
     std::span<const PointLight> points{};
-    // Reject ordinary meshes outside each light tile. Disable for reference captures.
+    // Reject casters independently in each light tile. Disable for reference captures.
     bool cull_shadow_casters = true;
     Vec3 shadow_center{0, 2, 0};  // Center of the single map or outer cascade.
     LightId sun_id{};
@@ -100,6 +104,7 @@ struct Lighting {
     bool reactive_sky  = false;  // Procedural background with no stable world direction.
     // Optional history confidence in a custom resolve's alpha (0 rejects, 1 trusts).
     bool resolve_confidence = false;
+    GeometryMode geometry   = GeometryMode::automatic;
     uint32_t shadow_passes() const { return shadows ? (cascaded_shadows ? 3u : 1u) : 0u; }
 };
 
@@ -136,6 +141,12 @@ struct Motion {
     // Supply for deforming meshes with stable topology. Skinning is tracked separately.
     std::span<const Vec3> previous_positions{};
 };
+// Optional replacement in the same local coordinate system. The switch is
+// measured from the camera to the transformed center of the primary mesh.
+struct DrawLod {
+    Mesh mesh;
+    float distance;
+};
 struct Draw {
     Mesh mesh;
     Material material;
@@ -149,6 +160,7 @@ struct Draw {
 
     ObjectId object_id{};
     Motion motion{};
+    std::optional<DrawLod> lod{};  // Ordinary draws only. Instances use InstanceModel.
 
     Mat4 matrix() const {
         if (world_matrix) return *world_matrix;

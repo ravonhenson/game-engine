@@ -9,6 +9,7 @@ layout(location=0) out vec2 texCoord;
 layout(location=1) out float vertexOpacity;
 layout(location=2) flat out uint flags;
 void main() {
+    loadObject();
     texCoord=uv*parameters.x;
     vertexOpacity=(batch.x&4u)!=0u ? vertexColor.a : 1.;
     flags=batch.x;

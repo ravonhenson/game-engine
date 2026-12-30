@@ -16,6 +16,7 @@ struct Passes {
     Resources& resources;
     const FrameResources& frame;
     const Instancing& instances;
+    GeometryFrame& geometry;
     const ClusterPipelines& clusterPipelines;
     const ClusterFrame& clusters;
     FrameProfiler& profiler;

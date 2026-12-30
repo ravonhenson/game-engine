@@ -18,9 +18,13 @@ public:
     VkResult init(Resources& resources, const Pipeline& pipeline);
     void clear(VkDevice device);
     VkResult collect(VkDevice device, engine::profile::Frame& frame);
+    const Buffer& actors() const { return buffers_[population]; }
+    const Buffer& palette() const { return buffers_[poses]; }
+    VkResult prepareActors(Resources& resources, const engine::InstanceScene& scene);
     VkResult prepare(Resources& resources, const engine::InstanceScene& scene,
-                     const engine::Camera& camera, float aspect, uint32_t shadowPasses,
-                     float guard = 1);
+                     const engine::Camera& camera, const engine::Frustum& frustum,
+                     uint32_t shadowPasses, bool reference = false);
+    uint32_t completedCount(uint32_t slot) const { return commands_[slot].args.instanceCount; }
     void setDrawCount(uint32_t count) { stats_.draws = count; }
     void dispatch(VkCommandBuffer cmd) const;
     // Only expose streams read or written by this submission.

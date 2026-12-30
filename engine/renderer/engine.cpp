@@ -49,8 +49,9 @@ bool Engine::open(int width, int height, const char* title, std::span<const Effe
     next->state = std::make_unique<VulkanState>(std::move(catalog));
     for (const auto& program : effects)
         next->state->pipelines.effects.push_back({program});
-    const auto result = next->state->init(next->window, true, environment ? &sky : nullptr,
-                                          options.validation, options.frames_in_flight);
+    const auto result =
+        next->state->init(next->window, true, environment ? &sky : nullptr, options.validation,
+                          options.frames_in_flight, options.indexed_textures);
     if (result != VK_SUCCESS) {
         std::cerr << "Renderer initialization failed (" << result << ")\n";
         return false;
@@ -68,6 +69,7 @@ profile::RendererStats Engine::stats() const {
     result.width         = state.target.extent.width;
     result.height        = state.target.extent.height;
     result.device_memory = state.resources.allocations;
+    result.meshes        = state.resources.meshMemory;
     result.assets        = state.resources.resident();
     result.assets.meshes -= state.resources.vacant.size();
     result.textures = state.resources.textureMemory;
@@ -165,7 +167,11 @@ bool Engine::render(const Camera& camera, std::span<const Draw> objects, PointLi
         lighting.temporal_view > TemporalView::weight ||
         (!taa && (temporal || lighting.temporal_view != TemporalView::color)))
         return false;
-    if (lighting.light_mode < LightMode::automatic ||
+    if (lighting.geometry >= GeometryMode::hiz && lighting.light_mode == LightMode::single_pass)
+        return false;
+    if (lighting.geometry >= GeometryMode::gpu && !impl->state->stats.gpu_geometry) return false;
+    if (lighting.geometry < GeometryMode::automatic || lighting.geometry > GeometryMode::predict ||
+        lighting.light_mode < LightMode::automatic ||
         lighting.light_mode > LightMode::single_pass || lighting.points.size() > limit ||
         lighting.spots.size() > limit - lighting.points.size())
         return false;
@@ -214,7 +220,10 @@ bool Engine::render(const Camera& camera, std::span<const Draw> objects, PointLi
                 std::ranges::all_of(previous, finite));
     };
     for (const auto& item : objects)
-        if (!valid(item)) return false;
+        if (!valid(item) ||
+            (item.lod && (!(item.lod->distance >= 0) || !std::isfinite(item.lod->distance) ||
+                          !impl->state->assets.owns(item.lod->mesh, item.material.texture))))
+            return false;
     if (!instances.instances.empty()) {
         // Bound all indexing before touching GPU memory or acquiring a swapchain image.
         if (instances.instances.size() > 65535u * 64 || instances.models.size() > 65535 ||
@@ -225,7 +234,7 @@ bool Engine::render(const Camera& camera, std::span<const Draw> objects, PointLi
         for (const auto& model : instances.models) {
             if (!(model.radius > 0) || !(model.lod_distance >= 0)) return false;
             for (const Draw* item : {&model.near_mesh, &model.far_mesh}) {
-                if (!valid(*item)) return false;
+                if (item->lod || !valid(*item)) return false;
                 if (instances.joints &&
                     impl->state->resources.mesh(item->mesh).maxJoint >= instances.joints)
                     return false;

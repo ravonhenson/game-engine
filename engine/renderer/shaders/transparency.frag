@@ -3,7 +3,7 @@
 #include "frame.glsl"
 #include "opacity.glsl"
 layout(early_fragment_tests) in;
-layout(set=1,binding=0) uniform sampler2D albedo;
+#include "texture_table.glsl"
 layout(set=0,binding=9) uniform sampler2D vectors;
 layout(set=0,binding=10) uniform usampler2D surfaces;
 layout(location=0) in vec2 texCoord;

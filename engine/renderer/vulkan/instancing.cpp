@@ -138,10 +138,29 @@ VkResult Instancing::collect(VkDevice device, engine::profile::Frame& frame) {
     return VK_SUCCESS;
 }
 
+// Both submission paths share the same source population and pose upload.
+VkResult Instancing::prepareActors(Resources& r, const engine::InstanceScene& scene) {
+    modelCount_ = 0;
+    stats_      = {};
+    compute_    = false;
+    if (scene.instances.empty()) return VK_SUCCESS;
+    VK_TRY(reserve(r, population, scene.instances.size_bytes()));
+    VK_TRY(buffers_[population].write(scene.instances.data(), scene.instances.size_bytes()));
+    if (!std::ranges::equal(palette_, scene.poses)) {
+        palette_.clear();
+        if (!scene.poses.empty()) {
+            VK_TRY(reserve(r, poses, scene.poses.size_bytes()));
+            VK_TRY(buffers_[poses].write(scene.poses.data(), scene.poses.size_bytes()));
+            palette_.assign(scene.poses.begin(), scene.poses.end());
+        }
+    }
+    return VK_SUCCESS;
+}
 VkResult Instancing::prepare(Resources& r, const engine::InstanceScene& scene,
-                             const engine::Camera& camera, float aspect, uint32_t shadowPasses,
-                             float guard) {
+                             const engine::Camera& camera, const engine::Frustum& frustum,
+                             uint32_t shadowPasses, bool reference) {
     using engine::Submission;
+    VK_TRY(prepareActors(r, scene));
     const auto n = static_cast<uint32_t>(scene.instances.size());
     modelCount_  = n ? static_cast<uint32_t>(scene.models.size()) : 0;
     stats_       = {};
@@ -151,13 +170,10 @@ VkResult Instancing::prepare(Resources& r, const engine::InstanceScene& scene,
     joints_              = scene.joints;
     individual_          = scene.submission == Submission::Individual;
     const bool occlusion = scene.submission == Submission::GpuOcclusion;
-    compute_             = occlusion || scene.submission == Submission::GpuCull;
+    compute_             = !reference && (occlusion || scene.submission == Submission::GpuCull);
     indirect_            = compute_ || scene.submission == Submission::Indirect;
-    const auto matrix =
-        engine::view_projection(camera.position, camera.yaw, camera.pitch, aspect, camera.nearest,
-                                camera.farthest, camera.focal_length / guard);
-    const auto walls = occlusion ? uint32_t(scene.occluders.size()) : 0u;
-    view_            = View{engine::Frustum(matrix), camera.position, 0, n, modelCount_, walls, 0};
+    const auto walls     = occlusion ? uint32_t(scene.occluders.size()) : 0u;
+    view_                = View{frustum, camera.position, 0, n, modelCount_, walls, 0};
     counts_.assign(modelCount_, 0);
     for (const auto& inst : scene.instances)
         ++counts_[inst.model];
@@ -195,7 +211,7 @@ VkResult Instancing::prepare(Resources& r, const engine::InstanceScene& scene,
         if (compute_) continue;
         const auto& spec  = bounds_[inst.model];
         const auto center = inst.position + engine::Vec3{0, spec[0] * inst.scale, 0};
-        if (!view_->frustum.intersects(center, spec[1] * inst.scale)) continue;
+        if (!reference && !view_->frustum.intersects(center, spec[1] * inst.scale)) continue;
         const auto delta = center + camera.position * -1.f;
         auto& cmd        = commands_[2 * inst.model + (dot(delta, delta) >= spec[2])];
         ids_[cmd.base + cmd.args.instanceCount++] = i;
@@ -206,16 +222,10 @@ VkResult Instancing::prepare(Resources& r, const engine::InstanceScene& scene,
         VK_TRY(reserve(r, slot, data.size_bytes()));
         return buffers_[slot].write(data.data(), data.size_bytes());
     };
-    VK_TRY(upload(population, scene.instances));
     VK_TRY(reserve(r, indices, ids_.size() * sizeof(uint32_t)));
     if (!compute_ || shadowPasses) VK_TRY(upload(indices, std::span(ids_)));
     if (indirect_) VK_TRY(upload(arguments, std::span(commands_).first(2 * modelCount_)));
     if (compute_) VK_TRY(upload(bounds, std::span(bounds_)));
-    if (!std::ranges::equal(palette_, scene.poses)) {
-        palette_.clear();
-        VK_TRY(upload(poses, scene.poses));
-        palette_.assign(scene.poses.begin(), scene.poses.end());
-    }
     // A single pair per model and LOD, independent of the visible instance order.
     // Update the per-slot table only when the model bindings change.
     bool changed = modelIds_.size() != 2 * modelCount_;

@@ -6,7 +6,7 @@
 
 #include "engine/render_graph.h"
 #include "vulkan/clusters.h"
-#include "vulkan/instancing.h"
+#include "vulkan/geometry.h"
 #include "vulkan/swapchain.h"
 
 namespace gpu {
@@ -55,6 +55,12 @@ class FrameGraph {
 public:
     enum class Operation {
         cull,
+        visibility,
+        buildDraws,
+        occlusion,
+        compactDraws,
+        geometryStats,
+        saveDepth,
         shadows,
         depth,
         pyramid,
@@ -75,7 +81,11 @@ public:
     // Called with the device idle. Retain history on same-size swapchain recovery.
     bool resize(VkExtent2D extent, VkFormat format);
     void clear();
-    void invalidate() { historySubmission_ = temporalSubmission_ = 0; }
+    void invalidate() {
+        historySubmission_ = temporalSubmission_ = 0;
+        prediction_                              = {};
+    }
+    const DepthHistory& prediction() const { return prediction_; }
     uint64_t temporalPrevious(engine::EffectId effect) const {
         return effect == temporalEffect_ ? temporalSubmission_ : 0;
     }
@@ -83,8 +93,8 @@ public:
     VkResult prepare(Resources& resources, FrameResources& frame, const Instancing& instances,
                      const Swapchain& target, uint32_t slot, uint32_t image, const Buffer& capture,
                      const Buffer& linear, const Buffer& diagnostics, const ClusterFrame& clusters,
-                     const TemporalUniforms& temporal, const engine::Lighting& lighting, bool scene,
-                     bool history);
+                     const GeometryFrame& geometry, const TemporalUniforms& temporal,
+                     const engine::Lighting& lighting, bool scene, bool history);
     const auto& steps() const { return current_->plan.steps; }
     Operation operation(engine::graph::PassId id) const {
         return current_->ops[engine::graph::index(id)];
@@ -92,12 +102,13 @@ public:
     void barriers(VkCommandBuffer cmd, size_t position) const {
         current_->barriers[position].record(cmd, bindings_);
     }
-    void submitted(uint64_t submission, uint32_t slot);
+    void submitted(uint64_t submission, uint32_t slot, const DepthHistory& snapshot);
     engine::graph::Inspection inspect() const;
 
 private:
     struct Key {
         bool scene, shadows, aa, capture, instances, indirect, compute, poses;
+        bool driven, occlusion, predict, priorDepth, geometryStats;
         bool history, previous, recycled;
         bool lights, reuseDepth, clustered, clusterStats, linear;
         bool taa, temporalPrevious, temporalRecycled, diagnostics, transparency;
@@ -134,7 +145,18 @@ private:
         metadata,
         previousColor,
         previousMetadata,
-        temporalReadback
+        temporalReadback,
+        objects,
+        visibilityParams,
+        masks,
+        selected,
+        drawBuffer,
+        lateMasks,
+        lateSelected,
+        lateDrawBuffer,
+        geometryReadback,
+        previousDepth,
+        currentDepth
     };
     struct Program {
         engine::graph::Plan plan;
@@ -161,6 +183,7 @@ private:
         bool written{};
     };
     std::array<TemporalTargets, 2> temporal_;
+    DepthHistory prediction_;
     uint32_t temporalDest_{};
     uint64_t temporalSubmission_{};
     engine::EffectId temporalEffect_{};

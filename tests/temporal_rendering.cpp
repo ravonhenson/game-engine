@@ -459,12 +459,16 @@ int recovery() {
     return 0;
 }
 }  // namespace
-int main() {
+int main(int argc, char**) {
     for (auto slots : {1u, 2u}) {
         Fixture f;
-        if (f.init(slots) || rigid(f) || deform(f) || actors(f) ||
-            (slots == 2 && jitteredLighting(f)) || scaling(f))
+        if (f.init(slots)) return 1;
+        if (argc > 1) {
+            if (!f.app.stats().gpu_geometry) return 77;
+            f.light.geometry = slots == 1 ? GeometryMode::predict : GeometryMode::gpu;
+        }
+        if (rigid(f) || deform(f) || actors(f) || (slots == 2 && jitteredLighting(f)) || scaling(f))
             return 1;
     }
-    return recovery();
+    return argc == 1 ? recovery() : 0;
 }

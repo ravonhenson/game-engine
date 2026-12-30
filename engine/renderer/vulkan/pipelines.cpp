@@ -171,10 +171,10 @@ VkResult Pipelines::init(VkDevice device, VkFormat swapchainFormat, bool scene,
                          engine::profile::RendererStats& stats) {
     const VkPushConstantRange object{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(gpu::Object)};
     const VkDescriptorSetLayout layouts[] = {resources.frameLayout, resources.layout,
-                                             instances.layout};
+                                             instances.layout, resources.indexedLayout};
     const VkPipelineLayoutCreateInfo layoutInfo{
         .sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .setLayoutCount         = scene ? 3u : 0u,
+        .setLayoutCount         = scene ? (resources.indexedLayout ? 4u : 3u) : 0u,
         .pSetLayouts            = layouts,
         .pushConstantRangeCount = scene ? 1u : 0u,
         .pPushConstantRanges    = &object,
@@ -211,6 +211,31 @@ VkResult Pipelines::init(VkDevice device, VkFormat swapchainFormat, bool scene,
         return VK_SUCCESS;
     };
     if (scene) {
+        if (resources.indexedLayout) {
+            auto variant = [&](Pass pass, const char* vert, const char* frag,
+                               VkPipeline& out) -> VkResult {
+                Shader v{device}, f{device};
+                VK_TRY(v.load(vert));
+                VK_TRY(f.load(frag));
+                VK_TRY(build(device, layout, swapchainFormat, pass, v.module, f.module, out));
+                ++stats.pipelines_created;
+                return VK_SUCCESS;
+            };
+            constexpr auto vs = "indexed_scene.vert.spv", fs = "indexed_scene.frag.spv";
+            constexpr auto mask     = "indexed_shadow_mask.frag.spv";
+            constexpr auto velocity = "indexed_motion.vert.spv",
+                           vectors  = "indexed_motion.frag.spv";
+            VK_TRY(variant(Pass::surface, vs, fs, indexed.surface));
+            VK_TRY(variant(Pass::prepassed, vs, fs, indexed.prepassed));
+            VK_TRY(variant(Pass::blend, vs, fs, indexed.blended));
+            VK_TRY(variant(Pass::maskedShadow, "indexed_shadow_mask.vert.spv", mask,
+                           indexed.maskedShadow));
+            VK_TRY(variant(Pass::depth, "indexed_depth.vert.spv", mask, indexed.maskedDepth));
+            VK_TRY(variant(Pass::motion, velocity, vectors, indexed.motion));
+            VK_TRY(variant(Pass::motionDepth, velocity, vectors, indexed.motionDepth));
+            VK_TRY(variant(Pass::motionBlend, velocity, "indexed_transparency.frag.spv",
+                           indexed.motionBlend));
+        }
         VK_TRY(buildVariants(Pass::prepassed, "scene.vert.spv", "scene.frag.spv"));
         VK_TRY(buildVariants(Pass::surface, "scene.vert.spv", "scene.frag.spv"));
         Shader vertex{device};
@@ -290,6 +315,10 @@ VkResult Pipelines::reloadSurface(VkDevice device, std::string path) {
 
 void Pipelines::clear(VkDevice device) {
     format = VK_FORMAT_UNDEFINED;
+    for (auto p : {indexed.surface, indexed.prepassed, indexed.blended, indexed.maskedShadow,
+                   indexed.maskedDepth, indexed.motion, indexed.motionDepth, indexed.motionBlend})
+        vkDestroyPipeline(device, p, nullptr);
+    indexed = {};
     for (auto* p : {&motion, &motionDepth, &motionBlend, &motionSky, &temporal, &temporalPresent}) {
         vkDestroyPipeline(device, *p, nullptr);
         *p = VK_NULL_HANDLE;

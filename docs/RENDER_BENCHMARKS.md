@@ -11,6 +11,8 @@ Run these from the repository root in PowerShell. The three scenes and six mater
 
 Right-drag to look around, use WASD to move and Q/E to go down or up. Hold Shift for speed. C cycles the asset's cameras, R resets the current view, L compares clustered and all-lights shading, T switches between spatial and temporal AA, V cycles the [temporal diagnostics](#temporal-rendering-measurements) and Esc exits. Sponza has six cameras. The Bistro scenes each have one.
 
+See [GPU-driven geometry measurements](#gpu-driven-geometry-measurements) for camera and shadow comparisons against the unculled renderer.
+
 ## Compare builds
 
 ```powershell
@@ -35,6 +37,108 @@ Each timing run also reports CPU preparation and command recording for the same 
 - `--no-shadow-culling` restores all eligible caster draws to every tile, preserving lighting, filtering and shadow resolution. `--no-shadows` disables shadow rendering and sampling.
 - `--profile-shadows` implies `--benchmark`. It adds GPU timestamps before the first tile and after each tile, and reports the submitted geometry, including the alpha-masked subset. The total comes from the outermost timestamps on each frame. It excludes shadow lookups in the main lighting pass. The per-tile readings are intervals between completion markers, so GPU overlap can affect attribution. Use ordinary `--benchmark` for whole-frame comparisons.
 - `--profile-graph` implies `--benchmark`. It reports the first upload, timing before the first pass, per-pass GPU and CPU times, generated barrier counts, removed passes, resource lifetimes and physical attachment memory. Choose one of the two detailed profiling modes per run.
+
+## GPU-driven geometry measurements
+
+These commands use the production renderer. The first compares moving views against an unculled reference. The second reports pass costs and draw counts on a fixed view.
+
+```powershell
+.\build\win\render_bench.exe bistro --geometry gpu --aa temporal --compare-geometry
+.\build\win\render_bench.exe bistro --geometry gpu --aa temporal --profile-graph --no-validation
+```
+
+- `--geometry auto|legacy|reference|gpu|hiz|predict` works in `render_bench`, `globe` and the battlefield replay viewer. [Selection and resource rules](../engine/renderer/README.md#gpu-driven-geometry) describe the device checks, LODs, shader bindings and fallback.
+- `legacy` retains direct ordinary draws, the old instancing modes and CPU shadow tile rejection. `reference` turns off visibility and shadow rejection, retaining the same LOD selection. `gpu` builds the camera and shadow lists in compute. `hiz` retests camera candidates against current depth. `predict` also uses the preceding depth pyramid as a prepass hint.
+- `--compare-geometry` captures scene-linear HDR before tone mapping. It selects `gpu` when the option is left at `auto`. The [comparison](../tools/bench_geometry.h) resets history and replays the same two-frame sequence on both paths for each of four camera positions. It fails on nonfinite values, a missing pass or absolute channel error above 0.001. With timing enabled it runs after the measured frames.
+- `--no-indexed-textures` on `render_bench` forces per-material bindings while retaining GPU selection. Custom surfaces keep their own binding convention in both paths. `--no-shadow-culling` isolates the shadow test. Keep `--light-mode single` separate from modes requiring a depth pyramid.
+
+### Fixed views
+
+Windows Release working tree based on `ec521d8`, MSVC 19.44, RTX 4070 SUPER, NVIDIA 596.49. Both scenes use the first camera at 1280×720, native temporal AA, default lighting, cascaded shadows, two frame slots, graph timing, indexed textures where supported and no API validation. Run each mode three times, changing order between rounds.
+
+```powershell
+foreach ($scene in 'sponza','bistro') {
+    foreach ($mode in 'reference','legacy','gpu','hiz','predict') {
+        .\build\win\render_bench.exe $scene --geometry $mode --aa temporal --frames-in-flight 2 --profile-graph --no-validation
+    }
+}
+```
+
+Each cell reports the median of three runs' corresponding percentiles, with 30 warmup and 120 measured frames per run. The range covers the three GPU medians. CPU submission sums preparation, recording and the queue call **per frame** before taking percentiles. This includes collecting the preceding completed slot's counters. It excludes acquire, waiting to reuse a slot and presentation. Visibility and packing are separate GPU p50 markers. The later pair excludes the shared pyramid reduction. Graph timestamps can include queue waits and overlap.
+
+| Scene | Mode | CPU p50 / p95 ms | GPU p50 / p95 ms | GPU p50 range ms | Visibility + packing ms | Depth retest + packing ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Sponza | `reference` | 0.535 / 0.655 | 4.979 / 5.337 | 4.882–5.117 | – | – |
+| Sponza | `legacy` | 0.485 / 0.587 | 4.425 / 4.793 | 4.387–4.555 | – | – |
+| Sponza | `gpu` | 0.190 / 0.290 | 3.846 / 4.260 | 3.829–3.875 | 0.013 + 0.006 | – |
+| Sponza | `hiz` | 0.201 / 0.333 | 3.899 / 4.207 | 3.891–3.908 | 0.013 + 0.006 | 0.011 + 0.005 |
+| Sponza | `predict` | 0.238 / 0.362 | 4.169 / 4.731 | 4.136–4.686 | 0.015 + 0.006 | 0.011 + 0.005 |
+| Bistro | `reference` | 1.781 / 1.972 | 3.333 / 6.300 | 3.229–3.418 | – | – |
+| Bistro | `legacy` | 1.653 / 1.881 | 2.764 / 5.122 | 2.703–4.771 | – | – |
+| Bistro | `gpu` | 0.360 / 0.566 | 2.313 / 4.006 | 2.205–2.423 | 0.039 + 0.012 | – |
+| Bistro | `hiz` | 0.365 / 0.509 | 2.342 / 3.879 | 2.255–3.751 | 0.039 + 0.012 | 0.034 + 0.006 |
+| Bistro | `predict` | 0.511 / 0.686 | 2.598 / 4.160 | 2.359–2.606 | 0.041 + 0.012 | 0.036 + 0.006 |
+
+The next table uses the final measured frame. Counts agreed across all three runs. Calls count Vulkan API invocations. Draws count nonempty indexed commands, and triangles include instance multiplicity before clipping. Shadow totals sum three independent tiles. A camera call can submit several visible commands or none.
+
+| Scene | Mode | Camera calls / draws | Color triangles | Prepass draws / triangles | Shadow calls / draws | Shadow triangles |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Sponza | `reference` | 405 / 405 | 3,747,018 | 401 / 3,738,878 | 1,203 / 1,203 | 11,216,634 |
+| Sponza | `legacy` | 405 / 405 | 3,747,018 | 401 / 3,738,878 | 789 / 789 | 8,463,532 |
+| Sponza | `gpu` | 26 / 252 | 2,406,681 | 248 / 2,398,541 | 33 / 789 | 8,463,532 |
+| Sponza | `hiz` | 26 / 205 | 2,277,522 | 248 / 2,398,541 | 33 / 789 | 8,463,532 |
+| Sponza | `predict` | 26 / 205 | 2,277,522 | 202 / 2,269,384 | 33 / 789 | 8,463,532 |
+| Bistro | `reference` | 1,591 / 1,591 | 2,829,226 | 1,591 / 2,829,226 | 4,773 / 4,773 | 8,487,678 |
+| Bistro | `legacy` | 1,591 / 1,591 | 2,829,226 | 1,591 / 2,829,226 | 2,956 / 2,956 | 5,032,477 |
+| Bistro | `gpu` | 33 / 945 | 1,627,687 | 945 / 1,627,687 | 90 / 2,956 | 5,032,477 |
+| Bistro | `hiz` | 33 / 437 | 1,000,222 | 945 / 1,627,687 | 90 / 2,956 | 5,032,477 |
+| Bistro | `predict` | 158 / 437 | 1,000,222 | 442 / 1,000,680 | 90 / 2,956 | 5,032,477 |
+
+The GPU and CPU shadow tests selected the same ordinary casters. Sponza used 11 geometry pages and 28 distinct material records. Bistro used 12 pages and 132 records. In the fused temporal pass, opaque and masked surfaces share a pipeline. A separate prepass distinguishes masked runs, which increases the number of calls for Bistro in prediction mode.
+
+GPU frustum selection reduced median CPU submission by 61% on Sponza and 78% on Bistro relative to `legacy`. Median GPU time fell 13% and 16% respectively. The Bistro timings varied substantially, especially for `legacy`. The current-depth retest removed another 508 Bistro color draws, but the second cull and packing passes cost time. The simple GPU mode had the lowest median of the three GPU modes on both fixed views. Automatic selection uses that mode on dense scenes and keeps the other depth modes opt-in.
+
+### Image comparisons
+
+For each scene and GPU mode, compare four camera pairs at 1280×720 with temporal AA and validation enabled. The 14,745,600 channels per comparison include alpha. Both `gpu` and `hiz` agreed exactly with the unculled reference on Sponza and Bistro. In `predict`, five Sponza channels differed by at most 0.0000611. Eighteen Bistro channels differed by at most 0.0001221. No value exceeded 0.001. A separate test moves an occluder away and checks that the uncovered mesh contributes immediately, even with two frames in flight. See [geometry regression tests](../tests/geometry_rendering.cpp).
+
+Two additional comparisons matched exactly, covering individual material bindings and the depth pyramid at odd resolution with clustered lighting.
+
+```powershell
+.\build\win\render_bench.exe bistro --geometry gpu --no-indexed-textures --aa temporal --compare-geometry --size 640x360
+.\build\win\render_bench.exe interior --geometry hiz --lights 96 --aa temporal --compare-geometry --size 641x361
+```
+
+### Animated casters
+
+Use the offline replay to measure skinned instances, including off-camera shadows. Enable `--cascades` for three tiles. The default replay uses one tile. Replace `gpu` with each mode for the comparison.
+
+```powershell
+.\build\win\battlefield.exe --players 8192 --ticks 240 --seed 2026 --time 2 --fps 120 --scene dusk --camera breach --mode occlusion --profile-graph --frames 120 --warmup 24 --frames-in-flight 2 --aa temporal --no-validation --cascades --geometry gpu
+```
+
+One 800×450 run per mode on the same machine, 24 warmup and 120 measured frames. Each count is a per-frame median. The culling column sums GPU visibility and command generation within each frame before taking the median. It excludes depth reduction. Shadow objects include repeated selections across tiles.
+
+| Mode | CPU p50 / p95 ms | GPU p50 / p95 ms | Culling ms | Camera calls / draws | Color triangles | Shadow calls / draws | Shadow objects | Shadow triangles |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `reference` | 0.4995 / 0.5802 | 2.423 / 2.608 | 0.000 | 37 / 37 | 2,440,605 | 93 / 93 | 24,651 | 2,070,018 |
+| `legacy` | 0.4104 / 0.5630 | 1.830 / 1.994 | 0.160 | 37 / 37 | 970,277 | 93 / 93 | 24,651 | 2,070,018 |
+| `gpu` | 0.4153 / 0.5218 | 1.722 / 1.897 | 0.052 | 15 / 37 | 970,277 | 27 / 93 | 21,170 | 1,793,069 |
+| `hiz` | 0.5186 / 0.6464 | 2.007 / 2.263 | 0.081 | 15 / 37 | 970,277 | 27 / 93 | 21,170 | 1,793,069 |
+| `predict` | 0.4470 / 0.5420 | 1.720 / 1.970 | 0.082 | 15 / 37 | 970,277 | 27 / 93 | 21,170 | 1,793,069 |
+| `auto` | 0.5505 / 0.6403 | 1.905 / 2.142 | 0.052 | 15 / 37 | 970,277 | 27 / 93 | 21,170 | 1,793,069 |
+
+The old instance path already rejected off-screen actors and actors hidden by the supplied walls. The new path also reduced shadow triangles by 13.4%. Camera and shadow calls dropped from 37 and 93 to 15 and 27 with the same number of nonempty commands. CPU submission was similar in `legacy` and `gpu`. The custom dusk surface bypasses depth rejection. Automatic selection produced the same counts as `gpu`. Timing variation between these two runs illustrates the limits of a single replay.
+
+All three GPU modes matched the CPU visible actor count on 114 of 120 frames and retained one extra actor on the other six. The detailed LOD count was one higher in one frame. The GPU uses a conservative boundary margin. None of the 120 counts fell below the CPU count. Totals alone cannot verify individual actors. At 2.00, 2.45 and 2.95 seconds the PNGs matched the unculled reference byte for byte in all three GPU modes. For captures use the replay command above with a fresh `--capture FILE.png`, omitting `--profile-graph --frames 120 --warmup 24 --no-validation`. Adjust `--time` and `--geometry` for each image.
+
+### Zoom and limits
+
+```powershell
+.\build\win\globe.exe --zoom-bench --profile-graph --aa temporal --no-validation --geometry auto
+```
+
+Two runs each of `legacy`, `gpu` and `auto` reached 5.47 m with 510 measured intervals per run. None reported a stalled descent or a frame over 33 ms. Five runs had a p95 between 13.94 and 14.08 ms. One automatic run had a p95 of 24.31 ms and a worst interval of 26.09 ms. Its repeat had a p95 of 14.07 ms. Earlier intermittent stalls during streaming and frame slot reuse remain open. These automated runs do not cover manual wheel input, other GPUs or other operating systems.
 
 ## Temporal rendering measurements
 

@@ -1,0 +1,76 @@
+#version 450
+// One workgroup per compatible run. A 128-bit ballot permits stable
+// compaction without requiring vendor-specific subgroup widths.
+layout(local_size_x=128) in;
+layout(std430,set=0,binding=0) readonly buffer Table { uvec4 data[]; };
+layout(std430,set=0,binding=1) readonly buffer Visibility { uint masks[]; };
+layout(std430,set=0,binding=2) writeonly buffer Selection { uvec2 selected[]; };
+layout(std430,set=0,binding=3) writeonly buffer Indirect { uint args[]; };
+layout(push_constant) uniform Dispatch {
+    uint taskBase, taskCount, capacity, reverseTasks;
+};
+shared uint voted[4];
+
+uvec2 compact(uint lane, bool keep) {
+    barrier();
+    if(lane<4u) voted[lane]=0u;
+    barrier();
+    uint word=lane>>5u, bit=1u<<(lane&31u);
+    if(keep) atomicOr(voted[word],bit);
+    barrier();
+    uint rank=0u, total=0u;
+    for(uint i=0u;i<4u;++i) {
+        uint value=voted[i];
+        rank+=bitCount(i<word ? value : (i==word ? value&(bit-1u) : 0u));
+        total+=bitCount(value);
+    }
+    return uvec2(rank,total);
+}
+
+void emitDraw(uint dest, uint row, uint count, uint first) {
+    uvec4 mesh=data[data[row+4u].x];
+    uint base=taskCount+dest*5u;
+    args[base]=mesh.x;
+    args[base+1u]=count;
+    args[base+2u]=mesh.y;
+    args[base+3u]=mesh.z;
+    args[base+4u]=first;
+}
+
+void main() {
+    uint group=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
+    if(group>=taskCount) return;
+    uvec4 task=data[taskBase+group];
+    uint lane=gl_LocalInvocationID.x;
+    if(task.w==0u) {
+        // Ordinary draws each have their own transform and geometry.
+        uvec4 ref=data[task.x+min(lane,task.y-1u)];
+        bool keep=lane<task.y && (masks[ref.z]&ref.w)!=0u;
+        uvec2 result=compact(lane,keep);
+        if(lane==0u) args[group]=result.y;
+        if(!keep) return;
+        selected[ref.y]=uvec2(ref.x,0);
+        emitDraw(task.z+result.x,ref.x,1u,ref.y);
+        if(group<reverseTasks) emitDraw(capacity+task.z+result.y-1u-result.x,ref.x,1u,ref.y);
+    } else {
+        // Instance IDs stay in submission order even across workgroup-sized
+        // chunks. Poses and previous-frame records use the original index.
+        uvec4 ref=data[task.x];
+        uvec2 range=data[ref.x+5u].xy;
+        uint count=0u;
+        for(uint base=0u;base<range.y;base+=128u) {
+            uint slot=range.x+min(base+lane,range.y-1u);
+            uint index=data[task.w+(slot>>2u)][slot&3u];
+            bool keep=base+lane<range.y && (masks[ref.z+index]&ref.w)!=0u;
+            uvec2 result=compact(lane,keep);
+            if(keep) selected[ref.y+count+result.x]=uvec2(ref.x,index);
+            count+=result.y;
+        }
+        if(lane==0u) {
+            args[group]=uint(count!=0u);
+            if(count==0u) return;
+            emitDraw(task.z,ref.x,count,ref.y);
+            if(group<reverseTasks) emitDraw(capacity+task.z,ref.x,count,ref.y);
+        }
+    }
+}

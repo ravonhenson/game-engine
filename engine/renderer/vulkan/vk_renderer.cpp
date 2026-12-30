@@ -38,6 +38,7 @@ VulkanState::~VulkanState() {
     target.clear(device);
     for (auto& slot : frames)
         slot.instances.clear(device);
+    geometryPipelines.clear(device);
     clusterPipelines.clear(device);
     culling.clear(device);
     resources.clear();
@@ -45,7 +46,7 @@ VulkanState::~VulkanState() {
 }
 
 VkResult VulkanState::init(platform::Window* window, bool scene, const assets::Panorama* panorama,
-                           bool validation, uint32_t frameCount) {
+                           bool validation, uint32_t frameCount, bool indexedTextures) {
     if (!frameCount || frameCount > frames.size()) return VK_ERROR_INITIALIZATION_FAILED;
     stats.frames_in_flight = frameCount;
     scene_                 = scene;
@@ -53,12 +54,18 @@ VkResult VulkanState::init(platform::Window* window, bool scene, const assets::P
     for (uint32_t i = 0; i < frameCount; ++i)
         VK_TRY(context.allocate(frames[i].commands));
     if (scene) {
-        resources.physical = context.physicalDevice;
-        resources.device   = context.device;
-        resources.queue    = context.queue;
-        VK_TRY(resources.init(frames.front().commands.upload, frameCount, panorama));
+        stats.indexed_textures = stats.indexed_textures && indexedTextures;
+        resources.physical     = context.physicalDevice;
+        resources.device       = context.device;
+        resources.queue        = context.queue;
+        VK_TRY(resources.init(frames.front().commands.upload, frameCount, panorama,
+                              stats.indexed_textures));
         VK_TRY(culling.init(context.device));
         VK_TRY(clusterPipelines.init(context.device, frameCount));
+        if (stats.gpu_geometry) {
+            VK_TRY(geometryPipelines.init(context.device, frameCount, culling));
+            stats.pipelines_created += 2;
+        }
         for (uint32_t i = 0; i < frameCount; ++i) {
             VK_TRY(resources.initFrame(frames[i].data));
             VK_TRY(frames[i].instances.init(resources, culling));
@@ -98,6 +105,7 @@ bool VulkanState::releaseAssets() {
         slot.data.targets = {};
         slot.data.resetStaging();
         slot.clusters.release();
+        slot.geometry.release();
     }
     return true;
 }
@@ -112,7 +120,8 @@ VkResult VulkanState::drainProfiles(std::vector<engine::profile::Frame>& complet
         auto& slot = frames[index];
         engine::profile::Frame result;
         VK_TRY(context.wait(slot.commands.submission));
-        VK_TRY(profiler.collect(context.device, index, slot.instances, slot.clusters, result));
+        VK_TRY(profiler.collect(context.device, index, slot.instances, slot.clusters, slot.geometry,
+                                result));
         completed.push_back(result);
     }
     return VK_SUCCESS;
@@ -169,15 +178,41 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
         VK_TRY(resources.makeReadback(
             readback, VkDeviceSize(target.extent.width) * target.extent.height * 4));
     }
+    const bool driven =
+        scene_ && gpu::GeometryFrame::requested(lighting, draws, population, stats.gpu_geometry);
+    const bool needDepth = driven && (lighting.geometry == engine::GeometryMode::hiz ||
+                                      lighting.geometry == engine::GeometryMode::predict);
+    std::vector<engine::Draw> selected;
+    auto prepareHistory = [&](bool useGpu) {
+        if (!useGpu &&
+            std::ranges::any_of(draws, [](const auto& d) { return d.lod.has_value(); })) {
+            selected.assign(draws.begin(), draws.end());
+            for (auto& draw : selected) {
+                if (!draw.lod) continue;
+                const auto center =
+                    engine::affine::point(draw.matrix(), resources.mesh(draw.mesh).center);
+                const auto delta = center + camera.position * -1.f;
+                if (engine::dot(delta, delta) >= draw.lod->distance * draw.lod->distance) {
+                    draw.mesh                      = draw.lod->mesh;
+                    draw.motion.previous_positions = {};
+                }
+                draw.lod.reset();
+            }
+            draws = selected;
+        }
+
+        return motion.prepare(resources, camera, lighting, target.extent, renderSize, draws,
+                              population, graph.temporalPrevious(lighting.effect));
+    };
     if (scene_) {
         // Assemble CPU history while the GPU may still own the next writable slot.
         engine::profile::Scope timer(timing, frame.instances_ms);
-        VK_TRY(motion.prepare(resources, camera, lighting, target.extent, renderSize, draws,
-                              population, graph.temporalPrevious(lighting.effect)));
+
+        VK_TRY(prepareHistory(driven));
     }
     // Slot selection follows successful submissions, independent of swapchain image order.
-    const uint32_t slot                         = nextSlot();
-    auto& [commands, data, instances, clusters] = frames[slot];
+    const uint32_t slot                                   = nextSlot();
+    auto& [commands, data, instances, clusters, geometry] = frames[slot];
     {
         engine::profile::Scope timer(timing, frame.fence_ms);
         VK_TRY(context.wait(commands.submission));
@@ -201,38 +236,65 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
         VK_TRY(vkGetSemaphoreCounterValue(device, context.completed, &completed));
         frame.outstanding_at_prepare = static_cast<uint32_t>(stats.submitted - completed);
         engine::profile::Scope timer(true, frame.instances_ms);
-        VK_TRY(profiler.collect(device, slot, instances, clusters, frame));
+        VK_TRY(profiler.collect(device, slot, instances, clusters, geometry, frame));
     }
-    if (scene_) {
-        const float aspect = float(target.extent.width) / target.extent.height;
-        engine::profile::Scope timer(timing, frame.instances_ms);
-        const float guard = taa ? 1.f + 1.f / std::min(renderSize.width, renderSize.height) : 1.f;
-        VK_TRY(instances.prepare(resources, population, camera, aspect, lighting.shadow_passes(),
-                                 guard));
-        if (taa) VK_TRY(instances.prepareMotion(resources, motion.words));
-    }
+    geometry.reset(timing && scene_, draws.size(), population.instances.size());
     {
         engine::profile::Scope timer(timing, frame.record_ms);
-        const bool history = scene_ && pipelines.effects[lighting.effect.slot].program.history;
         if (scene_) {
             auto standard = [&](const engine::Draw& draw) {
                 return draw.material.alpha.mode == engine::AlphaMode::blend ||
                        pipelines.standardCoverage(draw, lighting);
             };
-            const bool known = (!taa && lighting.points.empty() && lighting.spots.empty() &&
-                                lighting.light_mode == engine::LightMode::automatic) ||
-                               (pipelines.effects.size() == 1 &&
-                                pipelines.effects.front().program.surface.empty()) ||
-                               (std::ranges::all_of(draws, standard) &&
-                                (population.instances.empty() ||
-                                 std::ranges::all_of(population.models, [&](const auto& m) {
-                                     return standard(m.near_mesh) && standard(m.far_mesh);
-                                 })));
+            const bool known =
+                (!needDepth && !taa && lighting.points.empty() && lighting.spots.empty() &&
+                 lighting.light_mode == engine::LightMode::automatic) ||
+                (pipelines.effects.size() == 1 &&
+                 pipelines.effects.front().program.surface.empty()) ||
+                (std::ranges::all_of(draws, standard) &&
+                 (population.instances.empty() ||
+                  std::ranges::all_of(population.models, [&](const auto& m) {
+                      return standard(m.near_mesh) && standard(m.far_mesh);
+                  })));
             VK_TRY(clusters.prepare(resources, renderSize, camera, lighting, known,
-                                    profiler.timesPasses()));
+                                    profiler.timesPasses(), needDepth));
         }
+    }
+    if (scene_) {
+        const float aspect = float(target.extent.width) / target.extent.height;
+        engine::profile::Scope timer(timing, frame.instances_ms);
+        if (driven) {
+            VK_TRY(instances.prepareActors(resources, population));
+            const auto prepared = geometry.prepare(
+                resources, geometryPipelines, pipelines, slot, instances, population, draws,
+                lighting, camera, aspect, renderSize, motion.uniforms,
+                taa ? std::span<const gpu::MotionWord>(motion.words)
+                    : std::span<const gpu::MotionWord>{},
+                clusters, graph.prediction());
+            if (prepared == VK_ERROR_FEATURE_NOT_PRESENT &&
+                lighting.geometry == engine::GeometryMode::automatic) {
+                // A combined table can exceed maxStorageBufferRange even if
+                // the separate original streams still fit. Redo any ordinary
+                // LOD selection before preparing the direct motion records.
+                geometry.reset(timing, draws.size(), population.instances.size());
+                VK_TRY(prepareHistory(false));
+            } else
+                VK_TRY(prepared);
+        }
+        if (!geometry.enabled) {
+            const bool reference = lighting.geometry == engine::GeometryMode::reference;
+            VK_TRY(instances.prepare(resources, population, camera,
+                                     motion.uniforms.visibility(camera, aspect, taa),
+                                     lighting.shadow_passes(), reference));
+            if (taa) VK_TRY(instances.prepareMotion(resources, motion.words));
+        }
+    }
+    {
+        engine::profile::Scope timer(timing, frame.record_ms);
+        const bool history = scene_ && pipelines.effects[lighting.effect.slot].program.history;
         VK_TRY(graph.prepare(resources, data, instances, target, slot, imageIndex, readback, linear,
-                             diagnostics, clusters, motion.uniforms, lighting, scene_, history));
+                             diagnostics, clusters, geometry, motion.uniforms, lighting, scene_,
+                             history));
         VK_TRY(profiler.preparePasses(device, slot, graph.steps().size()));
         if (scene_) {
             const float aspect = float(target.extent.width) / target.extent.height;
@@ -254,13 +316,16 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
         engine::profile::Scope timer(timing, frame.record_ms);
         VK_TRY(beginCommands(commands.graphics));
         if (!resources.uploadsPending) profiler.begin(commands.graphics, slot);
-        gpu::Passes passes{
-            commands.graphics, target,   pipelines, resources, data,   instances, clusterPipelines,
-            clusters,          profiler, lighting,  camera,    scene_, overlay};
+        gpu::Passes passes{commands.graphics, target,   pipelines,        resources, data,
+                           instances,         geometry, clusterPipelines, clusters,  profiler,
+                           lighting,          camera,   scene_,           overlay};
         passes.record(graph, imageIndex, draws, readback.handle, linear.handle, diagnostics.handle);
         profiler.end(commands.graphics);
         VK_TRY(vkEndCommandBuffer(commands.graphics));
-        if (timing) instances.setDrawCount(passes.drawCount);
+        if (timing) {
+            instances.setDrawCount(passes.drawCount);
+            geometry.setDrawCount(passes.drawCount);
+        }
     }
     const uint64_t submission = stats.submitted + 1;
     {
@@ -273,7 +338,7 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
     stats.submitted       = submission;
     const auto priorBytes = resources.uploads.bytes;
     resources.submitted(submission);
-    graph.submitted(submission, slot);
+    graph.submitted(submission, slot, geometry.snapshot);
     if (scene_) motion.submitted(submission);
     profiler.submitted(submission, resources.uploads.bytes - priorBytes);
 

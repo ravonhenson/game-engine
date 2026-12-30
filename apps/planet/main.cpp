@@ -7,7 +7,7 @@
 #include <string_view>
 #include <vector>
 
-#include "../../tools/aa_options.h"
+#include "../../tools/render_options.h"
 #include "engine/landscape.h"
 #include "engine/planet_math.h"
 #include "engine/runtime.h"
@@ -309,7 +309,7 @@ struct Session {
     bool show_shelter, show_cave;
     Viewpoint start_view;
     ZoomBenchmark* benchmark;
-    render_tools::AntiAliasing aa;
+    render_tools::RenderOptions aa;
     bool shore_start = false;
     Overlay overlay{app};
     Panel panel{};
@@ -613,7 +613,7 @@ int main(int argc, char** argv) try {
     const char* capture = nullptr;
     std::optional<ZoomBenchmark> benchmark;
     RendererOptions renderer;
-    render_tools::AntiAliasing aa;
+    render_tools::RenderOptions aa;
     bool gpuTiming = false, graphTiming = false;
     int seed       = 37;
     Viewpoint view = Viewpoint::normal;
@@ -656,7 +656,8 @@ int main(int argc, char** argv) try {
                 "[--shelter | "
                 "--cave | --coast | "
                 "--hills] "
-                "[--aa off|spatial|temporal] [--taa-view color|motion|rejection|weight] [--scale "
+                "[--geometry auto|legacy|reference|gpu|hiz|predict] [--aa off|spatial|temporal] "
+                "[--taa-view color|motion|rejection|weight] [--scale "
                 "0.5..1] [--preview path.png]");
     }
     aa.select(!benchmark && !capture);

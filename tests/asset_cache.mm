@@ -163,7 +163,14 @@ bool rollback(Draw foreign) {
         CHECK(app.load_model(FIXTURE_DIR "/late-texture.gltf").empty());
         CHECK(app.asset_error().find("primitive 1") != std::string::npos &&
               app.asset_error().find("texture budget") != std::string::npos);
-        CHECK(app.stats().device_memory.count > start.device_memory.count);
+        // The failed primitive fits the existing page. It must have
+        // reserved a range and returned it during rollback.
+        const auto after = app.stats();
+        CHECK(after.meshes.reservations >= start.meshes.reservations + attempt + 1);
+        CHECK(after.meshes.live == start.meshes.live && after.meshes.bytes == start.meshes.bytes &&
+              after.meshes.pages == start.meshes.pages &&
+              after.meshes.capacity == start.meshes.capacity);
+        CHECK(after.device_memory.count == start.device_memory.count);
         CHECK(sameResidency(start, app.stats()));
     }
     CHECK(app.render({}, {&local, 1}));

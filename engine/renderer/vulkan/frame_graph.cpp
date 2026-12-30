@@ -155,8 +155,52 @@ FrameGraph::Program FrameGraph::compile(Key key, const Image& env) const {
         const auto target = resource(hdr, "Scene HDR", key.history ? history : transient, color,
                                      key.recycled ? sample : undefined);
         std::vector<Use> inputs{{frame, uniformRead}};
-        ResourceId drawArgs = ResourceId::invalid;
-        if (key.instances) {
+        ResourceId drawArgs = ResourceId::invalid, lateArgs = ResourceId::invalid;
+        ResourceId objectsId = ResourceId::invalid;
+        std::vector<Use> visibility;
+        std::vector<Use> colorGeometry;
+        auto build = [&](bool second, ResourceId hierarchy = ResourceId::invalid) {
+            const auto votes = input(second ? lateMasks : masks,
+                                     second ? "Current visibility" : "Visibility masks", undefined);
+            const auto idsOut = input(second ? lateSelected : selected,
+                                      second ? "Visible objects" : "Selected objects", undefined);
+            auto& commands = second ? lateArgs : drawArgs;
+            commands       = input(second ? lateDrawBuffer : drawBuffer,
+                             second ? "Visible commands" : "Draw commands", undefined);
+            auto cull = visibility;
+            cull.push_back({votes, computeWrite});
+            if (second)
+                cull.push_back({hierarchy, computeRead});
+            else if (key.priorDepth)
+                cull.push_back(
+                    {input(previousDepth, "Previous depth pyramid", transferWrite), computeRead});
+            pass(second ? Operation::occlusion : Operation::visibility,
+                 second ? "Geometry occlusion" : "Geometry visibility", std::move(cull));
+            pass(second ? Operation::compactDraws : Operation::buildDraws,
+                 second ? "Build visible draws" : "Build indirect draws",
+                 {{objectsId, computeRead},
+                  {votes, computeRead},
+                  {idsOut, computeWrite},
+                  {commands, computeWrite}});
+            auto& dest = second ? colorGeometry : inputs;
+            dest.push_back({idsOut, vertexRead});
+            dest.push_back({commands, indirectRead});
+        };
+        if (key.driven) {
+            objectsId         = input(objects, "Geometry and materials", computeRead);
+            const auto params = input(visibilityParams, "Visibility parameters", uniformRead);
+            inputs.push_back({objectsId, vertexRead});
+            visibility = {{objectsId, computeRead}, {params, uniformRead}};
+            if (key.instances) {
+                const auto items = input(population, "Instances", computeRead);
+                inputs.push_back({items, vertexRead});
+                visibility.push_back({items, computeRead});
+                if (key.poses)
+                    inputs.push_back({input(poses, "Joint palette", vertexRead), vertexRead});
+            }
+            if (key.occlusion) colorGeometry = inputs;
+            build(false);
+        } else if (key.instances) {
             const auto items = input(population, "Instances", vertexRead);
             const auto visible =
                 input(ids, "Instance indices", key.compute ? undefined : vertexRead);
@@ -181,7 +225,7 @@ FrameGraph::Program FrameGraph::compile(Key key, const Image& env) const {
         casters.push_back({atlas, depthWrite});
         pass(Operation::shadows, "Shadows", std::move(casters));
         auto motionInputs = key.taa ? inputs : std::vector<Use>{};
-        if (key.instances)
+        if (key.instances && !key.driven)
             inputs.push_back({input(identities, "Model IDs", vertexRead), vertexRead});
         if (key.indirect) inputs.push_back({drawArgs, indirectRead});
         ResourceId vectors = ResourceId::invalid, surfaces = ResourceId::invalid,
@@ -192,8 +236,9 @@ FrameGraph::Program FrameGraph::compile(Key key, const Image& env) const {
             surfaces = resource(tags, "Surface correspondence", transient,
                                 {Format::metadata, key.width, key.height});
             if (key.indirect) motionInputs.push_back({drawArgs, indirectRead});
-            motionInputs.push_back(
-                {input(motionData, "Previous transforms and poses", vertexRead), vertexRead});
+            if (!key.driven)
+                motionInputs.push_back(
+                    {input(motionData, "Previous transforms and poses", vertexRead), vertexRead});
             if (key.transparency) blended = motionInputs;
             motionInputs.push_back({z, key.reuseDepth ? depthWrite : depthRead});
             motionInputs.push_back({vectors, colorWrite});
@@ -203,7 +248,7 @@ FrameGraph::Program FrameGraph::compile(Key key, const Image& env) const {
         if (key.taa && key.reuseDepth) {
             // Standard opaque and masked coverage needs only one geometry submission.
             pass(Operation::motion, "Depth and motion", std::move(motionInputs));
-        } else if (key.clustered || key.reuseDepth) {
+        } else if (key.clustered || key.occlusion || key.reuseDepth) {
             // Custom fragments may discard or replace depth. In a mixed frame
             // only standard coverage contributes to Hi-Z. The final pass can
             // then clear and reuse the same physical image for its own depth.
@@ -216,10 +261,40 @@ FrameGraph::Program FrameGraph::compile(Key key, const Image& env) const {
         }
         const auto table =
             key.lights ? input(lightTable, "Local lights", fragmentRead) : ResourceId::invalid;
-        if (key.clustered) {
-            const auto hz    = input(pyramid, "Depth pyramid", undefined);
-            const auto lists = input(clusterLists, "Cluster lists", undefined);
+        auto hz = ResourceId::invalid;
+        if (key.clustered || key.occlusion) {
+            hz = input(pyramid, "Depth pyramid", undefined);
             pass(Operation::pyramid, "Depth pyramid", {{pre, depthRead}, {hz, computeWrite}});
+        }
+        if (key.occlusion) {
+            // Always retest the full input, including items omitted by the prediction.
+            build(true, hz);
+            inputs = std::move(colorGeometry);
+            if (key.transparency) blended = inputs;
+            if (key.taa && !key.reuseDepth) {
+                motionInputs = inputs;
+                motionInputs.insert(
+                    motionInputs.end(),
+                    {{z, depthRead}, {vectors, colorWrite}, {surfaces, colorWrite}});
+            }
+            if (key.predict) {
+                // Two logical versions of one persistent buffer. The pyramid
+                // depends on the early read, so this copy may safely overwrite it.
+                const auto save = input(currentDepth, "Next depth pyramid",
+                                        key.priorDepth ? computeRead : undefined);
+                pass(Operation::saveDepth, "Save depth pyramid",
+                     {{hz, transferRead}, {save, transferWrite}}, true);
+            }
+        }
+        if (key.geometryStats) {
+            const auto stats = input(geometryReadback, "Draw counts", undefined);
+            std::vector<Use> reads{{drawArgs, transferRead}, {stats, transferWrite}};
+            if (key.occlusion) reads.push_back({lateArgs, transferRead});
+            pass(Operation::geometryStats, "Geometry stats", std::move(reads));
+            finish.push_back({stats, hostRead});
+        }
+        if (key.clustered) {
+            const auto lists = input(clusterLists, "Cluster lists", undefined);
             std::vector<Use> assign{{frame, uniformRead}, {hz, computeRead}, {lists, computeWrite}};
             if (key.lights) assign.push_back({table, computeRead});
             pass(Operation::clusters, "Light assignment", std::move(assign));
@@ -349,8 +424,9 @@ void FrameGraph::clear() {
 VkResult FrameGraph::prepare(Resources& r, FrameResources& frame, const Instancing& instances,
                              const Swapchain& target, uint32_t slot, uint32_t image,
                              const Buffer& capture, const Buffer& linear, const Buffer& diagnostics,
-                             const ClusterFrame& clusters, const TemporalUniforms& temporal,
-                             const engine::Lighting& lighting, bool scene, bool history) {
+                             const ClusterFrame& clusters, const GeometryFrame& geometry,
+                             const TemporalUniforms& temporal, const engine::Lighting& lighting,
+                             bool scene, bool history) {
     const auto streams = instances.streams();
     auto& dest         = history_[destination_];
     const auto& prior  = history_[destination_ ^ 1];
@@ -366,15 +442,20 @@ VkResult FrameGraph::prepare(Resources& r, FrameResources& frame, const Instanci
     jitterX_                 = temporal.jitter[0];
     jitterY_                 = temporal.jitter[1];
     currentEffect_           = lighting.effect;
-    key_                     = {.scene     = scene,
-                                .shadows   = scene && lighting.shadows,
-                                .aa        = scene && lighting.antialiasing,
-                                .capture   = capture.handle != VK_NULL_HANDLE,
-                                .instances = streams.items != nullptr,
-                                .indirect  = streams.commands != nullptr,
-                                .compute   = streams.volumes != nullptr,
-                                .poses     = streams.palette != nullptr,
-                                .history   = history,
+    key_                     = {.scene         = scene,
+                                .shadows       = scene && lighting.shadows,
+                                .aa            = scene && lighting.antialiasing,
+                                .capture       = capture.handle != VK_NULL_HANDLE,
+                                .instances     = geometry.actors || streams.items != nullptr,
+                                .indirect      = streams.commands != nullptr,
+                                .compute       = streams.volumes != nullptr,
+                                .poses         = geometry.skinned || streams.palette != nullptr,
+                                .driven        = geometry.enabled,
+                                .occlusion     = geometry.occlusion,
+                                .predict       = geometry.predicts(),
+                                .priorDepth    = geometry.usesHistory(),
+                                .geometryStats = geometry.enabled && geometry.measured,
+                                .history       = history,
                                 .previous =
                                     history && historySubmission_ && currentEffect_ == historyEffect_ && matches(prior),
                                 .recycled         = history && dest.written && matches(dest),
@@ -467,10 +548,21 @@ VkResult FrameGraph::prepare(Resources& r, FrameResources& frame, const Instanci
                 targets.previous = view = history_[destination_ ^ 1].image.get();
                 break;
             case Source::readback: stream = &capture; break;
-            case Source::population: stream = streams.items; break;
+            case Source::objects: stream = &geometry.table; break;
+            case Source::visibilityParams: stream = &geometry.params; break;
+            case Source::masks: stream = &geometry.early.visibility; break;
+            case Source::selected: stream = &geometry.early.selected; break;
+            case Source::drawBuffer: stream = &geometry.early.args; break;
+            case Source::lateMasks: stream = &geometry.late.visibility; break;
+            case Source::lateSelected: stream = &geometry.late.selected; break;
+            case Source::lateDrawBuffer: stream = &geometry.late.args; break;
+            case Source::previousDepth:
+            case Source::currentDepth: stream = geometry.snapshot.buffer.get(); break;
+            case Source::geometryReadback: stream = &geometry.readback; break;
+            case Source::population: stream = &instances.actors(); break;
             case Source::ids: stream = streams.ids; break;
             case Source::arguments: stream = streams.commands; break;
-            case Source::poses: stream = streams.palette; break;
+            case Source::poses: stream = &instances.palette(); break;
             case Source::bounds: stream = streams.volumes; break;
             case Source::identities: stream = streams.modelIds; break;
             case Source::confidence: targets.confidence = view; break;
@@ -542,7 +634,10 @@ void BarrierBatch::record(VkCommandBuffer cmd, std::span<const GraphBinding> bin
     vkCmdPipelineBarrier2(cmd, &info);
 }
 
-void FrameGraph::submitted(uint64_t submission, uint32_t slot) {
+void FrameGraph::submitted(uint64_t submission, uint32_t slot, const DepthHistory& snapshot) {
+    report_.previous_depth = snapshot.submission;
+    prediction_            = snapshot;
+    if (prediction_.buffer) prediction_.submission = submission;
     report_.frame_slot = slot;
     // Commit only once the queue accepts the frame. The two HDR images follow
     // submission order, independent of slot reuse, presentation and CPU waits.

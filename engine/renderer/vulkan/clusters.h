@@ -23,9 +23,12 @@ public:
     Buffer lights, hierarchy, lists, counts;
     ClusterUniforms uniforms{};
     bool reuseDepth{}, measured{};
+    bool hasPyramid() const { return pyramidBytes_ != 0; }
+    VkDeviceSize pyramidBytes() const { return pyramidBytes_; }
     bool active() const { return uniforms.grid[2] != 0; }
     VkResult prepare(Resources& resources, VkExtent2D size, const engine::Camera& camera,
-                     const engine::Lighting& lighting, bool standardCoverage, bool profile);
+                     const engine::Lighting& lighting, bool standardCoverage, bool profile,
+                     bool needDepth = false);
     void bind(const Resources& resources, const FrameResources& frame,
               const ClusterPipelines& pipelines, uint32_t slot);
     void reduce(VkCommandBuffer cmd, const ClusterPipelines& pipelines) const;
@@ -35,6 +38,7 @@ public:
     void release();
 
 private:
+    VkDeviceSize pyramidBytes_{};
     struct Level {
         uint32_t width, height, source, destination;
     };

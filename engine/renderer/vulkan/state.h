@@ -22,11 +22,13 @@ struct VulkanState {
     gpu::MotionHistory motion;
     gpu::Instancing::Pipeline culling;
     gpu::ClusterPipelines clusterPipelines;
+    gpu::GeometryPipelines geometryPipelines;
     struct FrameSlot {
         gpu::FrameCommands commands;
         gpu::FrameResources data;
         gpu::Instancing instances;
         gpu::ClusterFrame clusters;
+        gpu::GeometryFrame geometry;
     };
     std::array<FrameSlot, gpu::maxFramesInFlight> frames;
     gpu::AssetCache assets;
@@ -34,7 +36,7 @@ struct VulkanState {
 
     ~VulkanState();
     VkResult init(platform::Window* window, bool scene, const assets::Panorama* panorama = nullptr,
-                  bool validation = true, uint32_t frameCount = 2);
+                  bool validation = true, uint32_t frameCount = 2, bool indexedTextures = true);
     VkResult drainProfiles(std::vector<engine::profile::Frame>& completed);
     bool releaseAssets();
     VkResult drawFrame(const engine::Camera& camera = {}, std::span<const engine::Draw> draws = {},

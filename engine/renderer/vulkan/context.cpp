@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "vulkan/check.h"
+#include "vulkan/resources.h"
 
 namespace gpu {
 namespace {
@@ -32,7 +33,7 @@ VkResult Context::init(platform::Window* owner, bool scene, engine::profile::Ren
     surface = platform::create_surface(window, instance);
     if (!surface) return VK_ERROR_SURFACE_LOST_KHR;
     VK_TRY(pickPhysicalDevice(scene, stats));
-    VK_TRY(createLogicalDevice());
+    VK_TRY(createLogicalDevice(stats));
     const VkSemaphoreTypeCreateInfo type{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
                                          .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
     const VkSemaphoreCreateInfo semaphore{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
@@ -166,7 +167,7 @@ VkResult Context::pickPhysicalDevice(bool scene, engine::profile::RendererStats&
     }
     return VK_ERROR_INITIALIZATION_FAILED;
 }
-VkResult Context::createLogicalDevice() {
+VkResult Context::createLogicalDevice(engine::profile::RendererStats& stats) {
     std::vector<const char*> extensions = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
 
     // MoltenVK isn't 100% conformant (Metal lacks a few features). It advertises this
@@ -180,9 +181,32 @@ VkResult Context::createLogicalDevice() {
         extensions.push_back(kPortabilitySubset.data());
     }
 
-    VkPhysicalDeviceTimelineSemaphoreFeatures timeline{
-        .sType             = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
-        .timelineSemaphore = VK_TRUE};
+    VkPhysicalDeviceVulkan12Features supported{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceFeatures2 features{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                                       .pNext = &supported};
+    vkGetPhysicalDeviceFeatures2(physicalDevice, &features);
+    const auto& availableFeatures = features.features;
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(physicalDevice, &properties);
+    stats.gpu_geometry =
+        availableFeatures.multiDrawIndirect && availableFeatures.drawIndirectFirstInstance &&
+        supported.drawIndirectCount && properties.limits.maxDrawIndirectCount >= 128;
+    const auto& limits = properties.limits;
+    // The frame and ordinary texture sets remain in the shared pipeline
+    // layout. Reserve space for their samplers, uniform and storage bindings.
+    constexpr auto maps = texturePageDescriptors + 11u + assets::map_count;
+    stats.indexed_textures =
+        stats.gpu_geometry && supported.shaderSampledImageArrayNonUniformIndexing &&
+        limits.maxPerStageDescriptorSamplers >= maps &&
+        limits.maxPerStageDescriptorSampledImages >= maps &&
+        limits.maxDescriptorSetSamplers >= maps && limits.maxDescriptorSetSampledImages >= maps &&
+        limits.maxPerStageResources >= maps + 3 && limits.maxBoundDescriptorSets >= 4;
+    VkPhysicalDeviceVulkan12Features timeline{
+        .sType             = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+        .drawIndirectCount = stats.gpu_geometry,
+        .shaderSampledImageArrayNonUniformIndexing = stats.indexed_textures,
+        .timelineSemaphore                         = VK_TRUE};
     VkPhysicalDeviceVulkan13Features features13{
         .sType            = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
         .pNext            = &timeline,
@@ -191,11 +215,12 @@ VkResult Context::createLogicalDevice() {
     };
 
     // BC uploads are optional. Unsupported devices receive decoded mip levels.
-    VkPhysicalDeviceFeatures availableFeatures{}, enabled{};
-    vkGetPhysicalDeviceFeatures(physicalDevice, &availableFeatures);
-    enabled.textureCompressionBC = availableFeatures.textureCompressionBC;
-    enabled.samplerAnisotropy    = availableFeatures.samplerAnisotropy;
-    const float priority         = 1.0f;
+    VkPhysicalDeviceFeatures enabled{};
+    enabled.multiDrawIndirect         = stats.gpu_geometry;
+    enabled.drawIndirectFirstInstance = stats.gpu_geometry;
+    enabled.textureCompressionBC      = availableFeatures.textureCompressionBC;
+    enabled.samplerAnisotropy         = availableFeatures.samplerAnisotropy;
+    const float priority              = 1.0f;
     const VkDeviceQueueCreateInfo queueInfo{
         .sType            = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
         .queueFamilyIndex = queueFamily,

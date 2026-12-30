@@ -13,9 +13,10 @@
 #include <string_view>
 #include <vector>
 
-#include "aa_options.h"
+#include "bench_geometry.h"
 #include "bench_lights.h"
 #include "engine/engine.h"
+#include "render_options.h"
 
 namespace {
 using namespace engine;
@@ -35,25 +36,27 @@ int positive(std::string_view s) {
 struct Options {
     std::string scene, preview;
     fs::path study;
-    render_tools::AntiAliasing aa;
+    render_tools::RenderOptions aa;
     int width = 1280, height = 720;
     size_t view    = 0;
     bool benchmark = false, shadows = true, studio = false;
     bool profileShadows = false, profileGraph = false, cullShadows = true;
-    unsigned lights    = 0;
-    LightMode mode     = LightMode::automatic;
-    bool compareLights = false, animate = false, overlap = false;
+    unsigned lights      = 0;
+    LightMode mode       = LightMode::automatic;
+    bool compareGeometry = false, compareLights = false, animate = false, overlap = false;
     RendererOptions renderer;
     Options(int argc, char** argv) {
         const auto usage =
             "Usage: render_bench "
             "sponza|bistro|interior|helmet|boombox|spheres|normals|mirror|uv|FILE [--view 1] "
             "[--size 1280x720] [--benchmark] [--profile-shadows|--profile-graph] [--preview "
-            "NEW.png] [--aa off|spatial|temporal] [--no-aa] [--scale 0.5..1] "
+            "NEW.png] [--geometry auto|legacy|reference|gpu|hiz|predict] [--aa "
+            "off|spatial|temporal] [--no-aa] [--scale 0.5..1] "
             "[--taa-view color|motion|rejection|weight] [--motion-study NEW_DIR] "
-            "[--no-shadows] [--no-shadow-culling] [--no-validation] [--frames-in-flight 1|2] "
+            "[--no-indexed-textures] [--no-shadows] [--no-shadow-culling] [--no-validation] "
+            "[--frames-in-flight 1|2] "
             "[--studio] [--lights N] [--light-mode auto|clustered|all|single] [--animate-lights] "
-            "[--overlap] [--compare-lights]";
+            "[--overlap] [--compare-lights] [--compare-geometry]";
         if (argc < 2) throw std::invalid_argument(usage);
         scene = argv[1];
         for (int i = 2; i < argc; ++i) {
@@ -65,6 +68,8 @@ struct Options {
                 benchmark = profileShadows = true;
             else if (flag == "--profile-graph")
                 benchmark = profileGraph = true;
+            else if (flag == "--compare-geometry")
+                compareGeometry = true;
             else if (flag == "--compare-lights")
                 compareLights = true;
             else if (flag == "--animate-lights")
@@ -73,6 +78,8 @@ struct Options {
                 overlap = true;
             else if (flag == "--studio")
                 studio = true;
+            else if (flag == "--no-indexed-textures")
+                renderer.indexed_textures = false;
             else if (flag == "--no-validation")
                 renderer.validation = false;
             else if (flag == "--no-shadow-culling")
@@ -123,11 +130,16 @@ struct Options {
             } else
                 throw std::invalid_argument(usage);
         }
-        if (!study.empty() && (benchmark || !preview.empty() || compareLights || fs::exists(study)))
+        if (compareGeometry && (compareLights || aa.geometry == GeometryMode::reference))
+            throw std::invalid_argument("Use --compare-geometry with one candidate geometry mode");
+        if (mode == LightMode::single_pass && aa.geometry >= GeometryMode::hiz)
+            throw std::invalid_argument("Depth-pyramid geometry requires a depth prepass");
+        if (!study.empty() && (benchmark || !preview.empty() || compareGeometry || compareLights ||
+                               fs::exists(study)))
             throw std::invalid_argument(
                 "Choose a new --motion-study directory and run separately from timing, light "
                 "comparisons and previews");
-        aa.select(!benchmark && !compareLights && preview.empty());
+        aa.select(!benchmark && !compareGeometry && !compareLights && preview.empty());
         if ((animate || overlap) && !lights)
             throw std::invalid_argument("--animate-lights and --overlap require --lights N");
         if (profileGraph && profileShadows)
@@ -363,7 +375,9 @@ int main(int argc, char** argv) try {
         return 1;
     std::cout << "Vulkan validation "
               << (options.renderer.validation ? "requested" : "not requested")
-              << "   frames in flight " << app.stats().frames_in_flight
+              << "   frames in flight " << app.stats().frames_in_flight << "   geometry "
+              << options.aa.geometryName() << "   multi-draw " << app.stats().gpu_geometry
+              << "   indexed textures " << app.stats().indexed_textures
               << "   renderer before scene " << app.stats().device_memory.bytes << " bytes\n";
     const auto detail = options.profileGraph     ? profile::Detail::graph
                         : options.profileShadows ? profile::Detail::shadows
@@ -448,8 +462,8 @@ int main(int argc, char** argv) try {
         motionStudy(app, options, eye, draws, light, radius);
         return 0;
     }
-    const bool interactive =
-        !options.benchmark && !options.compareLights && options.preview.empty();
+    const bool interactive = !options.benchmark && !options.compareLights &&
+                             !options.compareGeometry && options.preview.empty();
     if (interactive)
         std::cout << "Right drag to look, WASD to move, Q/E down/up, Shift for speed, C for next "
                      "camera, R to reset, L for clustered or all lights, T for AA, V for temporal "
@@ -462,6 +476,8 @@ int main(int argc, char** argv) try {
     unsigned frame = 0;
     size_t rigView = info.views.size();
     std::vector<double> times, preparation, records, intervals, waits, acquires, latency, presents;
+    profile::GeometryStats geometryStats;
+    std::vector<double> submits, submission;
     ShadowSamples shadowSamples;
     GraphSamples graphSamples;
     bench::ClusterSamples clusterSamples;
@@ -478,6 +494,7 @@ int main(int argc, char** argv) try {
                       << *result.previous_upload_gpu_ms << "\n";
         if (completed <= warmup) return;
         times.push_back(*result.previous_gpu_ms);
+        if (result.previous_geometry) geometryStats = *result.previous_geometry;
         if (options.profileShadows) shadowSamples.add(result, light.shadow_passes());
         if (options.profileGraph) graphSamples.add(result);
         if (result.previous_clusters) clusterSamples.add(*result.previous_clusters);
@@ -519,6 +536,10 @@ int main(int argc, char** argv) try {
                        radius, options.lights, options.overlap, phase);
             rigView = view;
         }
+        if (options.compareGeometry && !options.benchmark && options.preview.empty()) {
+            bench::compareGeometry(app, eye, draws, light);
+            return 0;
+        }
         if (options.compareLights && !options.benchmark && options.preview.empty()) {
             bench::compare(app, eye, draws, light);
             return 0;
@@ -549,6 +570,7 @@ int main(int argc, char** argv) try {
         }
         if (capture) {
             std::cout << "Saved " << options.preview << "\n";
+            if (options.compareGeometry) bench::compareGeometry(app, eye, draws, light);
             if (options.compareLights) bench::compare(app, eye, draws, light);
         }
         if (options.benchmark) {
@@ -566,6 +588,9 @@ int main(int argc, char** argv) try {
                 overlapped += stats.frame.outstanding_at_prepare != 0;
                 preparation.push_back(stats.frame.instances_ms);
                 records.push_back(stats.frame.record_ms);
+                submits.push_back(stats.frame.submit_ms);
+                submission.push_back(stats.frame.instances_ms + stats.frame.record_ms +
+                                     stats.frame.submit_ms);
                 intervals.push_back(
                     std::chrono::duration<double, std::milli>(rendered - lastRendered).count());
                 waits.push_back(stats.frame.fence_ms);
@@ -583,11 +608,14 @@ int main(int argc, char** argv) try {
                     throw std::runtime_error("Incomplete benchmark");
                 if (options.profileShadows) shadowSamples.print();
                 if (options.profileGraph) graphSamples.print(app.inspect_graph());
+                bench::printGeometry(geometryStats);
                 clusterSamples.print(samples);
                 std::cout << "Prior submission pending at preparation " << overlapped << "/"
                           << samples << "\n";
                 report(preparation, "CPU preparation");
                 report(records, "CPU record");
+                report(submits, "Queue submit");
+                report(submission, "CPU preparation + record + submit");
                 report(times);
                 report(intervals, "Frame interval");
                 report(waits, "Slot wait");
@@ -601,6 +629,7 @@ int main(int argc, char** argv) try {
                                            [](double t) { return t > 33; })
                           << "\n";
                 if (options.preview.empty()) {
+                    if (options.compareGeometry) bench::compareGeometry(app, eye, draws, light);
                     if (options.compareLights) bench::compare(app, eye, draws, light);
                     return 0;
                 }

@@ -36,7 +36,8 @@ bool checkEffects() {
     if (!app.open(320, 240, "Application effects", programs)) return false;
     // Two surface pairs, two shadow paths, two resolves, antialiasing and culling.
     // Also two camera depth variants, a depth reduction, assignment and equal-depth color.
-    if (app.stats().pipelines_created != 21) return false;
+    const auto base = app.stats().indexed_textures ? 31u : app.stats().gpu_geometry ? 23u : 21u;
+    if (app.stats().pipelines_created != base) return false;
     Draw cube{app.load_mesh(ASSET_DIR "block.gltf"),
               {app.load_texture(ASSET_DIR "tile.png")},
               {0, 0, -3}};
@@ -56,13 +57,14 @@ bool checkEffects() {
     // replacement must keep that pipeline and all existing draw handles.
     cube.material.effect.reset();
     cube.material.parameters = {1, 0, 0};
-    if (!app.reload_surface(EFFECT_DIR "flat.frag.spv") || app.stats().pipelines_created != 23 ||
+    if (!app.reload_surface(EFFECT_DIR "flat.frag.spv") ||
+        app.stats().pipelines_created != base + 2 || !app.render({}, draws, {}, frame, capture) ||
+        !checkColors(2, 0))
+        return false;
+    if (app.reload_surface(EFFECT_DIR "missing.spv") || app.stats().pipelines_created != base + 2 ||
         !app.render({}, draws, {}, frame, capture) || !checkColors(2, 0))
         return false;
-    if (app.reload_surface(EFFECT_DIR "missing.spv") || app.stats().pipelines_created != 23 ||
-        !app.render({}, draws, {}, frame, capture) || !checkColors(2, 0))
-        return false;
-    if (!app.reload_surface({}) || app.stats().pipelines_created != 25 ||
+    if (!app.reload_surface({}) || app.stats().pipelines_created != base + 4 ||
         !app.render({}, draws, {}, frame, capture) || checkColors(2, 0))
         return false;
     cube.material.effect = flat;

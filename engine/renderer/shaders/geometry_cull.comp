@@ -1,0 +1,150 @@
+#version 450
+// One invocation per ordinary LOD candidate or per instance. Bits 0 / 4 are
+// the near / far camera lists. Bits 1..3 belong to independent shadow tiles.
+layout(local_size_x=128) in;
+struct Instance {
+    vec3 position;
+    float yaw;
+    uint model, pose;
+    float scale;
+    uint objectId;
+};
+struct Tile { vec4 x, y, origin; };
+layout(std430,set=0,binding=0) readonly buffer Table { uvec4 data[]; };
+layout(std430,set=0,binding=1) readonly buffer Population { Instance instances[]; };
+layout(std430,set=0,binding=2) writeonly buffer Visibility { uint masks[]; };
+layout(std430,set=0,binding=3) readonly buffer Pyramid { float depths[]; };
+layout(std140,set=0,binding=4) uniform Params {
+    mat4 clip, previous;
+    vec4 planes[6];
+    vec4 eye;
+    Tile tiles[3];
+    uvec4 counts;   // ordinary rows, population, opaque rectangles, cascades
+    uvec4 offsets;  // model specifications, rectangles, source indices, unused
+    uvec4 dims;     // width, height, valid previous pyramid, cull shadow tiles
+};
+layout(push_constant) uniform Phase { uint late; };
+const float epsilon=64.*1.1920929e-7;
+
+vec4 floats(uint i) { return uintBitsToFloat(data[i]); }
+float norm(vec3 v) { return dot(abs(v),vec3(1)); }
+float support(mat3 axes, vec3 axis, float radius) {
+    return norm(transpose(axes)*axis)+radius;
+}
+
+// Conservative analytic occlusion for explicitly supplied XY walls.
+bool behindWall(vec3 center, float radius, uint base) {
+    vec4 rect=floats(base);
+    float z=floats(base+1u).x, dz=z-eye.z;
+    if(dz==0. || (center.z-z)*sign(dz)<=radius) return false;
+    for(int side=-1;side<=1;side+=2) {
+        float t=dz/(center.z+float(side)*radius-eye.z);
+        vec2 p=eye.xy+(center.xy-eye.xy)*t;
+        if(any(lessThanEqual(p-radius*t,rect.xy)) ||
+           any(greaterThanEqual(p+radius*t,rect.zw))) return false;
+    }
+    return true;
+}
+
+// Reject only if *every* covered pixel is closer. Each pyramid cell holds
+// the farthest depth in its footprint. Clear pixels therefore keep a draw.
+bool hidden(vec3 center, vec3 extent, mat4 vp) {
+    vec2 lo=vec2(1), hi=vec2(-1);
+    float nearest=1.;
+    for(uint i=0;i<8u;++i) {
+        vec3 p=center+mix(-extent,extent,notEqual(uvec3(i)&uvec3(1,2,4),uvec3(0)));
+        vec4 h=vp*vec4(p,1);
+        if(!(h.w>0. && h.z>0.) || any(isinf(h)) || any(isnan(h))) return false;
+        vec3 ndc=h.xyz/h.w;
+        lo=min(lo,ndc.xy);
+        hi=max(hi,ndc.xy);
+        nearest=min(nearest,ndc.z);
+    }
+    if(any(greaterThan(lo,hi))) return false;
+    vec2 size=vec2(dims.xy);
+    uvec2 a=uvec2(clamp((lo*.5+.5)*size-1.,vec2(0),size-1.));
+    uvec2 b=uvec2(clamp((hi*.5+.5)*size+1.,vec2(0),size-1.));
+    uvec2 level=dims.xy;
+    uint base=0;
+    for(;;) {
+        level=(level+1u)/2u;
+        a>>=1u;
+        b>>=1u;
+        if(all(lessThanEqual(b-a,uvec2(1)))) break;
+        base+=level.x*level.y;
+    }
+    uint first=base+a.y*level.x, last=base+b.y*level.x;
+    float farthest=max(max(depths[first+a.x],depths[first+b.x]),
+                       max(depths[last+a.x],depths[last+b.x]));
+    return nearest>farthest+epsilon;
+}
+
+void main() {
+    uint i=gl_GlobalInvocationID.x+128u*gl_NumWorkGroups.x*gl_WorkGroupID.y;
+    if(i>=counts.x+counts.y) return;
+    bool actor=i>=counts.x;
+    vec3 center;
+    mat3 axes=mat3(0.);
+    float magnitude, radius=0.;
+    uint cameraBit=1u, flags;
+    if(actor) {
+        Instance inst=instances[i-counts.x];
+        vec3 spec=floats(offsets.x+inst.model).xyz;
+        center=inst.position+vec3(0,spec.x*inst.scale,0);
+        radius=spec.y*inst.scale;
+        magnitude=norm(inst.position)+abs(spec.x*inst.scale)+radius;
+        vec3 d=center-eye.xyz;
+        uint lod=uint(dot(d,d)>=spec.z);
+        cameraBit<<=4u*lod;
+        flags=data[7u*(counts.x+2u*inst.model+lod)+5u].z;
+    } else {
+        uint row=7u*i;
+        flags=data[row+5u].z;
+        vec4 lod=floats(row+6u);
+        vec3 d=lod.xyz-eye.xyz;
+        if(lod.w>=0. && uint(dot(d,d)>=lod.w)!=(flags&1u)) {
+            masks[i]=0u;
+            return;
+        }
+        uint mesh=data[row+4u].x;
+        vec3 local=floats(mesh+1u).xyz, halfSize=floats(mesh+2u).xyz;
+        mat3 linear=mat3(floats(row).xyz,floats(row+1u).xyz,floats(row+2u).xyz);
+        vec3 origin=floats(row+3u).xyz;
+        center=linear*local+origin;
+        magnitude=norm(origin);
+        for(int j=0;j<3;++j) {
+            magnitude+=norm(linear[j])*(abs(local[j])+halfSize[j]);
+            axes[j]=linear[j]*halfSize[j];
+        }
+    }
+
+    uint mask=0u;
+    if(late==0u) {
+        // Light-space XY only. A caster behind the eye or beyond the camera's
+        // far plane can still project into any one of these tiles.
+        for(uint s=0u;s<counts.w;++s) {
+            Tile t=tiles[s];
+            vec3 delta=center-t.origin.xyz;
+            float limit=t.x.w+epsilon*(magnitude+t.y.w);
+            if(dims.w!=0u && t.x.w>0. &&
+               (abs(dot(delta,t.x.xyz))>limit+support(axes,t.x.xyz,radius) ||
+                abs(dot(delta,t.y.xyz))>limit+support(axes,t.y.xyz,radius))) continue;
+            mask|=2u<<s;
+        }
+    }
+    bool visible=true;
+    for(int j=0;j<6;++j) {
+        float margin=epsilon*(magnitude+abs(planes[j].w));
+        if(dot(planes[j],vec4(center,1)) < -support(axes,planes[j].xyz,radius)-margin)
+            visible=false;
+    }
+    if(actor && visible)
+        for(uint j=0u;j<counts.z;++j)
+            if(behindWall(center,radius+epsilon*magnitude,offsets.y+2u*j)) visible=false;
+    // Custom fragment depth cannot be bounded by the interpolated depth.
+    if(visible && (flags&2u)==0u && (late!=0u || dims.z!=0u)) {
+        vec3 extent=abs(axes[0])+abs(axes[1])+abs(axes[2])+radius+epsilon*magnitude;
+        visible=!hidden(center,extent,late!=0u ? clip : previous);
+    }
+    masks[i]=mask|(visible ? cameraBit : 0u);
+}

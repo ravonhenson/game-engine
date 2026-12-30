@@ -9,6 +9,7 @@ layout(location=0) out vec2 texCoord;
 layout(location=1) out float vertexOpacity;
 layout(location=2) flat out uint flags;
 void main() {
+    loadObject();
     // Match scene.vert for ordinary, instanced and skinned geometry.
     mat4 transform=objectTransform();
     vec3 world=(transform*vec4(position,1)).xyz;

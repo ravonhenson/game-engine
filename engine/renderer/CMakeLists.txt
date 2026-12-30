@@ -1,14 +1,22 @@
 # Applications use the same GLSL interfaces and compiler as the built-in passes.
 function(engine_compile_shaders target output_dir)
     set(outputs)
-    foreach(source IN LISTS ARGN)
+    cmake_parse_arguments(SHADER "INDEXED" "" "" ${ARGN})
+    set(defines)
+    if(SHADER_INDEXED)
+        set(defines -DINDEXED_TEXTURES=1)
+    endif()
+    foreach(source IN LISTS SHADER_UNPARSED_ARGUMENTS)
         cmake_path(ABSOLUTE_PATH source NORMALIZE)
         cmake_path(GET source FILENAME name)
+        if(SHADER_INDEXED)
+            set(name "indexed_${name}")
+        endif()
         set(output "${output_dir}/${name}.spv")
         add_custom_command(
             OUTPUT "${output}"
             COMMAND ${CMAKE_COMMAND} -E make_directory "${output_dir}"
-            COMMAND Vulkan::glslc -I "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/shaders"
+            COMMAND Vulkan::glslc ${defines} -I "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/shaders"
                     -MD -MF "${output}.d" "${source}" -o "${output}"
             DEPENDS "${source}"
             DEPFILE "${output}.d"
@@ -23,10 +31,16 @@ set(shader_output "${PROJECT_BINARY_DIR}/shaders")
 engine_compile_shaders(shaders "${shader_output}"
     shaders/triangle.vert shaders/triangle.frag shaders/scene.vert shaders/scene.frag
     shaders/depth.vert shaders/pyramid.comp shaders/clusters.comp
+    shaders/geometry_cull.comp shaders/geometry_pack.comp
     shaders/motion.vert shaders/motion.frag shaders/motion_sky.frag shaders/transparency.frag
     shaders/temporal.frag shaders/temporal_present.frag
     shaders/shadow.vert shaders/shadow_mask.vert shaders/shadow_mask.frag
     shaders/fullscreen.vert shaders/tone.frag shaders/antialias.frag shaders/cull.comp)
+
+engine_compile_shaders(indexed_shaders "${shader_output}" INDEXED
+    shaders/scene.vert shaders/scene.frag shaders/motion.vert shaders/motion.frag
+    shaders/shadow_mask.vert shaders/shadow_mask.frag shaders/depth.vert shaders/transparency.frag)
+add_dependencies(shaders indexed_shaders)
 
 add_library(engine STATIC
     engine.cpp
@@ -36,6 +50,9 @@ add_library(engine STATIC
     vulkan/context.cpp
     vulkan/environment.cpp
     vulkan/frame_graph.cpp
+    vulkan/geometry.cpp
+    vulkan/geometry_draw.cpp
+    vulkan/geometry_table.cpp
     vulkan/instancing.cpp
     vulkan/passes.cpp
     vulkan/pipelines.cpp

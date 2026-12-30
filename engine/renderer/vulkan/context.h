@@ -38,7 +38,7 @@ private:
     VkCommandPool commandPool{};
     VkResult createInstance(bool validation);
     VkResult pickPhysicalDevice(bool scene, engine::profile::RendererStats& stats);
-    VkResult createLogicalDevice();
+    VkResult createLogicalDevice(engine::profile::RendererStats& stats);
 };
 
 }  // namespace gpu

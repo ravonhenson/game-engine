@@ -1,5 +1,6 @@
 #include "vulkan/resources.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <chrono>
@@ -99,9 +100,9 @@ VkResult Resources::makeBuffer(Buffer& buffer, VkDeviceSize size, VkBufferUsageF
     vkGetBufferMemoryRequirements(device, buffer.handle, &req);
     constexpr auto mapped =
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    // Large staging writes can stall for seconds on uncached host memory.
+    // Staging writes and CPU reads of GPU counters suffer on uncached host memory.
     // Prefer cached coherent pages when available, keeping the portable fallback.
-    if (host && (usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
+    if (host && (usage & (VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT))) {
         const auto result = allocate(buffer, req, mapped | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
         if (result == VK_SUCCESS)
             return vkBindBufferMemory(device, buffer.handle, buffer.memory, 0);
@@ -145,8 +146,8 @@ VkResult Resources::makeImage(Image& image, VkExtent2D extent, VkFormat format,
     return vkCreateImageView(device, &view, nullptr, &image.view);
 }
 
-VkResult Resources::init(VkCommandBuffer cmd, uint32_t frameCount,
-                         const assets::Panorama* panorama) {
+VkResult Resources::init(VkCommandBuffer cmd, uint32_t frameCount, const assets::Panorama* panorama,
+                         bool indexedTextures) {
     VkPhysicalDeviceFeatures features{};
     vkGetPhysicalDeviceFeatures(physical, &features);
     bcSupported = features.textureCompressionBC;
@@ -163,6 +164,15 @@ VkResult Resources::init(VkCommandBuffer cmd, uint32_t frameCount,
         .bindingCount = assets::map_count,
         .pBindings    = bindings};
     VK_TRY(vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &layout));
+    if (indexedTextures) {
+        auto array            = bindings[0];
+        array.descriptorCount = texturePageDescriptors;
+        const VkDescriptorSetLayoutCreateInfo spec{
+            .sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = 1,
+            .pBindings    = &array};
+        VK_TRY(vkCreateDescriptorSetLayout(device, &spec, nullptr, &indexedLayout));
+    }
     // Separate compute layout keeps culling and lighting storage bindings independent.
     for (uint32_t i : {7u, 8u})
         bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -301,6 +311,8 @@ void Resources::clear() {
     for (auto pool : texturePools)
         vkDestroyDescriptorPool(device, pool, nullptr);
     texturePools.clear();
+    indexedPages.clear();
+    if (indexedLayout) vkDestroyDescriptorSetLayout(device, indexedLayout, nullptr);
     if (framePool) vkDestroyDescriptorPool(device, framePool, nullptr);
     framePool = {};
     if (layout) vkDestroyDescriptorSetLayout(device, layout, nullptr);
@@ -314,6 +326,7 @@ void Resources::clear() {
     meshes.clear();
     vacant.clear();
     retired.clear();
+    pages          = {};
     uploadsPending = false;
 }
 
@@ -324,6 +337,79 @@ void Resources::retire(std::unique_ptr<Mesh>& mesh) {
         mesh.reset();
     else
         retired.push_back({lastSubmission, std::move(mesh)});
+}
+
+MeshPage::~MeshPage() {
+    if (memory) {
+        --memory->pages;
+        memory->capacity -= buffer.capacity;
+    }
+}
+
+MeshPage::Iterator MeshPage::claim(VkDeviceSize bytes) {
+    // Try the tail first. Coalesced holes handle streaming replacements.
+    auto it = std::find_if(ranges.rbegin(), ranges.rend(),
+                           [&](const Range& r) { return r.free && r.size >= bytes; });
+    if (it == ranges.rend()) return ranges.end();
+    auto range = std::prev(it.base());
+    if (range->size > bytes) {
+        ranges.insert(it.base(), {range->start + bytes, range->size - bytes, true});
+        range->size = bytes;
+    }
+    range->free = false;
+    ++memory->reservations;
+    ++memory->live;
+    memory->bytes += range->size;
+    return range;
+}
+
+void MeshPage::release(Iterator range) {
+    range->free = true;
+    --memory->live;
+    memory->bytes -= range->size;
+    const auto right = std::next(range);
+    if (right != ranges.end() && right->free) {
+        range->size += right->size;
+        ranges.erase(right);
+    }
+    if (range != ranges.begin() && std::prev(range)->free) {
+        std::prev(range)->size += range->size;
+        ranges.erase(range);
+    }
+}
+
+VkResult Resources::place(Mesh& mesh, VkDeviceSize bytes) {
+    // All offsets must work as both signed vertex offsets and uint32 indices.
+    constexpr VkDeviceSize stride = sizeof(assets::Vertex);
+    if (!bytes || bytes > VkDeviceSize(UINT32_MAX) * 4) return VK_ERROR_FEATURE_NOT_PRESENT;
+    bytes       = (bytes + stride - 1) / stride * stride;
+    auto& arena = pages[mesh.generated];
+    std::erase_if(arena, [](const auto& p) { return p.expired(); });
+    for (auto it = arena.rbegin(); it != arena.rend(); ++it) {
+        auto page  = it->lock();
+        auto range = page->claim(bytes);
+        if (range == page->ranges.end()) continue;
+        mesh.range = range;
+        mesh.page  = std::move(page);
+        return VK_SUCCESS;
+    }
+    // Grow small scenes gradually. Oversized primitives get a dedicated page.
+    const auto maxSize  = mesh.generated ? 4u << 20 : 32u << 20;
+    const auto target   = std::min(maxSize, (1u << 20) << std::min<size_t>(arena.size(), 5));
+    auto page           = std::make_shared<MeshPage>();
+    const auto capacity = std::max<VkDeviceSize>(bytes, target);
+    VK_TRY(makeBuffer(page->buffer, capacity,
+                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                          VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                      false));
+    page->memory = &meshMemory;
+    ++meshMemory.pages;
+    meshMemory.capacity += capacity;
+    page->ranges.push_back({0, capacity, true});
+    arena.push_back(page);
+    mesh.range = page->claim(bytes);
+    mesh.page  = std::move(page);
+    return VK_SUCCESS;
 }
 
 VkResult Resources::upload(const assets::Geometry& geometry, bool generated, uint32_t replace) {
@@ -354,11 +440,8 @@ VkResult Resources::upload(const assets::Geometry& geometry, bool generated, uin
     // Both imported and generated geometry use the next frame's transfer batch.
     // Only generated mesh handles can be replaced by the caller.
     static_assert(sizeof(assets::Vertex) % sizeof(uint32_t) == 0);
-    mesh->indexOffset = vb;
-    VK_TRY(makeBuffer(mesh->vertices, vb + ib,
-                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-                          VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                      false));
+    VK_TRY(place(*mesh, vb + ib));
+    mesh->indexOffset = mesh->range->start + vb;
     mesh->pending.resize(vb + ib);
     std::memcpy(mesh->pending.data(), geometry.vertices.data(), vb);
     std::memcpy(mesh->pending.data() + vb, geometry.indices.data(), ib);
@@ -492,7 +575,51 @@ VkResult Resources::bindTexture(const ImageSlots& slots) {
     VK_TRY(vkAllocateDescriptorSets(device, &alloc, &set));
     bindImages(device, set, 0, bindings);
     const bool normalXY = slots[1] && images[slots[1] - 1]->encoding == assets::Encoding::bc5;
-    textures.push_back({set, slots[1] != 0, normalXY});
+    // Never update descriptors referenced by a submitted frame. Only the
+    // incomplete final page needs replacing if another texture is appended.
+    if (indexedPages.size() > textures.size() / texturePageWidth) indexedPages.pop_back();
+    textures.push_back({set, slots[1] != 0, normalXY, slots});
+    return VK_SUCCESS;
+}
+
+VkResult Resources::texturePages(TexturePages& frame) {
+    if (!indexedLayout) return VK_SUCCESS;
+    while (indexedPages.size() * texturePageWidth < textures.size()) {
+        auto page    = std::make_shared<TexturePage>();
+        page->device = device;
+        const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                        texturePageDescriptors};
+        const VkDescriptorPoolCreateInfo pool{
+            .sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            .maxSets       = 1,
+            .poolSizeCount = 1,
+            .pPoolSizes    = &size};
+        VK_TRY(vkCreateDescriptorPool(device, &pool, nullptr, &page->pool));
+        const VkDescriptorSetAllocateInfo alloc{
+            .sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool     = page->pool,
+            .descriptorSetCount = 1,
+            .pSetLayouts        = &indexedLayout};
+        VK_TRY(vkAllocateDescriptorSets(device, &alloc, &page->set));
+        std::array<VkDescriptorImageInfo, texturePageDescriptors> maps;
+        const auto first = indexedPages.size() * texturePageWidth;
+        for (size_t i = 0; i < maps.size(); ++i) {
+            const auto index = first + i / assets::map_count;
+            const auto image =
+                index < textures.size() ? textures[index].maps[i % assets::map_count] : 0;
+            maps[i] = {sampler, image ? images[image - 1]->view : white.view,
+                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        }
+        const VkWriteDescriptorSet write{
+            .sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet          = page->set,
+            .descriptorCount = texturePageDescriptors,
+            .descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo      = maps.data()};
+        vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+        indexedPages.push_back(std::move(page));
+    }
+    frame = indexedPages;
     return VK_SUCCESS;
 }
 
@@ -532,13 +659,18 @@ VkResult Resources::recordUploads(VkCommandBuffer cmd, FrameResources& frame) {
     }
     void* mapped = nullptr;
     VK_TRY(vkMapMemory(device, staging.memory, 0, bytes, 0, &mapped));
+    // An indexed draw can address the entire bound page. Order later writes to
+    // free ranges after vertex fetches from earlier submissions on this queue.
+    if (lastSubmission)
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 0, nullptr);
     VkDeviceSize offset = 0;
     for (const auto& mesh : meshes) {
         if (!mesh || mesh->pending.empty()) continue;
         const auto size = mesh->pending.size();
         std::memcpy(static_cast<std::byte*>(mapped) + offset, mesh->pending.data(), size);
-        VkBufferCopy copy{offset, 0, size};
-        vkCmdCopyBuffer(cmd, staging.handle, mesh->vertices.handle, 1, &copy);
+        VkBufferCopy copy{offset, mesh->range->start, size};
+        vkCmdCopyBuffer(cmd, staging.handle, mesh->page->buffer.handle, 1, &copy);
         offset += size;
     }
     for (const auto& image : images) {
@@ -603,6 +735,9 @@ VkResult Resources::discardAfter(engine::profile::ResidentAssets keep) {
             sets[count++] = textures[i].set;
         VK_TRY(vkFreeDescriptorSets(device, texturePools.back(), count, sets.data()));
     }
+    if (keep.texture_sets < textures.size() &&
+        indexedPages.size() > keep.texture_sets / texturePageWidth)
+        indexedPages.resize(keep.texture_sets / texturePageWidth);
     textures.resize(keep.texture_sets);
     if (keep == engine::profile::ResidentAssets{}) {
         retired.clear();
@@ -622,14 +757,32 @@ VkResult Resources::discardAfter(engine::profile::ResidentAssets keep) {
     return VK_SUCCESS;
 }
 
+// Use the same half-pixel guard for CPU and GPU visibility, independent of
+// the current jitter phase. Depth tests use the exact raster sample positions.
+engine::Frustum TemporalUniforms::visibility(const engine::Camera& camera, float aspect,
+                                             bool temporal) const {
+    const float guard = temporal ? 1.f + 1.f / std::min(jitter[2], jitter[3]) : 1.f;
+    return engine::Frustum(engine::view_projection(camera.position, camera.yaw, camera.pitch,
+                                                   aspect, camera.nearest, camera.farthest,
+                                                   camera.focal_length / guard));
+}
+
+engine::Mat4 TemporalUniforms::projection(const engine::Camera& camera, float aspect) const {
+    auto result = engine::view_projection(camera.position, camera.yaw, camera.pitch, aspect,
+                                          camera.nearest, camera.farthest, camera.focal_length);
+    for (size_t i = 0; i < 16; i += 4)
+        for (size_t axis = 0; axis < 2; ++axis)
+            result[i + axis] += 2 * jitter[axis] / jitter[axis + 2] * result[i + 3];
+    return result;
+}
+
 // Column-major projection * view. Vulkan depth is [0,1], screen Y points down.
 VkResult Resources::updateCamera(Buffer& camera, const engine::Camera& eye, float aspect,
                                  engine::PointLight light, const engine::Lighting& lighting,
                                  bool historyValid, const ClusterUniforms& clusters,
                                  const TemporalUniforms& temporal) {
     FrameUniforms frame{
-        engine::view_projection(eye.position, eye.yaw, eye.pitch, aspect, eye.nearest, eye.farthest,
-                                eye.focal_length),
+        temporal.projection(eye, aspect),
         {eye.position.x, eye.position.y, eye.position.z, 1},
         {light.position.x, light.position.y, light.position.z, light.range},
         {light.intensity.x, light.intensity.y, light.intensity.z, float(lighting.points.size())},
@@ -647,24 +800,16 @@ VkResult Resources::updateCamera(Buffer& camera, const engine::Camera& eye, floa
          uint32_t(lighting.points.size() + lighting.spots.size())},
         clusters,
         temporal};
-    // Projection jitter is applied only to the scene camera. Motion vectors,
-    // shadow placement and picking use the unjittered camera.
-    for (size_t i = 0; i < 16; i += 4)
-        for (size_t axis = 0; axis < 2; ++axis)
-            frame.viewProjection[i + axis] +=
-                2 * temporal.jitter[axis] / temporal.jitter[axis + 2] * frame.viewProjection[i + 3];
     return camera.write(&frame, sizeof(frame));
 }
-void Resources::draw(VkCommandBuffer cmd, VkPipelineLayout pipelineLayout, const engine::Draw& item,
-                     Batch batch) {
-    const auto& mesh    = *meshes[item.mesh.id - 1];
-    const auto& mat     = item.material;
+MaterialData Resources::material(const engine::Material& mat, uint32_t effect,
+                                 bool instanced) const {
     const auto& texture = textures[mat.texture.id - 1];
     // Keep the object within Vulkan's 128-byte push constant guarantee. The
     // built-in PBR pass uses its three material parameters for emissive RGB.
-    const bool glow   = batch.defaultSurface && mat.emissive != engine::Vec3{};
+    const bool glow   = effect == 0 && mat.emissive != engine::Vec3{};
     const auto params = glow ? mat.emissive : mat.parameters;
-    auto flags        = uint32_t(batch.enabled) | (uint32_t(texture.normalXY) << 1) |
+    auto flags        = uint32_t(instanced) | (uint32_t(texture.normalXY) << 1) |
                  (uint32_t(mat.vertex_colors) << 2) | (uint32_t(glow) << 3) |
                  (uint32_t(mat.unlit) << 4);
     // The upper 24 bits hold two 12-bit UNORMs, shared with opacity.glsl.
@@ -674,16 +819,29 @@ void Resources::draw(VkCommandBuffer cmd, VkPipelineLayout pipelineLayout, const
         flags |= uint32_t(mat.alpha.mode) << 5 | encode(mat.alpha.factor) << 8 |
                  encode(mat.alpha.cutoff) << 20;
     }
+    return {{mat.tint.x, mat.tint.y, mat.tint.z, mat.emission},
+            {mat.tiling, mat.metallic, mat.roughness, mat.occlusion_strength},
+            {texture.hasNormal ? mat.normal_scale : 0.f, params.x, params.y, params.z},
+            flags,
+            mat.material_id.value,
+            mat.texture.id,
+            effect};
+}
+
+void Resources::draw(VkCommandBuffer cmd, VkPipelineLayout pipelineLayout, const engine::Draw& item,
+                     Batch batch) {
+    const auto& mesh    = *meshes[item.mesh.id - 1];
+    const auto& texture = textures[item.material.texture.id - 1];
+    const auto data     = material(item.material, batch.defaultSurface ? 0u : 1u, batch.enabled);
     const Object object{
         item.matrix(),
-        {mat.tint.x, mat.tint.y, mat.tint.z, mat.emission},
-        {mat.tiling, mat.metallic, mat.roughness, mat.occlusion_strength},
-        {texture.hasNormal ? mat.normal_scale : 0.f, params.x, params.y, params.z},
-        {flags, batch.enabled ? batch.base : item.object_id.value,
+        data.tint,
+        data.parameters,
+        data.maps,
+        {data.flags, batch.enabled ? batch.base : item.object_id.value,
          batch.enabled ? batch.joints : item.mesh.geometry_id.value, batch.selector}};
-    VkDeviceSize offset = 0;
-    vkCmdBindVertexBuffers(cmd, 0, 1, &mesh.vertices.handle, &offset);
-    vkCmdBindIndexBuffer(cmd, mesh.vertices.handle, mesh.indexOffset, VK_INDEX_TYPE_UINT32);
+    vkCmdBindVertexBuffers(cmd, 0, 1, &mesh.page->buffer.handle, &mesh.range->start);
+    vkCmdBindIndexBuffer(cmd, mesh.page->buffer.handle, mesh.indexOffset, VK_INDEX_TYPE_UINT32);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 1, 1,
                             &texture.set, 0, nullptr);
     vkCmdPushConstants(cmd, pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(object), &object);

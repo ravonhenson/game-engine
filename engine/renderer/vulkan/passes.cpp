@@ -35,11 +35,17 @@ void Passes::drawShadow(std::span<const engine::Draw> draws) {
         const VkViewport viewport{float(origin.x), float(origin.y), float(tile), float(tile), 0, 1};
         vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
         vkCmdSetScissor(commandBuffer, 0, 1, &bounds);
+        if (geometry.enabled) {
+            drawCount += geometry.draw(commandBuffer, pipelines, GeometryFrame::Pass::shadow, i);
+            if (measured) profiler.endCascade(commandBuffer, i);
+            continue;
+        }
         auto issue = [&](const engine::Draw& item, gpu::Batch batch) {
             if (!item.cast_shadows) return;
             // An instance batch shares a mesh, but each placement and pose
             // has a different world bound. Keep its full shadow range.
-            if (lighting.cull_shadow_casters && !batch.enabled) {
+            if (lighting.cull_shadow_casters &&
+                lighting.geometry != engine::GeometryMode::reference && !batch.enabled) {
                 const auto& mesh = resources.mesh(item.mesh);
                 if (footprint.excludes(item.matrix(), mesh.center, mesh.extent)) return;
             }
@@ -63,6 +69,9 @@ void Passes::drawShadow(std::span<const engine::Draw> draws) {
                     counters.masked_triangles += triangles;
                 }
             }
+            if (geometry.measured)
+                geometry.direct(GeometryFrame::Pass::shadow, resources.mesh(item.mesh).count, batch,
+                                i);
             batch.selector = i;
             resources.draw(commandBuffer, pipelines.layout, item, batch);
         };
@@ -150,31 +159,43 @@ void Passes::drawMotion(std::span<const engine::Draw> draws, bool blend) {
                                .colorAttachmentCount = blend ? 1u : 2u,
                                .pColorAttachments    = colors,
                                .pDepthAttachment     = &depth};
-    vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines.layout, 2, 1,
-                            &instances.motionSet, 0, nullptr);
+    if (!geometry.enabled)
+        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines.layout, 2,
+                                1, &instances.motionSet, 0, nullptr);
     vkCmdBeginRendering(commandBuffer, &info);
     viewport(size);
-    const auto pipeline = blend     ? pipelines.motionBlend
-                          : prepass ? pipelines.motionDepth
-                                    : pipelines.motion;
-    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-    auto emit = [&](const engine::Draw& item, Batch batch) {
-        if ((item.material.alpha.mode == engine::AlphaMode::blend) != blend) return;
-        // Instance records begin after ordinary draws. The low bit selects the LOD.
-        if (batch.enabled) batch.selector = uint32_t(2 * draws.size()) + (batch.selector & 1u);
-        drawCount += batch.individual ? batch.count : 1u;
-        resources.draw(commandBuffer, pipelines.layout, item, batch);
-    };
-    if (prepass) {
-        for (uint32_t i = 0; i < draws.size(); ++i)
-            emit(draws[i], Batch{.selector = i});
-        instances.draw(false, emit);
+    if (geometry.enabled) {
+        using enum GeometryFrame::Pass;
+        drawCount += geometry.draw(commandBuffer, pipelines,
+                                   blend     ? transparency
+                                   : prepass ? motionDepth
+                                             : motion);
     } else {
-        // Reverse the EQUAL replay to keep the first opaque draw on ties.
-        // Transparency takes the minimum across layers in either order.
-        instances.draw(false, emit, true);
-        for (auto i = uint32_t(draws.size()); i > 0; --i)
-            emit(draws[i - 1], Batch{.selector = i - 1});
+        const auto pipeline = blend     ? pipelines.motionBlend
+                              : prepass ? pipelines.motionDepth
+                                        : pipelines.motion;
+        vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        auto emit = [&](const engine::Draw& item, Batch batch) {
+            if ((item.material.alpha.mode == engine::AlphaMode::blend) != blend) return;
+            // Instance records begin after ordinary draws. The low bit selects the LOD.
+            if (geometry.measured && prepass)
+                geometry.direct(GeometryFrame::Pass::motionDepth, resources.mesh(item.mesh).count,
+                                batch);
+            if (batch.enabled) batch.selector = uint32_t(2 * draws.size()) + (batch.selector & 1u);
+            drawCount += batch.individual ? batch.count : 1u;
+            resources.draw(commandBuffer, pipelines.layout, item, batch);
+        };
+        if (prepass) {
+            for (uint32_t i = 0; i < draws.size(); ++i)
+                emit(draws[i], Batch{.selector = i});
+            instances.draw(false, emit);
+        } else {
+            // Reverse the EQUAL replay to keep the first opaque draw on ties.
+            // Transparency takes the minimum across layers in either order.
+            instances.draw(false, emit, true);
+            for (auto i = uint32_t(draws.size()); i > 0; --i)
+                emit(draws[i - 1], Batch{.selector = i - 1});
+        }
     }
     if (!blend) {
         // EQUAL against the depth clear limits rotational sky velocity to uncovered pixels.
@@ -184,7 +205,7 @@ void Passes::drawMotion(std::span<const engine::Draw> draws, bool blend) {
         ++drawCount;
     }
     vkCmdEndRendering(commandBuffer);
-    if (prepass)
+    if (prepass && !geometry.enabled)
         vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines.layout, 2,
                                 1, &instances.set, 0, nullptr);
 }
@@ -203,6 +224,11 @@ void Passes::drawDepth(std::span<const engine::Draw> draws) {
                                .pDepthAttachment = &depth};
     vkCmdBeginRendering(commandBuffer, &info);
     viewport(scene ? frame.targets.depth->extent : target.extent);
+    if (geometry.enabled) {
+        drawCount += geometry.draw(commandBuffer, pipelines, GeometryFrame::Pass::depth);
+        vkCmdEndRendering(commandBuffer);
+        return;
+    }
     VkPipeline bound{};
     auto issue = [&](const engine::Draw& item, gpu::Batch batch) {
         const auto alpha = item.material.alpha.mode;
@@ -215,6 +241,8 @@ void Passes::drawDepth(std::span<const engine::Draw> draws) {
             bound = pipeline;
         }
         drawCount += batch.individual ? batch.count : 1u;
+        if (geometry.measured)
+            geometry.direct(GeometryFrame::Pass::depth, resources.mesh(item.mesh).count, batch);
         resources.draw(commandBuffer, pipelines.layout, item, batch);
     };
     for (const auto& item : draws)
@@ -255,7 +283,9 @@ void Passes::drawScene(uint32_t imageIndex, std::span<const engine::Draw> draws)
 
     viewport(scene ? frame.targets.depth->extent : target.extent);
 
-    if (scene) {
+    if (geometry.enabled)
+        drawCount += geometry.draw(commandBuffer, pipelines, GeometryFrame::Pass::scene);
+    else if (scene) {
         VkPipeline bound{};
         auto issue = [&](const engine::Draw& item, gpu::Batch batch, bool blend) {
             auto slot = item.material.effect.value_or(lighting.effect).slot;
@@ -269,6 +299,8 @@ void Passes::drawScene(uint32_t imageIndex, std::span<const engine::Draw> draws)
                 bound = surface;
             }
             drawCount += batch.individual ? batch.count : 1u;
+            if (geometry.measured)
+                geometry.direct(GeometryFrame::Pass::scene, resources.mesh(item.mesh).count, batch);
             batch.defaultSurface = slot == 0;
             if (!batch.enabled) batch.selector = item.material.material_id.value;
             resources.draw(commandBuffer, pipelines.layout, item, batch);
@@ -331,6 +363,12 @@ void Passes::record(const FrameGraph& graph, uint32_t imageIndex,
         using Op = FrameGraph::Operation;
         switch (graph.operation(step.id)) {
             case Op::cull: instances.dispatch(commandBuffer); break;
+            case Op::visibility: geometry.cull(commandBuffer, false); break;
+            case Op::buildDraws: geometry.pack(commandBuffer, false); break;
+            case Op::occlusion: geometry.cull(commandBuffer, true); break;
+            case Op::compactDraws: geometry.pack(commandBuffer, true); break;
+            case Op::geometryStats: geometry.copyStats(commandBuffer); break;
+            case Op::saveDepth: geometry.save(commandBuffer, clusters); break;
             case Op::shadows: drawShadow(draws); break;
             case Op::depth: drawDepth(draws); break;
             case Op::pyramid: clusters.reduce(commandBuffer, clusterPipelines); break;

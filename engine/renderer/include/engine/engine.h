@@ -58,6 +58,8 @@ struct RendererOptions {
     bool validation = true;
     // Two slots overlap CPU preparation and GPU execution. Use one to serialize reuse.
     uint32_t frames_in_flight = 2;
+    // Keep the per-material descriptor path available for compatibility checks.
+    bool indexed_textures = true;
 };
 
 // Owns the window and its GPU resources. Handles are local to this instance.

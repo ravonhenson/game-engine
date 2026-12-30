@@ -6,7 +6,7 @@
 #include <stdexcept>
 #include <string_view>
 
-#include "../../tools/aa_options.h"
+#include "../../tools/render_options.h"
 #include "engine/engine.h"
 #include "infantry.h"
 
@@ -15,7 +15,8 @@ struct Workload {
     std::string_view mode = "instanced", camera, scene = "dusk";
     unsigned warmup = 20, frames = 120, fps = 120;
     double start = 0;
-    render_tools::AntiAliasing aa;
+    render_tools::RenderOptions aa;
+    bool profileGraph = false, cascades = false;
 
     bool dusk() const { return scene == "dusk"; }
 };
@@ -23,6 +24,7 @@ struct Workload {
 struct Sample {
     double wall_ms, sample_ms;
     engine::profile::Frame frame;
+    double cull_ms = 0;
 };
 
 // Re-evaluate the actual sampled transforms on the CPU, including the wall test.
@@ -54,7 +56,8 @@ template <class Draw>
 void measure(engine::Engine& app, const Recording& recording, const Workload& run,
              const engine::Camera& camera, engine::InstanceScene scene, Draw draw) {
     using namespace engine;
-    if (!app.enable_profiling()) throw std::runtime_error("profiling unavailable");
+    if (!app.enable_profiling(run.profileGraph ? profile::Detail::graph : profile::Detail::frame))
+        throw std::runtime_error("profiling unavailable");
     const auto first = app.stats();
     auto allocated   = first.device_memory.count;
     std::vector<Sample> samples(run.frames);
@@ -72,6 +75,15 @@ void measure(engine::Engine& app, const Recording& recording, const Workload& ru
         auto& frame              = samples[i - run.warmup].frame;
         frame.previous_gpu_ms    = result.previous_gpu_ms;
         frame.previous_instances = result.previous_instances;
+        if (!result.previous_geometry) throw std::runtime_error("missing geometry counts");
+        frame.previous_geometry = result.previous_geometry;
+        for (const auto& pass : result.previous_passes)
+            if (pass.name == "Instance cull" || pass.name == "Geometry visibility" ||
+                pass.name == "Build indirect draws" || pass.name == "Geometry occlusion" ||
+                pass.name == "Build visible draws") {
+                if (!pass.gpu_ms) throw std::runtime_error("missing visibility timestamp");
+                samples[i - run.warmup].cull_ms += *pass.gpu_ms;
+            }
     };
     for (unsigned i = 0; i < run.warmup + run.frames; ++i) {
         const auto begin = profile::Clock::now();
@@ -99,13 +111,14 @@ void measure(engine::Engine& app, const Recording& recording, const Workload& ru
     const auto& mem  = stats.device_memory;
     std::cout
         << std::format(
-               R"({{"event":"run","mode":"{}","camera":"{}","scene":"{}","build":"{}","compiler":"{}","width":{},"height":{},"players":{},"seed":{},"ticks":{},"checksum":"{:016x}","start":{},"fps":{},"warmup":{},"frames":{},"snapshot_bytes":{},"device_bytes":{},"instance_bytes":{},"loop_allocations":{},"frames_in_flight":{},"timestamp_bits":{},"period_ns":{},"aa":"{}","scale":{}}})",
+               R"({{"event":"run","mode":"{}","camera":"{}","scene":"{}","build":"{}","compiler":"{}","width":{},"height":{},"players":{},"seed":{},"ticks":{},"checksum":"{:016x}","start":{},"fps":{},"warmup":{},"frames":{},"snapshot_bytes":{},"device_bytes":{},"instance_bytes":{},"loop_allocations":{},"frames_in_flight":{},"timestamp_bits":{},"period_ns":{},"aa":"{}","scale":{},"geometry":"{}","graph_profile":{},"cascades":{}}})",
                run.mode, run.camera, run.scene, BUILD_CONFIG, BUILD_COMPILER, stats.width,
                stats.height, recording.players(), recording.seed(), recording.ticks(),
                recording.checksum(), run.start, run.fps, run.warmup, run.frames, recording.bytes(),
                mem.bytes, samples.front().frame.previous_instances->buffer_bytes,
                mem.count - allocated, stats.frames_in_flight, stats.timestamp_bits,
-               stats.timestamp_period_ns, run.aa.name(), run.aa.scale)
+               stats.timestamp_period_ns, run.aa.name(), run.aa.scale, run.aa.geometryName(),
+               run.profileGraph, run.cascades)
         << '\n';
     // Keep reference work out of all timed frames and avoid changing the caller's scene.
     const auto graph = app.inspect_graph();
@@ -119,16 +132,26 @@ void measure(engine::Engine& app, const Recording& recording, const Workload& ru
     for (unsigned i = 0; i < samples.size(); ++i) {
         sample_armies(recording, run.start + double(i + run.warmup) / run.fps, reference,
                       run.dusk());
-        const auto expected = reference_counts(frustum, camera.position, scene);
-        const auto& sample  = samples[i];
-        const auto& f       = sample.frame;
-        const auto& pop     = *f.previous_instances;
+        const auto expected      = reference_counts(frustum, camera.position, scene);
+        const auto& sample       = samples[i];
+        const auto& f            = sample.frame;
+        const auto& pop          = *f.previous_instances;
+        const auto& g            = *f.previous_geometry;
+        uint64_t shadowTriangles = 0, shadowObjects = 0, shadowDraws = 0, shadowCalls = 0;
+        for (const auto& view : g.shadows) {
+            shadowTriangles += view.triangles;
+            shadowObjects += view.objects;
+            shadowDraws += view.draws;
+            shadowCalls += view.calls;
+        }
         std::cout
             << std::format(
-                   R"({{"event":"frame","wall_ms":{},"sample_ms":{},"prepare_ms":{},"record_ms":{},"submit_ms":{},"fence_ms":{},"acquire_ms":{},"present_ms":{},"gpu_ms":{},"visible":{},"detailed":{},"draws":{},"reference_visible":{},"reference_detailed":{}}})",
+                   R"({{"event":"frame","wall_ms":{},"sample_ms":{},"prepare_ms":{},"record_ms":{},"submit_ms":{},"fence_ms":{},"acquire_ms":{},"present_ms":{},"gpu_ms":{},"visible":{},"detailed":{},"draws":{},"reference_visible":{},"reference_detailed":{},"camera_calls":{},"camera_draws":{},"camera_triangles":{},"prepass_triangles":{},"shadow_calls":{},"shadow_draws":{},"shadow_objects":{},"shadow_triangles":{},"cull_ms":{}}})",
                    sample.wall_ms, sample.sample_ms, f.instances_ms, f.record_ms, f.submit_ms,
                    f.fence_ms, f.acquire_ms, f.present_ms, *f.previous_gpu_ms, pop.visible,
-                   pop.detailed, pop.draws, expected.visible, expected.detailed)
+                   pop.detailed, pop.draws, expected.visible, expected.detailed, g.camera.calls,
+                   g.camera.draws, g.camera.triangles, g.prepass.triangles, shadowCalls,
+                   shadowDraws, shadowObjects, shadowTriangles, sample.cull_ms)
             << '\n';
     }
 }

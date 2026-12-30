@@ -76,6 +76,19 @@ struct ShadowStats {
     std::array<ShadowCascade, capacity> cascades{};
     std::optional<double> gpu_ms;
 };
+// Non-empty indirect commands and their payload, independent of how many
+// API calls submitted them. Shadow counters are per light-space tile.
+struct GeometryCounts {
+    uint32_t calls{}, draws{}, objects{}, detailed{};
+    uint64_t triangles{};
+};
+struct GeometryStats {
+    uint32_t meshes{}, materials{}, pages{}, ordinary{}, instances{};
+    uint64_t buffer_bytes{}, previous_depth{};
+    bool reused_groups{};
+    GeometryCounts camera, prepass;
+    std::array<GeometryCounts, ShadowStats::capacity> shadows{};
+};
 // Cluster counts are read back only with graph profiling, after slot completion.
 struct ClusterStats {
     uint32_t lights{}, unbounded{}, tiles_x{}, tiles_y{}, slices{}, group_capacity{};
@@ -98,9 +111,14 @@ struct Frame {
     // In execution order, including each pass's incoming barriers. Graph detail only.
     std::vector<PassTiming> previous_passes;
     std::optional<ClusterStats> previous_clusters;
+    std::optional<GeometryStats> previous_geometry;
     // The upload batch, then the interval to the first pass. Both can include queue waits.
     uint64_t previous_upload_bytes = 0;
     std::optional<double> previous_upload_gpu_ms, previous_before_graph_ms;
+};
+// Mesh suballocations include alignment padding. Capacity covers live Vulkan pages.
+struct MeshMemory {
+    uint64_t reservations{}, live{}, bytes{}, pages{}, capacity{};
 };
 struct ResidentAssets {
     std::size_t meshes = 0, images = 0, texture_sets = 0;
@@ -118,6 +136,8 @@ struct Uploads {
     uint64_t batches = 0, meshes = 0, images = 0, bytes = 0;
 };
 struct RendererStats {
+    bool indexed_textures      = false;  // Nonuniform sampled image arrays for built-in materials.
+    bool gpu_geometry          = false;  // Multi-draw, GPU counts and nonzero firstInstance.
     uint32_t frames_in_flight  = 0;
     uint64_t submitted         = 0;
     uint32_t pipelines_created = 0;
@@ -125,6 +145,7 @@ struct RendererStats {
     double timestamp_period_ns = 0;
     Allocations device_memory;
     ResidentAssets assets;
+    MeshMemory meshes;
     TextureMemory textures;
     Uploads uploads;
     Frame frame;

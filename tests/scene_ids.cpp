@@ -86,6 +86,12 @@ int main() {
         population.submission = submission;
         CHECK(capture() && pixels.rgba == reference);
     }
+    if (app.stats().gpu_geometry) {
+        for (auto mode : {GeometryMode::gpu, GeometryMode::hiz, GeometryMode::predict}) {
+            lighting.geometry = mode;
+            CHECK(capture() && pixels.rgba == reference);
+        }
+    }
     // Prove the shader reads each identity rather than accepting a constant image.
     population.submission = Submission::GpuCull;
     auto changes          = [&](auto& id) {

@@ -28,7 +28,7 @@ def check_rejections():
 def check_viewer(executable, scene, camera, slots):
     cases = {}
     for mode in ("instanced", "occlusion"):
-        output = run([executable, "--benchmark", "--mode", mode, "--scene", scene,
+        output = run([executable, "--profile-graph", "--cascades", "--mode", mode, "--scene", scene,
                       "--camera", camera, "--frames-in-flight", str(slots),
                       "--players", "2048", "--ticks", "150", "--time", "2",
                       "--warmup", "2", "--frames", "6"])
@@ -36,6 +36,14 @@ def check_viewer(executable, scene, camera, slots):
         if (info["mode"] != mode or info["scene"] != scene or info["camera"] != camera or
                 info["frames_in_flight"] != slots or len(frames) != 6 or info["loop_allocations"]):
             raise AssertionError("Incomplete or unstable benchmark")
+        if not info["graph_profile"] or not info["cascades"]:
+            raise AssertionError("Missing caster profile")
+        for frame in frames:
+            if min(frame[key] for key in ("camera_calls", "camera_draws", "camera_triangles",
+                                          "shadow_calls", "shadow_draws", "shadow_triangles")) <= 0:
+                raise AssertionError("Missing geometry counts")
+            if frame["cull_ms"] < 0 or frame["shadow_objects"] < frame["shadow_draws"]:
+                raise AssertionError("Invalid geometry profile")
         cases[2048, camera, mode] = frames
     check_counts(cases)
     direct, occlusion = cases.values()

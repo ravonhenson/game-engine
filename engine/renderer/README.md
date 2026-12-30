@@ -26,6 +26,7 @@ Applications can prepare [scene data](../scene/include/engine/scene.h) without l
 | [Resources](vulkan/resources.cpp) | Device allocations, staged copies, shared mesh and texture storage and deferred mesh destruction |
 | [Pipelines](vulkan/pipelines.cpp) | Shader programs and graphics pipelines for the target format |
 | [ClusterFrame](vulkan/clusters.cpp) | Per-slot light table, depth reduction, assignment and diagnostic readback |
+| [GeometryFrame](vulkan/geometry.cpp) | Per-slot geometry, material and indirect buffers for the camera and shadow atlas |
 | [MotionHistory](vulkan/temporal.cpp) | Previous camera, transform and pose snapshots matched by stable IDs |
 | [Passes](vulkan/passes.cpp) | Record culling, shadows, camera depth, lighting, scene, resolve and readback commands |
 | [FrameProfiler](vulkan/profiler.cpp) | Timestamp queries and delayed counts for submitted frames |
@@ -52,7 +53,7 @@ The [compiler](render_graph.cpp) takes [named resources and pass declarations](i
 
 The compiler orders dependencies before consumers and drops unreachable passes. A resource lives from its first use through its last use, inclusive. Two transient images can use one allocation only when their format and dimensions match and their lifetimes are disjoint. Transitions follow the backing image through each change of owner. The [Vulkan backend](vulkan/frame_graph.cpp) caches the schedule and synchronization2 barriers per configuration. At recording time it fills in the actual buffer and image handles.
 
-The render graph can run instance culling, the shadow atlas, camera depth, depth reduction, light assignment, the scene, linear capture, motion, transparency confidence, resolve, spatial or temporal AA and PNG capture. The final step transitions the output for presentation and makes readbacks visible to the host. The overlay stays inside the last color pass. The host calls presentation after submission. Asset transfers are a separate batch with their own transfer dependencies. Mesh and texture storage stays in the asset cache.
+The render graph can run visibility and indirect draw generation, instance culling, the shadow atlas, camera depth, depth reduction, light assignment, the scene, linear capture, motion, transparency confidence, resolve, spatial or temporal AA and PNG capture. The final step transitions the output for presentation and makes readbacks visible to the host. The overlay stays inside the last color pass. The host calls presentation after submission. Asset transfers are a separate batch with their own transfer dependencies. Mesh and texture storage stays in the asset cache.
 
 - **Transient images** come from a pool per frame slot. Slot reuse waits for the previous timeline value. A cold run with shadows off drops the unused atlas producer. Disabling AA at native resolution directs resolve to the swapchain. Turning features off after use keeps allocations warm at that size. An internal size change trims obsolete attachments in the slot that has passed its timeline wait. Compatible fixed-size targets, including an active shadow atlas, stay allocated. Resize, format change or `release_assets()` releases the pools.
 - **Persistent inputs** include the environment atlas, camera, light table and instance streams. The graph tracks GPU writes to the depth pyramid, cluster lists, instance indices and indirect commands used by later stages.
@@ -176,13 +177,57 @@ For an explicit synchronous readback, pass an `engine::HdrImage` pointer to `app
 
 With `profile::Detail::graph`, `frame.previous_clusters` reports the grid, active and occupied cells, total light references, maximum occupancy, overflow and per-slot allocation sizes. The diagnostic counts copy is a separate pass. The CPU reads it after completion using the same submission ID as the GPU timings. Normal rendering skips this copy and readback.
 
+## GPU-driven geometry
+
+Set `Lighting::geometry` per frame. The [benchmark guide](../../docs/RENDER_BENCHMARKS.md#gpu-driven-geometry-measurements) gives commands and measurements for each path.
+
+| GeometryMode | Behavior |
+| --- | --- |
+| `automatic` | Select GPU lists for 128 or more ordinary draws or 512 or more actors on supported devices. An explicit CPU instance submission keeps the legacy path. |
+| `legacy` | Direct ordinary draws and the existing `InstanceScene::submission` path, including the original compute culler when selected. |
+| `reference` | Submit every ordinary draw and actor and every eligible caster. Retain LOD, material coverage, depth testing and blend order. |
+| `gpu` | Generate camera and independent light-space lists with compute. Honor the supplied opaque rectangles for `Submission::GpuOcclusion`. |
+| `hiz` | Additionally test all candidates against the current camera depth pyramid before color. |
+| `predict` | Use the preceding pyramid to reduce prepass work, then recover against current depth before color. |
+
+`app.stats().gpu_geometry` requires multi-draw indirect, indirect draw counts, nonzero first instances and a device limit of at least 128 draws per call. Automatic mode falls back on devices without those features or when the combined table exceeds the device storage range. Explicit GPU modes fail before image acquisition on those devices. The two depth-pyramid modes require a prepass and cannot be combined with `LightMode::single_pass`. Explicit GPU modes take over instance submission as well as ordinary draws.
+
+### Selection and storage
+
+- [Resources](vulkan/resources.cpp) suballocates aligned vertex and index ranges from shared buffer pages. Replacing or releasing a mesh retires its old range through the submission timeline. Free neighbors coalesce. An empty page can be released. `stats().meshes` distinguishes reservations, active ranges including retired storage, and allocated page capacity.
+- The [table builder](vulkan/geometry_table.cpp) records the transform, stable identities, indexed mesh range, local bounds and material for each object. Equal material data shares a record even across different application IDs. Each timeline slot can reuse compatible ordinary draw groups. It checks mesh revisions, descriptors, material state, shadow participation and transparent ordering, and refreshes changing transforms and IDs.
+- The CPU groups source indices by instance model. [Visibility](shaders/geometry_cull.comp) selects an LOD and tests each object against the camera and each shadow tile. The [packing pass](shaders/geometry_pack.comp) compacts each compatible run in input order, with independent command counts, first instances and original indices for pose lookup. [Drawing](vulkan/geometry_draw.cpp) uses `vkCmdDrawIndexedIndirectCount`. A run that emitted zero commands still takes one API call.
+- For the built-in surface, capable devices use [indexed texture pages](shaders/texture_table.glsl) of 256 five-map sets. Each submitted slot holds its pages until retirement. Custom shader interfaces remain unchanged. `stats().indexed_textures` reports whether the fast path is available. To exercise per-material bindings on the same hardware, set `RendererOptions::indexed_textures = false`.
+- Transparent draws retain stable back-to-front ordering. The separate motion pass replays opaque commands in reverse for equal depth. Motion for generated meshes uses the local vertex index even when another mesh precedes it in a shared page.
+
+An ordinary draw can provide a second mesh in the same local coordinates.
+
+```cpp
+draw.lod = engine::DrawLod{proxy, 40.f};
+lighting.geometry = engine::GeometryMode::automatic;
+```
+
+At a distance of 40 world units or more from the eye to the transformed primary mesh center, the proxy replaces the primary in camera and shadow views. An LOD change rejects temporal history. Previous local positions supplied by the application describe the primary. Instance models use their own near and far draws, pose bounds and threshold. The shadow pass uses their far draw. Do not attach a second `Draw::lod` to either instance draw.
+
+### Depth and recovery
+
+The maximum-depth pyramid is shared with clustered lighting and can run without local lights. Projected bounds include a pixel of padding. Crossing the near plane, a clear texel or uncertain depth keeps the candidate. Custom fragment depth is excluded from occluders and depth rejection. Blended layers can be rejected behind opaque depth and never act as occluders.
+
+Prediction only changes the partial prepass. The renderer projects current bounds through the preceding submitted camera, saves the new pyramid and tests the **entire** current input again. Color clears and writes its own depth, so a newly exposed object can render immediately. Camera rejection never removes a shadow caster. The history buffer and projection advance after a successful queue submit. A history reset, changed render extent or effect, or a frame outside prediction invalidates the hint. `inspect_graph().previous_depth` names the predecessor, or zero for a cold frame.
+
+### Measuring geometry
+
+With profiling enabled, `stats().frame.previous_geometry` is associated with `completed_submission`. Each view reports API calls, nonempty commands, selected object count, detailed instances and triangles before raster clipping. `camera` covers the color pass, `prepass` covers depth or fused depth and motion, and `shadows` has one entry per light tile. Profiling copies indirect counts and commands for the completed slot. Normal rendering performs no visibility readback. Use graph detail to time visibility, compaction and depth reduction separately.
+
+The [geometry tests](../../tests/geometry_rendering.cpp) compare against the unculled path, verify a caster behind the eye, exercise multi-block instance lists, switch LOD, move an occluder away in one frame and test mesh retirement. The [recovery test](../../tests/frame_recovery.mm) forces a rejected submission between two predictive frames.
+
 ## Directional shadows
 
 The default is a single 2048² depth map centered on `Lighting::shadow_center`, initially (0, 2, 0). Setting `Lighting::cascaded_shadows` reuses that allocation for three 1024² tiles. Two camera-relative tiles cover the foreground. The third covers the original world extent at lower resolution. `shadows = false` disables all three.
 
 The [shadow pass](vulkan/passes.cpp) clears the atlas once and uses a different viewport, scissor and split index for each tile. The [projection](shaders/frame.glsl) snaps the camera-relative centers to light-space texels. The [receiver](shaders/surface.glsl) blends across depth boundaries and clamps the 3×3 filter to the current tile. The tradeoff is more geometry work and coarser distant shadows in exchange for finer detail near the camera. [Cinder Gate](../../research/PLAYABLE.md) compares the two paths.
 
-For each ordinary mesh, [ShadowTile](vulkan/shadow_tile.h) projects the transformed local bounds onto the two light axes. A completely separated interval skips the draw. The test allows a texel for snapping and keeps the full depth range, including off-camera casters. It retains instance batches because their placements and poses can span multiple tiles. Set `Lighting::cull_shadow_casters = false` to compare against the full draw list.
+For each ordinary mesh, [ShadowTile](vulkan/shadow_tile.h) projects the transformed local bounds onto the two light axes. A completely separated interval skips the draw. The test allows a texel for snapping and keeps the full depth range, including off-camera casters. The legacy path retains whole instance batches. GPU geometry tests each instance sphere against each tile independently. Set `Lighting::cull_shadow_casters = false` to compare against the full draw list.
 
 Call `app.enable_profiling(profile::Detail::shadows)` before the first draw for per-tile measurements. `app.stats().frame.previous_shadows` contains the completed submission's tile count, draw calls, triangle counts and masked subsets. Triangle counts include instance multiplicity before clipping. GPU durations are optional when the queue lacks timestamp support. With shadows disabled, the count is zero and there is no shadow duration. The default profiler requests only the frame's timestamp pair. Use `profile::Detail::cpu` for CPU scopes and instance counts without GPU timestamp commands. Select the detail level before the first frame and keep it for the session.
 

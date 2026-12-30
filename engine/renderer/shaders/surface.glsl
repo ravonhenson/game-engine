@@ -7,11 +7,8 @@ layout(location=3) in vec3 world;
 layout(location=4) in vec4 worldTangent;
 layout(location=5) in vec4 surface; // metallic, roughness, occlusion strength, normal scale
 layout(set=0,binding=1) uniform sampler2D shadowDepth;
-layout(set=1,binding=0) uniform sampler2D albedo;
-layout(set=1,binding=1) uniform sampler2D normals;
-layout(set=1,binding=2) uniform sampler2D metalRough;
-layout(set=1,binding=3) uniform sampler2D occlusion;
-layout(set=1,binding=4) uniform sampler2D emissiveMap;
+#define SURFACE_TEXTURES
+#include "texture_table.glsl"
 layout(location=6) flat in vec3 materialParams;
 layout(location=7) flat in uint surfaceFlags;
 layout(location=8) in float vertexOpacity;

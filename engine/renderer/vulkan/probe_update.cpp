@@ -66,8 +66,10 @@ VkResult RayFrame::prepareUpdate(Resources& r, const engine::ProbeRayRequest& re
         updateReadback.swap(next);
     }
 
-    const bool reuse =
-        history.current && !request.update->reset_history && settings_.compatible(history.settings);
+    stats.feedback_enabled = request.update->feedback;
+    const bool reuse       = history.current && !request.update->reset_history &&
+                       history.feedback == stats.feedback_enabled &&
+                       settings_.compatible(history.settings);
     previous = reuse ? history.current : nullptr;
     volume   = history.spare;
     if (!volume || volume->buffer.capacity != stats.volume_bytes) {
@@ -95,6 +97,7 @@ void RayFrame::publish(ProbeHistory& history, uint64_t submission) const {
     history.current    = volume;
     history.settings   = settings_;
     history.submission = submission;
+    history.feedback   = stats.feedback_enabled;
 }
 
 void RayFrame::copyUpdate(VkCommandBuffer cmd) const {

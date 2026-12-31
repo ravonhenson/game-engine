@@ -25,9 +25,15 @@ inline engine::ProbeGrid fitProbes(const engine::ModelInfo& scene, uint32_t reso
     return {origin, spacing, {w, h, d}};
 }
 
+struct ProbeCheckpoint {
+    uint32_t update;
+    Image control, feedback;
+};
+
 struct LiveProbes {
-    std::shared_ptr<const engine::ProbeVolume> first, last;
-    Image cold, accumulated;
+    std::shared_ptr<const engine::ProbeVolume> first, last, control;
+    Image cold, accumulated, controlImage;
+    std::vector<ProbeCheckpoint> checkpoints;
     uint32_t updates{};
 };
 
@@ -36,7 +42,7 @@ struct ProbeComparison {
         const char* name;
         engine::LightingView view;
         engine::trace::Layer layer;
-        Image off{}, on{}, cold{};
+        Image off{}, on{}, cold{}, control{};
     };
     using View  = engine::LightingView;
     using Layer = engine::trace::Layer;
@@ -45,11 +51,12 @@ struct ProbeComparison {
                                {"bounce", View::diffuse_bounce, Layer::diffuse_bounce},
                                {"emitters", View::diffuse_emitters, Layer::diffuse_emitters},
                                {"specular", View::reflected_specular, Layer::reflected_specular}}};
-    Image beauty, coverage, first;
+    Image beauty, coverage, first, controlBeauty;
+    std::vector<ProbeCheckpoint> checkpoints;
 
     void capture(Raster& renderer, engine::Lighting light,
                  std::shared_ptr<const engine::ProbeVolume> probes, const fs::path& root,
-                 uint32_t frames, const LiveProbes* live = nullptr) {
+                 uint32_t frames, LiveProbes* live = nullptr) {
         // The cluster pass and local lights are identical with and without GI.
         light.light_mode = engine::LightMode::clustered;
         auto preview     = [&](const char* mode) {
@@ -71,8 +78,8 @@ struct ProbeComparison {
             timings << std::setprecision(9)
                     << "gi,submission,width,height,scene_gpu_ms,frame_gpu_ms,upload_bytes\n";
         }
-        // Freeze the two GPU observations for the contribution and style passes.
-        // Their realistic HDR output must reproduce both live frames exactly.
+        // Freeze the GPU observations for the contribution and style passes.
+        // Their realistic HDR output must reproduce the live frames exactly.
         if (live) {
             light.probes = live->first;
             for (auto& term : terms)
@@ -81,6 +88,16 @@ struct ProbeComparison {
             if (first.pixels != live->cold.pixels)
                 throw std::runtime_error("Cold volume replay changed the live frame");
             preview("cold");
+            if (live->control) {
+                light.probes = live->control;
+                for (auto& term : terms)
+                    term.control = renderer.sample(light, term.view);
+                controlBeauty = renderer.sample(light, View::beauty);
+                if (controlBeauty.pixels != live->controlImage.pixels)
+                    throw std::runtime_error("Control volume replay changed the live frame");
+                preview("control");
+                checkpoints = std::move(live->checkpoints);
+            }
         }
         light.probes = std::move(probes);
         for (auto& term : terms)
@@ -88,6 +105,20 @@ struct ProbeComparison {
         beauty = renderer.sample(light, View::beauty);
         if (live && beauty.pixels != live->accumulated.pixels)
             throw std::runtime_error("Accumulated volume replay changed the live frame");
+        if (!controlBeauty.pixels.empty()) {
+            if (checkpoints.empty()) throw std::runtime_error("Missing feedback checkpoints");
+            for (const auto& term : terms) {
+                if (term.view != View::diffuse_bounce) {
+                    if (term.on.pixels != term.control.pixels)
+                        throw std::runtime_error(
+                            "Probe feedback changed an unrelated light component");
+                } else if (checkpoints.front().control.pixels != term.cold.pixels ||
+                           checkpoints.front().feedback.pixels != term.cold.pixels ||
+                           checkpoints.back().control.pixels != term.control.pixels ||
+                           checkpoints.back().feedback.pixels != term.on.pixels)
+                    throw std::runtime_error("Feedback replay changed a captured bounce image");
+            }
+        }
         coverage = renderer.sample(light, View::probe_coverage);
         preview("on");
         if (frames) {
@@ -105,13 +136,14 @@ struct ProbeComparison {
                    "luminance\n";
         auto common = [&](size_t i) { return visible[i] == 1 && baseline.coverage[i] > .999f; };
         auto compareTerm = [&](const std::string& name, const Image& ref, const Image& off,
-                               const Image& on, const Image& cold) {
-            Error a, b, c;
+                               const Image& on, const Image& cold, const Image& control) {
+            Error a, b, c, d;
             for (size_t i = 0; i < visible.size(); ++i)
                 if (common(i)) {
                     a.add(ref.pixels[i], off.pixels[i]);
                     b.add(ref.pixels[i], on.pixels[i]);
                     if (!cold.pixels.empty()) c.add(ref.pixels[i], cold.pixels[i]);
+                    if (!control.pixels.empty()) d.add(ref.pixels[i], control.pixels[i]);
                 }
             a.write(metrics, (name + "_off").c_str());
             b.write(metrics, (name + "_on").c_str());
@@ -119,29 +151,59 @@ struct ProbeComparison {
                 c.write(metrics, (name + "_cold").c_str());
                 save(root / ("probe-cold-" + name), cold, exposure);
             }
+            if (!control.pixels.empty()) {
+                d.write(metrics, (name + "_control").c_str());
+                save(root / ("probe-control-" + name), control, exposure);
+            }
             if (name != "beauty") {
                 save(root / ("probe-reference-" + name), ref, exposure);
                 save(root / ("probe-off-" + name), off, exposure);
             }
             save(root / ("probe-on-" + name), on, exposure);
         };
-        compareTerm("beauty", reference, baseline.lit, beauty, first);
+        compareTerm("beauty", reference, baseline.lit, beauty, first, controlBeauty);
         Image ref{reference.width, reference.height, {}};
         ref.pixels.resize(visible.size());
-        Image off = ref, on = ref, cold;
+        Image off = ref, on = ref, cold, control;
+        if (!controlBeauty.pixels.empty()) control = ref;
         if (!first.pixels.empty()) cold = ref;
         for (const auto& term : terms) {
             const auto image = tracer.image(term.layer);
-            compareTerm(term.name, image, term.off, term.on, term.cold);
+            compareTerm(term.name, image, term.off, term.on, term.cold, term.control);
+            if (term.view == View::diffuse_bounce && !checkpoints.empty()) {
+                std::ofstream out;
+                out.exceptions(std::ios::failbit | std::ios::badbit);
+                out.open(root / "feedback-convergence.csv");
+                out << std::setprecision(10)
+                    << "update,opaque_pixels,reference_luminance,control_luminance,feedback_"
+                       "luminance,control_mae,feedback_mae\n";
+                for (const auto& sample : checkpoints) {
+                    Error a, b;
+                    for (size_t i = 0; i < visible.size(); ++i)
+                        if (common(i)) {
+                            a.add(image.pixels[i], sample.control.pixels[i]);
+                            b.add(image.pixels[i], sample.feedback.pixels[i]);
+                        }
+                    const double n = double(a.count);
+                    out << sample.update << ',' << a.count << ',' << a.ref / n << ',' << a.test / n
+                        << ',' << b.test / n << ',' << a.mae / (3 * n) << ',' << b.mae / (3 * n)
+                        << '\n';
+                }
+                out.close();
+            }
             if (term.view == View::direct || term.view == View::reflected_specular) continue;
             for (size_t i = 0; i < visible.size(); ++i) {
                 ref.pixels[i] = ref.pixels[i] + image.pixels[i];
                 off.pixels[i] = off.pixels[i] + term.off.pixels[i];
                 on.pixels[i]  = on.pixels[i] + term.on.pixels[i];
                 if (!cold.pixels.empty()) cold.pixels[i] = cold.pixels[i] + term.cold.pixels[i];
+                if (!control.pixels.empty())
+                    control.pixels[i] = control.pixels[i] + term.control.pixels[i];
             }
         }
-        compareTerm("diffuse", ref, off, on, cold);
+        compareTerm("diffuse", ref, off, on, cold, control);
+        if (!control.pixels.empty())
+            save(root / "probe-error-control", difference(ref, control, true), exposure);
         if (!cold.pixels.empty())
             save(root / "probe-error-cold", difference(ref, cold, true), exposure);
         save(root / "probe-error-off", difference(ref, off, true), exposure);

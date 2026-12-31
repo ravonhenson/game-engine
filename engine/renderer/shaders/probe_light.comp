@@ -7,6 +7,8 @@
 #define FRAME_SET 1
 #include "frame.glsl"
 #include "punctual.glsl"
+#define PROBE_SOURCE params.previous.data
+#include "probes.glsl"
 
 layout(local_size_x=64) in;
 layout(set=0,binding=2,std430) readonly buffer Results { RayHit hits[]; };
@@ -179,6 +181,18 @@ vec3 illuminate(Surface s,vec3 wo,uint key) {
     return result;
 }
 
+// The volume already stores irradiance / pi. Reflect it once at this hit.
+// The dielectric F0 leaves at most 96% diffuse reflectance. Keep even HDR
+// material tints passive in the recurrence without clipping incoming radiance.
+vec3 reflectedProbeLight(Surface s) {
+    vec3 receiver=clamp((1.-s.f0)*s.diffuse,vec3(0),vec3(.96));
+    if (!any(greaterThan(receiver,vec3(0)))) return vec3(0);
+    ProbeResult previous=sampleProbes(s.point,s.normal,s.face);
+    // A miss already samples the sky. Outside the grid and behind blockers
+    // the previous volume supplies no extra light.
+    return receiver*probeTotal(previous);
+}
+
 // Band zero stores the input panorama. For the procedural sky the CPU tracer
 // evaluates the function directly. Filtering a low-resolution lat-long atlas
 // would smear its discontinuity across the horizon and leak sky below it.
@@ -223,6 +237,7 @@ void main() {
             uint key=rayKey(scramble(probe^scramble(params.seed)),lane);
             Surface s=surfaceAt(hit,obj,-dir,obs.emission);
             obs.light=illuminate(s,-dir,scramble(key^0x5831d9a1u));
+            if (params.historyWeight>0.) obs.light+=reflectedProbeLight(s);
         }
     }
     params.observations.rays[i]=obs;

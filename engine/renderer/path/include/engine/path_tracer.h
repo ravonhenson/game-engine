@@ -76,12 +76,13 @@ public:
     // to isolate traversal error from differences in shader math.
     std::vector<ProbeRayHit> trace_probe_rays(const ProbeRaySettings& settings,
                                               std::span<const Vec3> directions = {}) const;
-    // CPU reference for the live first-hit lighting pass. No feedback, extra
-    // emitter samples or camera effects. Accepts the renderer's optional primary.
+    // Replay live hit lighting, optionally with the previous accepted volume
+    // on this grid. Null reproduces first-hit lighting. Leaves camera film intact.
     std::vector<ProbeRadiance> light_probe_rays(const ProbeRaySettings& settings,
                                                 const Lighting& lighting,
                                                 std::span<const Vec3> directions = {},
-                                                PointLight primary               = {}) const;
+                                                PointLight primary               = {},
+                                                const ProbeVolume* previous      = nullptr) const;
     // Offline ground truth input for the real-time lookup. Each pass traces
     // 64 directions at every center without reading or modifying the film.
     std::shared_ptr<const ProbeVolume> fill_probes(const ProbeGrid& grid, const Lighting& lighting,

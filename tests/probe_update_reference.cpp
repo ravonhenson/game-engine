@@ -98,6 +98,50 @@ int grazing() {
     return 0;
 }
 
+int feedback() {
+    Scene scene;
+    auto& surface             = add(scene, -.25f);
+    surface.material.tint     = {.5f, .25f, .125f};
+    surface.material.emissive = {.8f, .1f, .25f};
+    ProbeRaySettings cfg;
+    std::vector<Probe> probes(cfg.grid.size());
+    for (auto& p : probes) {
+        for (auto& l : p.light)
+            l = {{2, 0, 0}, {0, 3, 0}, {0, 0, 4}};
+        for (auto& m : p.distance)
+            m = {2, 4};
+    }
+    const ProbeVolume prior(cfg.grid, probes);
+    const auto light = dark();
+    std::vector<Vec3> rays(cfg.grid.size() * 64, {0, 0, -1});
+    auto replay = [&](const ProbeVolume* history) {
+        return PathTracer(scene, 1).light_probe_rays(cfg, light, rays, {}, history).front();
+    };
+    CHECK(replay(nullptr).light == Vec3{});
+    const auto r = replay(&prior);
+    CHECK(close(r.light, {.96f, .72f, .48f}) && r.emission == surface.material.emissive);
+    for (auto& p : probes)
+        for (auto& m : p.distance)
+            m = {};
+    const ProbeVolume blocked(cfg.grid, probes);
+    CHECK(replay(&blocked).light == Vec3{});
+    surface.material.metallic = 1;
+    CHECK(replay(&prior).light == Vec3{});
+    surface.material.metallic = 0;
+    surface.material.tint     = white * 8;
+    CHECK(close(replay(&prior).light, {1.92f, 2.88f, 3.84f}));
+    surface.material.unlit = true;
+    CHECK(replay(&prior).light == Vec3{} && replay(&prior).emission == Vec3{});
+    surface.material.unlit = false;
+    surface.position.z     = -1;
+    CHECK(replay(&prior).light == Vec3{});  // Outside the probe grid.
+    surface.position.z = 2;
+    CHECK(replay(&prior).distance < 0 && replay(&prior).light == Vec3{});
+    cfg.grid.spacing = 2;
+    CHECK(rejects([&] { replay(&prior); }));
+    return 0;
+}
+
 int blend() {
     ProbeRaySettings s;
     const size_t n = s.grid.size() * 64;
@@ -132,5 +176,5 @@ int blend() {
 }
 }  // namespace
 int main() {
-    return lit() || grazing() || blend();
+    return lit() || grazing() || feedback() || blend();
 }

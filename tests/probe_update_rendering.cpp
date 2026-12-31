@@ -13,6 +13,39 @@ bool pass(const Engine& app, std::string_view name) {
     return std::ranges::any_of(graph.plan.steps,
                                [&](const auto& step) { return step.name == name; });
 }
+// The hit shader reads history by device address. Check the compiled
+// dependency explicitly, including when the control delays that read.
+bool validHistoryReads(const Engine& app) {
+    using namespace engine::graph;
+    const auto plan  = app.inspect_graph().plan;
+    const auto stats = app.stats().probe_rays;
+    const auto prior =
+        std::ranges::find(plan.resources, "Previous diffuse probes", &Resource::name);
+    if (!stats.history_submission) return prior == plan.resources.end();
+    if (prior == plan.resources.end() || prior->initial != Access::computeWrite) return false;
+    const auto id    = static_cast<ResourceId>(prior - plan.resources.begin());
+    const auto first = stats.feedback_enabled ? "Light probe hits" : "Blend probe volume";
+    unsigned reads   = 0;
+    bool visible     = false;
+    for (const auto& step : plan.steps) {
+        for (auto use : step.uses)
+            if (use.resource == id) {
+                if (use.access != Access::computeRead ||
+                    step.name != (reads ? "Blend probe volume" : first))
+                    return false;
+                ++reads;
+            }
+        for (auto barrier : step.barriers)
+            if (barrier.resource == id) {
+                // The graph can also repeat the original write dependency
+                // for a later buffer consumer. The first read must be covered.
+                if (barrier.before != Access::computeWrite || barrier.after != Access::computeRead)
+                    return false;
+                if (step.name == first) visible = true;
+            }
+    }
+    return reads == (stats.feedback_enabled ? 2u : 1u) && visible;
+}
 float error(Vec3 a, Vec3 b) {
     if (!std::isfinite(a.x + a.y + a.z + b.x + b.y + b.z)) return 1.e10f;
     return std::max({std::abs(a.x - b.x), std::abs(a.y - b.y), std::abs(a.z - b.z)});
@@ -100,11 +133,11 @@ int parity(Engine& app) {
     CHECK(first.probe_rays.updated && first.probe_rays.update_readback &&
           first.probe_rays.readback && first.probe_rays.history_submission == 0 &&
           first.probe_rays.volume_bytes == settings.grid.size() * sizeof(Probe));
-    CHECK(!first.uploads.probe_volumes && result.volume);
+    CHECK(!first.uploads.probe_volumes && result.volume && validHistoryReads(app));
     auto verify = [&](const ProbeVolume* previous) -> bool {
         PathTracer reference(scene, 4);
-        auto expected =
-            reference.light_probe_rays(request.settings, lighting, paths.directions, primary);
+        auto expected = reference.light_probe_rays(request.settings, lighting, paths.directions,
+                                                   primary, previous);
         if (result.rays.size() != expected.size() || paths.hits.size() != expected.size())
             return false;
         float light = 0, emission = 0, distance = 0;
@@ -134,7 +167,7 @@ int parity(Engine& app) {
     lighting.points                  = {};
     scene.draws[1].material.emission = draws[1].material.emission = 1.45f;
     CHECK(run() && verify(prior.get()));
-    CHECK(app.stats().probe_rays.history_submission == first.submitted);
+    CHECK(app.stats().probe_rays.history_submission == first.submitted && validHistoryReads(app));
     ++request.settings.pass;
     request.settings.mask = 2;
     CHECK(run() && !app.stats().probe_rays.history_submission && verify(nullptr));
@@ -260,6 +293,7 @@ int posed(Engine& app) {
             poses[1] = model_matrix({}, {1, 1, 1}, .53f);
             if (app.stats().gpu_geometry) lighting.geometry = GeometryMode::gpu;
         }
+        const auto previous = output.volume;
         CHECK(app.render({}, {}, {}, lighting, nullptr, population));
         auto frozen = scene;
         frozen.draws.clear();
@@ -269,8 +303,9 @@ int posed(Engine& app) {
                                              poses[actor.pose]);
             frozen.draws.push_back(d);
         }
-        auto reference = PathTracer(std::move(frozen), 2)
-                             .light_probe_rays(request.settings, lighting, paths.directions);
+        auto reference =
+            PathTracer(std::move(frozen), 2)
+                .light_probe_rays(request.settings, lighting, paths.directions, {}, previous.get());
         unsigned lit = 0;
         CHECK(reference.size() == output.rays.size());
         for (size_t i = 0; i < reference.size(); ++i) {
@@ -357,6 +392,16 @@ int history(Engine& app) {
     update.reset_history = false;
     CHECK(run() && app.stats().probe_rays.history_submission &&
           app.inspect_graph().previous_temporal);
+    update.feedback = false;
+    CHECK(run() && !app.stats().probe_rays.history_submission &&
+          !app.stats().probe_rays.feedback_enabled && !app.inspect_graph().previous_temporal);
+    CHECK(run() && app.stats().probe_rays.history_submission &&
+          app.inspect_graph().previous_temporal);
+    CHECK(validHistoryReads(app));
+    update.feedback = true;
+    CHECK(run() && !app.stats().probe_rays.history_submission &&
+          app.stats().probe_rays.feedback_enabled && !app.inspect_graph().previous_temporal);
+    CHECK(validHistoryReads(app));
     request.settings.grid.origin.x += .5f;
     CHECK(run() && !app.stats().probe_rays.history_submission &&
           !app.inspect_graph().previous_temporal);
@@ -413,8 +458,12 @@ int styles(Engine& app) {
             return app.render({}, draws, {}, lighting, nullptr, {}, &hdr);
         };
         CHECK(capture(off));
-        lighting.probe_rays = &request;
-        CHECK(capture(live) && result.volume);
+        lighting.probe_rays  = &request;
+        update.reset_history = true;
+        CHECK(capture(live) && result.volume && !app.stats().probe_rays.history_submission);
+        update.reset_history = false;
+        CHECK(capture(live) && app.stats().probe_rays.feedback_enabled &&
+              app.stats().probe_rays.history_submission == app.stats().submitted - 1);
         lighting.probe_rays = nullptr;
         lighting.probes     = result.volume;
         CHECK(capture(replay) && live.rgba == replay.rgba);
@@ -430,6 +479,114 @@ int styles(Engine& app) {
     return 0;
 }
 
+// A closed box with uniform emission has a known solution when every hit sees
+// at least one probe. Keep the rays fixed to isolate the recurrence from
+// visibility changes at edges. Red uses an overbright tint, green
+// converges in a few hundred frames, and blue absorbs all incident light.
+int cavity(Engine& app) {
+    Scene scene;
+    constexpr Vec3 source{.2f, 1.25f, .75f}, tint{2, .5f, 0};
+    auto wall = [&](Vec3 u, Vec3 v) {
+        auto& item = add(scene, 0);
+        const Vec3 n{u.y * v.z - u.z * v.y, u.z * v.x - u.x * v.z, u.x * v.y - u.y * v.x};
+        item.world_matrix =
+            Mat4{u.x, u.y, u.z, 0, v.x, v.y, v.z, 0, n.x, n.y, n.z, 0, -n.x, -n.y, -n.z, 1};
+        item.material.tint     = tint;
+        item.material.emissive = source;
+    };
+    const Vec3 x{1, 0, 0}, y{0, 1, 0}, z{0, 0, 1};
+    wall(x, y);
+    wall(y, x);
+    wall(y, z);
+    wall(z, y);
+    wall(x, z);
+    wall(z, x);
+    auto draws = app.upload_scene(scene);
+    CHECK(draws.size() == 6);
+    ProbeUpdateCapture output;
+    ProbeUpdate update;
+    ProbeRayRequest query{{{{-.625f, -.625f, -.625f}, 1.25f, {2, 2, 2}}, 156}, nullptr, &update};
+    auto light    = dark();
+    light.shadows = light.antialiasing = false;
+    light.probe_rays                   = &query;
+    constexpr unsigned stop = 256, tail = 128;
+    double r = 0, g = 0, b = 0;
+    float worst = 0;
+    for (unsigned i = 0; i <= stop + tail; ++i) {
+        // Total(n+1) = .97 Total(n) + .03 (emission + reflectance Total(n)).
+        // Removing emission must still allow old energy to bounce and decay.
+        const auto input = i < stop ? source : Vec3{};
+        const Vec3 reflected{float(.96 * r), float(.48 * g), 0};
+        r = i ? .97 * r + .03 * (input.x + .96 * r) : input.x;
+        g = i ? .97 * g + .03 * (input.y + .48 * g) : input.y;
+        b = i ? .97 * b + .03 * input.z : input.z;
+        if (i == stop)
+            for (auto& d : draws)
+                d.material.emissive = {};
+        const bool capture = i < 3 || i % 32 == 0 || i + 1 == stop;
+        update.readback    = capture ? &output : nullptr;
+        const auto prior   = app.stats().submitted;
+        CHECK(app.render({}, draws, {}, light));
+        const auto stats = app.stats().probe_rays;
+        CHECK(stats.feedback_enabled && stats.history_submission == (i ? prior : 0) &&
+              !stats.readback && stats.update_readback == capture);
+        if (!capture) continue;
+        CHECK(output.volume && output.rays.size() == 512);
+        for (const auto& ray : output.rays) {
+            CHECK(ray.distance >= 0 && close(ray.emission, input));
+            worst = std::max(worst, error(ray.light, reflected));
+        }
+        const Vec3 total{float(r), float(g), float(b)};
+        for (const auto& probe : output.volume->data())
+            for (const auto& l : probe.light) {
+                CHECK(l.sky == Vec3{} && l.bounce.z == 0 && l.total().x < 5.001f);
+                worst = std::max(worst, error(l.total(), total));
+            }
+        const auto value = output.volume->data()[0].light[0].total();
+        std::cout << "Cavity " << app.stats().frames_in_flight << " slots  update " << i + 1
+                  << "  total " << value.x << " " << value.y << " " << value.z << "  max error "
+                  << worst << "\n";
+        CHECK(worst < .0001f);
+    }
+    // Reset with the light still off. No stale energy may appear.
+    update.reset_history = true;
+    CHECK(app.render({}, draws, {}, light) && !app.stats().probe_rays.history_submission);
+    for (const auto& p : output.volume->data())
+        for (const auto& l : p.light)
+            CHECK(l.total() == Vec3{});
+    // With rotation, a wall hit near an edge can lose all visible neighbors.
+    // Replay the entire chain on the CPU using its own intersections, light,
+    // moments and history. Only the directions come from the GPU.
+    for (auto& d : draws)
+        d.material.emissive = source;
+    ProbeRayCapture paths;
+    query.readback = &paths;
+    const PathTracer reference(scene, 2);
+    std::shared_ptr<const ProbeVolume> oracle;
+    unsigned rejected = 0;
+    float rayError    = 0;
+    for (unsigned i = 0; i < 16; ++i) {
+        query.settings.pass  = i;
+        update.reset_history = i == 0;
+        CHECK(app.render({}, draws, {}, light));
+        const auto rays =
+            reference.light_probe_rays(query.settings, light, paths.directions, {}, oracle.get());
+        CHECK(rays.size() == output.rays.size() && output.volume);
+        for (size_t j = 0; j < rays.size(); ++j) {
+            CHECK(rays[j].distance >= 0 && output.rays[j].distance >= 0);
+            if (i && rays[j].light == Vec3{}) ++rejected;
+            rayError = std::max(rayError, error(output.rays[j].light, rays[j].light));
+        }
+        oracle = blend_probe_rays(query.settings, rays, paths.directions, oracle.get(), 2);
+        CHECK(same(*oracle, *output.volume, .0001f));
+    }
+    std::cout << "Rotating cavity  rejected " << rejected << " of " << 15 * 512
+              << "  max light error " << rayError << '\n';
+    CHECK(rayError < .0001f && rejected < 15 * 512 / 100);
+    CHECK(app.release_assets());
+    return 0;
+}
+
 int single() {
     Engine app;
     RendererOptions opt;
@@ -438,6 +595,7 @@ int single() {
     opt.indexed_textures = false;
     CHECK(app.open(164, 100, "Single-slot probe history", {}, nullptr, nullptr, opt));
     CHECK(app.stats().ray_queries);
+    CHECK(cavity(app) == 0);
     return history(app);
 }
 int check(bool required, bool fallback) {
@@ -461,6 +619,7 @@ int check(bool required, bool fallback) {
     CHECK(blockers(app) == 0);
     CHECK(posed(app) == 0);
     CHECK(styles(app) == 0);
+    CHECK(cavity(app) == 0);
     CHECK(history(app) == 0);
     return 0;
 }

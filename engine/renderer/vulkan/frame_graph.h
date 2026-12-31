@@ -123,7 +123,8 @@ private:
         bool driven, occlusion, predict, priorDepth, geometryStats;
         bool history, previous, recycled;
         bool lights, probes, reuseDepth, clustered, clusterStats, linear;
-        bool rayDispatch, raySkin, acceleration, rayReadback, update, probeHistory, updateReadback;
+        bool rayDispatch, raySkin, acceleration, rayReadback, update, probeHistory, feedback,
+            updateReadback;
         bool taa, temporalPrevious, temporalRecycled, diagnostics, transparency;
         uint32_t width, height;
         auto operator<=>(const Key&) const = default;
@@ -216,17 +217,19 @@ private:
         engine::EffectId effect;
         engine::LightingView view;
         std::shared_ptr<const engine::ProbeVolume> probes;
-        bool live{};
+        bool live{}, feedback{};
         engine::ProbeRaySettings settings{};
         bool operator==(const Shading& other) const {
             return effect == other.effect && view == other.view && probes == other.probes &&
-                   live == other.live && (!live || settings.compatible(other.settings));
+                   live == other.live && feedback == other.feedback &&
+                   (!live || settings.compatible(other.settings));
         }
     };
     static Shading shading(const engine::Lighting& lighting) {
         Shading result{lighting.effect, lighting.lighting_view, lighting.probes};
         if (const auto* rays = lighting.probe_rays; rays && rays->update) {
             result.live     = true;
+            result.feedback = rays->update->feedback;
             result.settings = rays->settings;
         }
         return result;

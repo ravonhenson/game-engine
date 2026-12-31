@@ -49,6 +49,7 @@ struct ProbeHistory {
     engine::ProbeRaySettings settings;
     std::shared_ptr<ProbeUpload> current, spare;
     uint64_t submission{};
+    bool feedback{};
 };
 
 // Scratch resources belong to a retired frame slot. Bottom levels are

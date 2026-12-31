@@ -221,7 +221,9 @@ std::vector<ProbeRayHit> traceProbes(const World& world, unsigned workers,
 
 std::vector<ProbeRadiance> lightProbes(const World& world, unsigned workers,
                                        const ProbeRaySettings& settings, const Lighting& lighting,
-                                       std::span<const Vec3> replay, PointLight primary) {
+                                       std::span<const Vec3> replay, PointLight primary,
+                                       const ProbeVolume* previous) {
+    require(!previous || previous->grid() == settings.grid, "Mismatched probe feedback grid");
     const auto count = validateReplay(settings, replay);
     auto source      = lighting;
     source.effect    = {};
@@ -240,7 +242,7 @@ std::vector<ProbeRadiance> lightProbes(const World& world, unsigned workers,
         for (uint32_t lane = 0; lane < rays; ++lane) {
             const ProbeQuery query{rayKey(key, settings.pass, lane), settings.mask};
             results[size_t(i) * rays + lane] = lightProbeHit(
-                world, frame, {origin, directions[lane]}, settings.max_distance, query);
+                world, frame, {origin, directions[lane]}, settings.max_distance, query, previous);
         }
     });
     return results;

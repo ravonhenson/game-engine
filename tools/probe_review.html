@@ -47,7 +47,16 @@ h2{font-size:19px;font-weight:600}
 #gpu strong{display:block;color:var(--green);font-size:19px;font-weight:570}
 #gpu>div{border-left:1px solid var(--edge);padding-left:15px}
 #replay{border-top:1px solid var(--edge);margin-top:15px;padding-top:14px}
-#replay a{color:var(--green);text-decoration:underline;text-underline-offset:3px}
+#history{border-top:1px solid var(--edge);padding-top:14px;margin:14px 0}
+#history h2{font-size:17px}#history select{padding:4px 6px;font-size:13px}
+#history p{margin-top:5px}
+#curve{display:block;width:100%;aspect-ratio:330/129;cursor:crosshair;margin:8px 0 4px;touch-action:pan-y;border-radius:5px}
+#checkpoint{font-size:14px;font-weight:550}
+#legend{display:flex;justify-content:space-between;gap:5px;flex-wrap:wrap;margin-top:6px;font-size:12px}
+#legend,#checkpoint{font-variant-numeric:tabular-nums}
+#legend b{display:block;font-size:15px;font-weight:560}
+#target{color:#a9caee}
+#history a,#replay a{color:var(--green);text-decoration:underline;text-underline-offset:3px}
 #replay summary{cursor:pointer;font-size:14px;font-weight:620;color:#e8f1ed}
 #tracePlot{display:block;width:100%;height:80px;cursor:crosshair;margin:10px 0 5px;touch-action:none}
 #tracePoint,#traceSummary{font-variant-numeric:tabular-nums}
@@ -103,6 +112,14 @@ tr.active{background:#27353b;font-weight:650}
 <div class="line"><h2>RGB error</h2><select id="measure" aria-label="Error metric"><option value="mae_rgb">MAE</option><option value="rmse_rgb">RMSE</option></select></div>
 <table><thead><tr><th>Contribution</th><th>GI off</th><th id="coldHead" hidden>First</th><th id="resultHead">GI on</th></tr></thead><tbody id="rows"></tbody></table>
 <p id="mask" class="sub"></p>
+<div id="history" hidden>
+<div class="line"><h2>Bounce over time</h2><select id="quantity" aria-label="Bounce over time"><option value="luminance">Luminance</option><option value="mae">RGB MAE</option></select></div>
+<p class="sub">Same ray rotations and 97% history on both sides.</p>
+<canvas id="curve" width="660" height="258" tabindex="0" role="slider" aria-label="Bounce checkpoint. Use arrow keys to compare updates." aria-valuemin="1"></canvas>
+<div class="line"><strong id="checkpoint"></strong><a id="trajectory" class="sub">CSV</a></div>
+<div id="legend"><span class="warm">Feedback off <b id="from"></b></span><span class="good">Feedback on <b id="to"></b></span><span id="target">Reference <b id="goal"></b></span></div>
+<p id="trend" class="sub"></p>
+</div>
 <div id="detail"><h2 id="source">CPU probe fill</h2><p id="grid"></p><p id="timing" class="sub"></p><p id="visibility" class="sub"></p></div>
 <details id="replay" hidden open>
 <summary>GPU time and CPU checks</summary>
@@ -111,6 +128,7 @@ tr.active{background:#27353b;font-weight:650}
 <div class="sub" id="tracePoint"></div>
 <p class="sub" id="traceSummary"></p><p class="sub" id="replayText"></p>
 <table><thead><tr><th>Ray lighting</th><th>RGB MAE</th><th>Peak</th></tr></thead><tbody id="rayErrors"></tbody></table>
+<p id="controlTiming" class="sub" hidden>Feedback off &nbsp; <a id="controlTimes">Timings</a> &nbsp; <a id="controlChecks">CPU checks</a></p>
 <p class="sub"><a id="times">Timings</a> &nbsp; <a id="comparison">CPU checks</a> &nbsp; <a id="worst">Worst rays</a> &nbsp; <a id="command">Run details</a></p>
 </details>
 <div id="sample"><h2>Pixel luminance</h2><p class="hint">Move over the image to compare linear values.</p><div id="readout"></div></div>
@@ -137,7 +155,7 @@ coverage:'Yellow and white indicate coverage with at least one visible probe. Re
 toon:'Probe light enters the toon shading as diffuse fill. These are resolved frames with the same direct lights and style settings. The error table measures the realistic shader.',
 zine:'Probe lighting changes the printed tone. Ink, print layer and depth stay independent. The error table measures the realistic shader.'};
 const styles={pbr:'Realistic',toon:'Toon',zine:'Zine'},sides={off:'GI off',on:'GI on',reference:'Path traced'};
-const pairs=[['off','on'],['on','reference'],['off','reference'],['cold','on'],['cold','reference']];
+const pairs=[['off','on'],['on','reference'],['off','reference'],['cold','on'],['cold','reference'],['control','on'],['control','reference']];
 const liveNotes={
   beauty:'The live volume adds visible sky, emissive surfaces and one reflection of sun or local light. Camera shading still uses environment reflections and unshadowed local lights.',
   bounce:'This layer shows light from the sun, point lights and spotlights reflected at the first ray hit. Further reflections, including bounced sky and panel light, require probe feedback.',
@@ -145,15 +163,25 @@ const liveNotes={
   diffuse:'Diffuse sky, one reflection of sun and local lights, and visible emitters. The path tracer also includes further bounces.',
   sky:'Incoming sky at the receiver. Probe visibility darkens sheltered surfaces. Bounced sky is a later step.'
 };
-let traceIndex=0;
+const feedbackNotes={
+  added:'Light contributed by feedback alone. This subtracts the two linear Bounce images before exposure. The error table compares their full bounce estimates to the path tracer.',
+  beauty:'Both live views trace the same 64 rays per probe. With feedback, surfaces also reflect diffuse light from the preceding update. Select Bounce to isolate the change.',
+  bounce:'Light reflected from other surfaces. The first hit receives sun and local lights in both runs. Feedback adds another diffuse reflection of the previous sky, emitter and bounce light.',
+  diffuse:'Diffuse light from sky, emissive surfaces and reflections. Only the reflected contribution changes when you toggle feedback.',
+  sky:'Sky visible to the receiver. Light reflected from the sky by other surfaces appears under Bounce.',
+  emitters:'Illumination arriving directly from emissive surfaces. Select Bounce for the same light after a reflection.',
+};
+let traceIndex=0,paired=false;
 function configurePairs(run,noReference){
-  const selector=$('pair'), active=Number(selector.value);
+  const selector=$('pair'),hasPair=!!run.live?.control;
+  const active=hasPair&&!paired?5:Number(selector.value);
+  paired=hasPair;
   const choices=pairs.flatMap((p,i)=>{
-    if(!run.live&&i>=3 || noReference&&p.includes('reference'))return [];
+    if(!run.live&&i>=3 || !hasPair&&p.includes('control') || noReference&&p.includes('reference'))return [];
     return [new Option(p.map(k=>sides[k]).join(' / '),i)];
   });
   selector.replaceChildren(...choices);
-  selector.value=choices.some(o=>Number(o.value)===active)?active:0;
+  selector.value=choices.some(o=>Number(o.value)===active)?active:hasPair?5:0;
 }
 let scene=0,style='pbr',term='beauty',flip=false,cut=48,channels=new Map(),spot=[.5,.5];
 const fmt=n=>n===0?'0':n>=.0001&&n<1000?Number(n.toPrecision(4)).toString():n.toExponential(2);
@@ -172,6 +200,10 @@ function wipe(x){
   $('frame').style.setProperty('--cut',cut+'%');$('slider').value=cut;
 }
 function channel(key){
+  if(!channels.has(key)&&key==='added'){
+    const on=channel('bounce_on'),off=channel('bounce_control');
+    channels.set(key,on.map((v,i)=>v-off[i]));
+  }
   if(!channels.has(key)){
     const data=atob(runs[scene].images[key].rgb);
     const bytes=new Uint8Array(data.length);
@@ -187,7 +219,7 @@ function display(x){
 }
 function show(id,key){
   const run=runs[scene],record=run.images[key];
-  if(!record.rgb){
+  if(key!=='added'&&!record.rgb){
     const img=new Image();img.alt=key.replaceAll('_',' ');img.src=record.png;
     $(id).replaceChildren(img);return;
   }
@@ -208,9 +240,11 @@ function meter(u,v){
   const {width:w,height:h}=runs[scene],x=Math.min(w-1,Math.max(0,Math.floor(u*w))),y=Math.min(h-1,Math.max(0,Math.floor(v*h)));
   const i=3*((h-1-y)*w+x);
   const lines=['x '+x+'   y '+y];
-  for(const [side,label] of Object.entries(sides)){
-    if(!runs[scene].images[term+'_'+side])continue;
-    const src=channel(term+'_'+side);
+  for(const side of ['off','cold','control','on','reference','added']){
+    const label=side==='added'?'Added light':sides[side];
+    const key=side==='added'?side:(term==='added'?'bounce':term)+'_'+side;
+    if(side==='added'?!paired||!['bounce','added'].includes(term):!runs[scene].images[key])continue;
+    const src=channel(key);
     const l=.2126*src[i]+.7152*src[i+1]+.0722*src[i+2];
     lines.push(label.padEnd(15)+fmt(l));
   }
@@ -219,45 +253,51 @@ function meter(u,v){
 let autoExposure=Boolean(runs[0].live);
 function images(){
   const run=runs[scene],mode=style==='pbr'?term:style;
-  const single=mode==='coverage',noReference=single||mode==='error'||style!=='pbr';
+  const added=mode==='added',single=mode==='coverage'||added,noReference=single||mode==='error'||style!=='pbr';
   configurePairs(run,noReference);
   $('pair').hidden=single || (noReference&&!run.live);
   $('slider').hidden=$('divider').hidden=$('swap').hidden=$('right').hidden=single;
   const pair=pairs[Number($('pair').value)].slice();
   if(flip)pair.reverse();
-  const [a,b]=pair.map(s=>single?'coverage':mode+'_'+s);
-  $('sample').hidden=noReference||!run.images[a].rgb;
-  $('exposure').hidden=single||!run.images[a].rgb;
+  const [a,b]=pair.map(s=>single?mode:mode+'_'+s);
+  $('sample').hidden=!added&&(noReference||!run.images[a].rgb);
+  $('exposure').hidden=!added&&(single||!run.images[a].rgb);
   $('autoEV').setAttribute('aria-pressed',String(autoExposure));
   if(autoExposure){
     const m=run.metrics[(mode==='error'?'diffuse':mode)+'_on'];
-    const gain=m&&m.reference_luminance*run.exposure;
+    const gain=added?(run.metrics.bounce_on.vulkan_luminance-run.metrics.bounce_control.vulkan_luminance)*run.exposure:m&&m.reference_luminance*run.exposure;
     const lift=gain>0 ? Math.round(4*Math.log2(.12/gain))/4 : 0;
     $('ev').value=Math.min(6,Math.max(0,lift));
   }
   $('stops').textContent=Number($('ev').value).toFixed(2)+' EV';
-  $('left').textContent=single?'Probe coverage':sides[pair[0]];
+  $('left').textContent=added?'Added light':single?'Probe coverage':sides[pair[0]];
   $('right').textContent=sides[pair[1]];
   $('a').hidden=single;
   if(!single)show('a',a);
   show('b',b);
-  let note=run.live&&liveNotes[mode]||notes[mode];
-  if(run.live && mode==='bounce' && run.scene==='room')
+  let note=paired?feedbackNotes[mode]||notes[mode]:run.live&&liveNotes[mode]||notes[mode];
+  if(paired && mode==='bounce' && run.scene==='room')
+    note='The ceiling panel is the only light source. Without feedback, its direct light appears under Emitters and this layer stays black. Feedback lets the floor, walls and objects reflect that light.';
+  else if(run.live && mode==='bounce' && run.scene==='room')
     note='The ceiling panel contributes under Emitters. This room has no sun or punctual lights. Reflected panel light needs the next feedback step, so the live bounce layer is black.';
   if(run.live && pair.includes('cold') && !single)
     note+=' The first update uses all 64 rays at full weight. Later updates keep 97% of the previous volume.';
   if(autoExposure && !$('exposure').hidden && Number($('ev').value)>0)
-    note+=' Auto exposure lifts both images equally. Error and pixel values stay scene-linear.';
+    note+=added?' Auto exposure uses the mean increase in bounce light.':' Auto exposure lifts both images equally. Error and pixel values stay scene-linear.';
   $('note').textContent=note;
   meter(...spot);
 }
 function metrics(){
   const run=runs[scene],m=run.metrics,key=$('measure').value;
-  const which=style!=='pbr'||term==='error'||term==='coverage'?'diffuse':term;
-  const first=run.live&&Number($('pair').value)>=3;
-  const change=$('change'),a=m[which+(first?'_cold':'_off')][key],b=m[which+'_on'][key];
-  $('baseLabel').textContent=first?'First update':'GI off';
-  $('resultHead').textContent=run.live?'Live':'GI on';
+  const added=style==='pbr'&&term==='added';
+  const which=added?'bounce':style!=='pbr'||term==='error'||term==='coverage'?'diffuse':term;
+  const pair=added?['control','on']:pairs[Number($('pair').value)];
+  const first=pair.includes('cold'),base=first?'cold':paired&&!pair.includes('off')?'control':'off';
+  const middle=paired&&!first?'control':'cold';
+  const change=$('change'),a=m[which+'_'+base][key],b=m[which+'_on'][key];
+  $('baseLabel').textContent=sides[base];
+  $('coldHead').textContent=middle==='cold'?'First':'Feedback off';
+  $('resultHead').textContent=paired?'On':run.live?'Live':'GI on';
   $('resultLabel').textContent=sides.on;
   $('coldHead').hidden=!run.live;
   change.className=a===b?'':b<a?'good':'warm';
@@ -267,11 +307,11 @@ function metrics(){
   $('rows').replaceChildren();
   for(const [k,title] of Object.entries(terms)){
     if(!m[k+'_off'])continue;
-    const row=document.createElement('tr'),base=m[k+'_off'][key],measured=m[k+'_on'][key];
+    const row=document.createElement('tr'),measured=m[k+'_on'][key];
     row.className=k===which?'active':'';
-    row.insertCell().textContent=title;row.insertCell().textContent=fmt(base);
-    if(run.live)row.insertCell().textContent=fmt(m[k+'_cold'][key]);
-    const prior=first?m[k+'_cold'][key]:base;
+    row.insertCell().textContent=title;row.insertCell().textContent=fmt(m[k+'_off'][key]);
+    if(run.live)row.insertCell().textContent=fmt(m[k+'_'+middle][key]);
+    const prior=m[k+'_'+base][key];
     const cell=row.insertCell();cell.textContent=fmt(measured);cell.className=prior===measured?'':measured<prior?'good':'warm';
     row.addEventListener('click',()=>showTerm(k));$('rows').append(row);
   }
@@ -307,14 +347,80 @@ $('tracePlot').onkeydown=e=>{
   if(!['ArrowLeft','ArrowRight'].includes(e.key))return;
   e.preventDefault();tracePlot(traceIndex+(e.key==='ArrowLeft'?-1:1));
 };
+let checkpointIndex=0;
+function plotHistory(index){
+  const rows=runs[scene].live?.convergence;
+  if(!rows)return;
+  const canvas=$('curve'),ctx=canvas.getContext('2d'),field=$('quantity').value;
+  const last=rows[rows.length-1].update;
+  const error=field==='mae',columns=['control_'+field,'feedback_'+field];
+  checkpointIndex=Math.max(0,Math.min(rows.length-1,index));
+  const active=rows[checkpointIndex],reference=error?0:active.reference_luminance;
+  const peak=Math.max(1e-9,reference,...rows.flatMap(row=>columns.map(k=>row[k])));
+  const x=n=>12+306*(n-1)/(last-1),y=v=>101-86*v/peak;
+  ctx.setTransform(2,0,0,2,0,0);
+  ctx.fillStyle='#0d1418';ctx.fillRect(0,0,330,129);
+  ctx.lineWidth=1;
+  for(let i=0;i<=4;i++){
+    ctx.strokeStyle='#243137';ctx.beginPath();ctx.moveTo(12,y(i*peak/4));ctx.lineTo(318,y(i*peak/4));ctx.stroke();
+  }
+  ctx.font='12px system-ui';ctx.fillStyle='#b8c9cd';
+  ctx.textAlign='left';ctx.fillText('1',12,120);
+  ctx.textAlign='center';ctx.fillText('Update',165,120);
+  ctx.textAlign='right';ctx.fillText(String(last),318,120);
+  if(!error){
+    ctx.setLineDash([5,4]);ctx.lineWidth=1.3;ctx.strokeStyle='#a9caee';
+    ctx.beginPath();ctx.moveTo(12,y(reference));ctx.lineTo(318,y(reference));ctx.stroke();
+    ctx.setLineDash([]);
+  }
+  const guide=x(active.update);
+  ctx.strokeStyle='#ffffff80';ctx.beginPath();ctx.moveTo(guide,7);ctx.lineTo(guide,106);ctx.stroke();
+  columns.forEach((key,i)=>{
+    ctx.fillStyle=ctx.strokeStyle=i?'#87ddbb':'#ffcc86';
+    ctx.lineWidth=2;ctx.beginPath();
+    for(const row of rows)ctx.lineTo(x(row.update),y(row[key]));
+    ctx.stroke();
+    for(const row of rows){
+      ctx.beginPath();ctx.arc(x(row.update),y(row[key]),row===active?4.4:2.4,0,Math.PI*2);ctx.fill();
+    }
+  });
+  $('checkpoint').textContent='Update '+active.update+' of '+last;
+  $('from').textContent=fmt(active[columns[0]]);$('to').textContent=fmt(active[columns[1]]);
+  $('target').hidden=error;
+  $('goal').textContent=fmt(reference);
+  canvas.setAttribute('aria-valuemax',rows.length);
+  canvas.setAttribute('aria-valuenow',checkpointIndex+1);
+  canvas.setAttribute('aria-valuetext','Update '+active.update+', feedback off '+$('from').textContent+', feedback on '+$('to').textContent);
+  $('trend').textContent=error?'Lower means closer to the traced bounce image.':'Mean linear luminance on shared opaque pixels. The dashed line is the path tracer.';
+}
+$('quantity').onchange=()=>plotHistory(checkpointIndex);
+$('curve').onpointermove=$('curve').onpointerdown=e=>{
+  const rows=runs[scene].live.convergence,box=e.target.getBoundingClientRect();
+  const f=(330*(e.clientX-box.left)/box.width-12)/306;
+  const at=1+f*(rows[rows.length-1].update-1);
+  plotHistory(rows.reduce((best,r,i)=>Math.abs(r.update-at)<Math.abs(rows[best].update-at)?i:best,0));
+};
+$('curve').onkeydown=e=>{
+  const move={ArrowLeft:checkpointIndex-1,ArrowRight:checkpointIndex+1,Home:0,End:Infinity};
+  if(!Object.hasOwn(move,e.key))return;
+  e.preventDefault();plotHistory(move[e.key]);
+};
 function performancePanel(run){
-  const live=run.live;
-  $('step').textContent=live?'Step 3':'Step 1';
-  $('title').textContent=live?'Live probe lighting':'Diffuse lighting';
+  const live=run.live,control=live?.control;
+  $('step').textContent=control?'Step 4':live?'Step 3':'Step 1';
+  $('title').textContent=control?'Multi-bounce probe lighting':live?'Live probe lighting':'Diffuse lighting';
   document.title=$('title').textContent+' · Renderer';
   $('source').textContent=live?'GPU probe volume':'CPU probe fill';
   $('replay').hidden=$('gpu').hidden=!live;
-  sides.on=live?'Accumulated':'GI on';
+  sides.on=control?'Feedback on':live?'Accumulated':'GI on';
+  $('history').hidden=$('controlTiming').hidden=!control;
+  if(control){
+    sides.control='Feedback off';
+    $('controlTimes').href=control.timingFile;
+    $('controlChecks').href=control.replayFile;
+    $('trajectory').href=live.convergenceFile;
+    plotHistory(live.convergence.length-1);
+  }else delete sides.control;
   if(!live){delete sides.cold;return}
   sides.cold='First update';
   $('rays').textContent=(live.probes*64).toLocaleString();
@@ -326,6 +432,14 @@ function performancePanel(run){
     if(k==='update_ms')row.className='active';
     for(const text of [label,fmt(data.median)+' ms',fmt(data.p95)+' ms'])row.insertCell().textContent=text;
     $('costs').append(row);
+  }
+  if(control){
+    for(const [k,label] of [['light_ms','Light hits'],['update_ms','Update']]){
+      const row=document.createElement('tr'),data=control.timing[k];
+      for(const text of [label+' · feedback off',fmt(data.median)+' ms',fmt(data.p95)+' ms'])
+        row.insertCell().textContent=text;
+      $('costs').append(row);
+    }
   }
   const peak=live.updates.reduce((a,b,i,arr)=>b>arr[a]?i:a,0);
   tracePlot(peak);
@@ -345,13 +459,15 @@ function render(){
   const run=runs[scene];
   buttons('scenes',runs.map(r=>r.label),scene,k=>{scene=Number(k);channels.clear();$('ev').value=0;render()});
   buttons('modes',styles,style,k=>{style=k;render()});
-  buttons('terms',terms,term,showTerm);$('terms').hidden=style!=='pbr';
+  const canShowAdded=run.live?.control&&run.images.bounce_control.rgb;
+  if(!canShowAdded&&term==='added')term='bounce';
+  buttons('terms',canShowAdded?{...terms,added:'Added light'}:terms,term,showTerm);$('terms').hidden=style!=='pbr';
   $('meta').textContent=run.width+' × '+run.height+' · '+run.grid+' × '+run.grid+' grid · '+run.spp.toLocaleString()+' spp reference';
   $('frame').style.aspectRatio=run.width+'/'+run.height;
   const ratio=run.width/run.height;
   $('frame').style.width='min(100%, max(320px, calc('+ratio+' * (100vh - 390px))))';
   $('grid').textContent=run.volume.replaceAll('x',' × ')+' · '+(run.bytes/1048576).toFixed(2)+' MiB'+(run.live?' per volume':'')+' · '+fmt(run.spacing)+' spacing';
-  $('timing').textContent=run.live ? run.passes+' updates · 64 rays per probe · 97% history' :
+  $('timing').textContent=run.live ? run.passes+' updates'+(run.live.control?' per mode':'')+' · 64 rays per probe · 97% history' :
     run.passes+' × 64 rays per probe · '+fmt(run.seconds)+' s offline fill';
   $('visibility').textContent=pct(run.coverage.inside_fraction)+' in volume · '+ (run.coverage.blocked_fraction*100).toFixed(3)+'% fully blocked';
   performancePanel(run);images();metrics();
@@ -373,7 +489,7 @@ frame.onpointermove=pointer;
 if(runs[0].live){
   $('pair').add(new Option('First update / Accumulated',3));
   $('pair').value='3';
-  term='diffuse';
+  term=runs[0].live.control?'beauty':'diffuse';
 }
 render();
 </script>

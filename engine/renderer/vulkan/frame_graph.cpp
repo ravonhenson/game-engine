@@ -208,12 +208,17 @@ FrameGraph::Program FrameGraph::compile(Key key, const Image& env) const {
                     shade.push_back({joints, computeRead});
                     shade.push_back({deformed, computeRead});
                 }
+                // The most recently submitted volume may still be in flight. Make
+                // its writes visible before the first read, then reuse that same
+                // resource for the temporal blend. The output is the other volume.
+                const auto prior = key.probeHistory ? input(previousVolume,
+                                                            "Previous diffuse probes", computeWrite)
+                                                    : ResourceId::invalid;
+                if (key.feedback) shade.push_back({prior, computeRead});
                 pass(Operation::lightProbes, "Light probe hits", std::move(shade));
                 std::vector<Use> blend{
                     {hits, computeRead}, {radiance, computeRead}, {probes, computeWrite}};
-                if (key.probeHistory)
-                    blend.push_back({input(previousVolume, "Previous diffuse probes", computeWrite),
-                                     computeRead});
+                if (key.probeHistory) blend.push_back({prior, computeRead});
                 pass(Operation::blendProbes, "Blend probe volume", std::move(blend));
                 if (key.updateReadback) {
                     const auto out = input(volumeCapture, "Probe lighting diagnostics", undefined);
@@ -548,6 +553,7 @@ VkResult FrameGraph::prepare(Resources& r, FrameResources& frame, const Instanci
                                 .rayReadback  = rays && rays->stats.readback,
                                 .update       = rays && rays->stats.updated,
                                 .probeHistory = rays && rays->stats.history_submission,
+                                .feedback     = rays && rays->stats.history_submission && rays->stats.feedback_enabled,
                                 .updateReadback   = rays && rays->stats.update_readback,
                                 .taa              = taa,
                                 .temporalPrevious = taa && temporal.has(TemporalUniforms::hasHistory),

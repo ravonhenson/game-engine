@@ -25,7 +25,7 @@ def values(row):
     return result
 
 
-def live_metrics(directory: Path, page: Path, passes: int, probes: int):
+def live_metrics(directory: Path, page: Path, passes: int, probes: int, control=False):
     # Timings are delayed by frame slots. Check the submitted sequence before
     # calculating percentiles, excluding every capture and warm-up.
     rows = read_csv(directory / "live-timing.csv")
@@ -107,7 +107,37 @@ def live_metrics(directory: Path, page: Path, passes: int, probes: int):
             "rays": {name: radiance("ray_" + name) for name in ("sky", "reflected", "emission")},
             "timingFile": link("live-timing.csv"), "replayFile": link("live-replay.csv"),
             "worstFile": link("live-worst.csv"),
-            "command": link("run.txt")}
+            "command": link("../run.txt" if control else "run.txt")}
+
+
+def feedback_metrics(directory, output, passes, probes, metrics, details):
+    control = live_metrics(directory / "control", output, passes, probes, control=True)
+    if control["bytes"] != details["bytes"]:
+        raise ValueError(f"Different feedback storage in {directory}")
+    for term in ("primary", "sky", "emitters", "specular"):
+        if metrics[term + "_control"] != metrics[term + "_on"]:
+            raise ValueError(f"Feedback changed {term} in {directory}")
+
+    path = directory / "feedback-convergence.csv"
+    rows = [values(row) for row in read_csv(path)]
+    schedule = (1, 2, 4, 8, 16, 32, 64, 96, 128, 192, 256, 384, 512, 768, 1024)
+    if [row["update"] for row in rows] != [i for i in schedule if i < passes] + [passes]:
+        raise ValueError(f"Missing feedback checkpoint in {directory}")
+    cold = metrics["bounce_cold"]
+    for row in rows:
+        if (row["opaque_pixels"] != cold["opaque_pixels"]
+                or not math.isclose(row["reference_luminance"], cold["reference_luminance"], rel_tol=1e-7)
+                or any(x < 0 for x in row.values())):
+            raise ValueError(f"Inconsistent feedback reference in {directory}")
+        for source, side in (("control", "control"), ("feedback", "on")):
+            for field, metric in (("luminance", "vulkan_luminance"), ("mae", "mae_rgb")):
+                value = row[f"{source}_{field}"]
+                if row["update"] in (1, passes):
+                    target = cold if row["update"] == 1 else metrics[f"bounce_{side}"]
+                    if not math.isclose(value, target[metric], rel_tol=1e-7):
+                        raise ValueError(f"Feedback replay disagrees with {metric} in {directory}")
+    details.update(control=control, convergence=rows,
+                   convergenceFile=quote(Path(os.path.relpath(path, output.parent)).as_posix()))
 
 
 def inspect(directory: Path, output: Path, hdr=False):
@@ -116,15 +146,18 @@ def inspect(directory: Path, output: Path, hdr=False):
     summary = next((line for line in info if line.startswith("Probes ")), "")
     fields = summary.split()
     if not fields:
-        raise ValueError(f"Run path_trace with --probes or --live-probes first for {directory}")
+        raise ValueError(f"Run path_trace with --probes, --live-probes or --probe-feedback first for {directory}")
     w, h = map(int, re.search(r" --size (\d+)x(\d+)", info[1]).groups())
     grid = int(re.search(r" --grid (\d+)", info[1])[1])
     exposure = float(re.search(r" --exposure (\S+)", info[1])[1])
     rows = read_csv(directory / "probe-comparison.csv")
     metrics = {row["layer"]: values(row) for row in rows}
-    live = " --live-probes " in info[1]
-    sides = ("off", "cold", "on") if live else ("off", "on")
-    if set(metrics) != {f"{name}_{side}" for name in TERMS for side in sides}:
+    options = info[1].rsplit('" --view ', 1)[1].split()
+    feedback = "--probe-feedback" in options
+    live = feedback or "--live-probes" in options
+    sides = (("off", "cold", "control", "on") if feedback else
+             ("off", "cold", "on") if live else ("off", "on"))
+    if len(rows) != len(metrics) or set(metrics) != {f"{name}_{side}" for name in TERMS for side in sides}:
         raise ValueError(f"Incomplete light terms in {directory}")
     coverage = values(read_csv(directory / "probe-coverage.csv")[0])
     count = coverage["opaque_pixels"]
@@ -161,6 +194,8 @@ def inspect(directory: Path, output: Path, hdr=False):
     passes = int(fields[fields.index("passes")+1])
     probes = math.prod(map(int, fields[1].split("x")))
     details = live_metrics(directory, output, passes, probes) if live else None
+    if feedback:
+        feedback_metrics(directory, output, passes, probes, metrics, details)
     label = LABELS.get(scene, scene)
     if " --ray-decode-alpha" in info[1]:
         label += " · Decoded alpha"
@@ -187,7 +222,12 @@ def main():
     payloads = {}
     for i, run in enumerate(runs):
         if labels.count(run["label"]) > 1:
-            if run["live"]:
+            same_scene = [r for name, r in zip(labels, runs) if name == labels[i]]
+            if len({r["volume"] for r in same_scene}) > 1:
+                run["label"] += " · " + run["volume"].replace("x", "×")
+            elif run["live"]:
+                if any(r["live"] and "control" in r["live"] for r in same_scene):
+                    run["label"] += " · " + ("Feedback" if "control" in run["live"] else "First hit")
                 run["label"] += f" · {run['passes']:,} updates"
             else:
                 run["label"] += f" · {run['passes'] * 64:,} rays"

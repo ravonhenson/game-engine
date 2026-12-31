@@ -508,6 +508,10 @@ if(TARGET engine_vulkan)
         set_tests_properties(${desktop_tests} PROPERTIES TIMEOUT 30 RESOURCE_LOCK desktop
             LABELS desktop FAIL_REGULAR_EXPRESSION "\\[vulkan error\\]")
     endif()
+    if(TEST probe_update_rendering_test)
+        # Two 385-frame light-on and light-off sequences can be display paced.
+        set_tests_properties(probe_update_rendering_test PROPERTIES TIMEOUT 90)
+    endif()
     if(TEST asset_package_test)
         set_tests_properties(asset_package_test PROPERTIES TIMEOUT 90)
     endif()

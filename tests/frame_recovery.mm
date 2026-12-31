@@ -120,13 +120,16 @@ int rejectedRays(VulkanState& state, const engine::Draw& draw) {
     const auto saved=volume.volume;
     const auto accepted=stats.submitted;
     const auto current=state.probeHistory.current;
-    CHECK(stats.probe_rays.history_submission==accepted-1);
+    CHECK(stats.probe_rays.history_submission==accepted-1 && state.probeHistory.feedback);
+    update.feedback=false;
     ++request.settings.grid.counts[0];
     state.context.submit=reject;
     CHECK(frame()==VK_ERROR_OUT_OF_HOST_MEMORY);
     CHECK(stats.submitted==accepted && state.probeHistory.current==current &&
           volume.volume==saved && state.probeHistory.submission==accepted);
     state.context.submit=submit;
+    CHECK(state.probeHistory.feedback && stats.probe_rays.feedback_enabled);
+    update.feedback=true;
     --request.settings.grid.counts[0];
     CHECK(frame()==VK_SUCCESS && stats.probe_rays.history_submission==accepted);
     CHECK(state.probeHistory.current!=current && state.probeHistory.spare==current);

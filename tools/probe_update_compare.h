@@ -47,7 +47,8 @@ inline void validate(std::ostream& output, std::ostream& worst, const trace::Pat
     const auto n = size_t(settings.grid.size()) * ProbeRaySettings::rays_per_probe;
     if (gpu.rays.size() != n || !gpu.volume || hits.directions.size() != n || hits.hits.size() != n)
         throw std::runtime_error("Incomplete live probe readback");
-    const auto cpu = tracer.light_probe_rays(settings, light, hits.directions);
+    const auto* prior = light.probe_rays->update->feedback ? previous : nullptr;
+    const auto cpu    = tracer.light_probe_rays(settings, light, hits.directions, {}, prior);
     Differences sky, bounce, glow, visibility;
     for (size_t i = 0; i < n; ++i) {
         const auto& a = cpu[i];
@@ -121,7 +122,7 @@ inline void validate(std::ostream& output, std::ostream& worst, const trace::Pat
 
 inline LiveProbes study(Raster& raster, Lighting lighting, const trace::PathTracer& tracer,
                         const ProbeGrid& grid, uint32_t seed, uint32_t frames, unsigned workers,
-                        const fs::path& root) {
+                        const fs::path& root, bool feedback) {
     LiveProbes result;
     auto timings    = rays::file(root / "live-timing.csv");
     auto validation = rays::file(root / "live-replay.csv");
@@ -151,7 +152,7 @@ inline LiveProbes study(Raster& raster, Lighting lighting, const trace::PathTrac
             return *entry->gpu_ms;
         };
         const bool diagnostic = pass < 2 || pass + 1 == result.updates;
-        const double build    = duration("Build probe hierarchy", pass < 2);
+        const double build    = duration("Build probe hierarchy", !feedback && pass < 2);
         const double trace    = duration("Trace probe rays");
         const double light    = duration("Light probe hits");
         const double blend    = duration("Blend probe volume");
@@ -170,15 +171,17 @@ inline LiveProbes study(Raster& raster, Lighting lighting, const trace::PathTrac
     ProbeRayCapture paths;
     ProbeUpdateCapture output;
     ProbeUpdate update;
+    update.feedback = feedback;
     ProbeRayRequest query{{grid, seed}, nullptr, &update};
     lighting.probe_rays   = &query;
     lighting.antialiasing = lighting.temporal_aa = false;
     Input input;
     for (uint32_t i = 0; i < result.updates; ++i) {
-        const bool end      = i + 1 == result.updates;
-        query.settings.pass = i;
-        query.readback      = i < 2 ? &paths : nullptr;
-        update.readback     = (i < 2 || end) ? &output : nullptr;
+        const bool end       = i + 1 == result.updates;
+        query.settings.pass  = i;
+        update.reset_history = i == 0;
+        query.readback       = i < 2 ? &paths : nullptr;
+        update.readback      = (i < 2 || end) ? &output : nullptr;
         if (update.readback) {
             auto image = raster.sample(lighting, LightingView::beauty);
             if (i == 0) result.cold = std::move(image);
@@ -187,9 +190,9 @@ inline LiveProbes study(Raster& raster, Lighting lighting, const trace::PathTrac
             raster.submit(lighting, input);
         const auto stats = raster.stats();
         const auto& r    = stats.probe_rays;
-        if (stats.submitted != start + i + 1 || !r.updated || r.probes != grid.size() ||
-            r.history_submission != (i ? start + i : 0) || r.readback != (i < 2) ||
-            r.update_readback != bool(update.readback))
+        if (stats.submitted != start + i + 1 || !r.updated || r.feedback_enabled != feedback ||
+            r.probes != grid.size() || r.history_submission != (i ? start + i : 0) ||
+            r.readback != (i < 2) || r.update_readback != bool(update.readback))
             throw std::runtime_error("Live lighting lost an observation or reused invalid history");
         if (i >= 2 &&
             (r.built_top || r.built_meshes || r.surface_bytes_written || r.descriptors_updated))
@@ -219,6 +222,83 @@ inline LiveProbes study(Raster& raster, Lighting lighting, const trace::PathTrac
     timings.close();
     validation.close();
     worst.close();
+    return result;
+}
+
+// Changing the feedback path may only affect reflected radiance. Check every
+// stored texel, including those away from the camera, before comparing pixels.
+inline void verifyPair(const ProbeVolume& a, const ProbeVolume& b, bool cold) {
+    if (a.grid() != b.grid()) throw std::runtime_error("Different grids in feedback comparison");
+    for (size_t i = 0; i < a.data().size(); ++i) {
+        const auto& x = a.data()[i];
+        const auto& y = b.data()[i];
+        for (size_t k = 0; k < x.light.size(); ++k) {
+            const auto& p = x.light[k];
+            const auto& q = y.light[k];
+            if (p.sky != q.sky || p.emitters != q.emitters || (cold && p.bounce != q.bounce))
+                throw std::runtime_error("Feedback changed the initial volume, sky or emission");
+        }
+        for (size_t k = 0; k < x.distance.size(); ++k)
+            if (x.distance[k].mean != y.distance[k].mean ||
+                x.distance[k].square != y.distance[k].square)
+                throw std::runtime_error("Feedback changed the distance moments");
+    }
+}
+
+// Repeat both trajectories after timing. Capturing individual frames here
+// avoids inserting host waits and extra draws into the measured sequence.
+inline void trajectory(Raster& raster, Lighting lighting, const ProbeGrid& grid, uint32_t seed,
+                       bool feedback, std::vector<ProbeCheckpoint>& checkpoints) {
+    ProbeUpdate update;
+    update.feedback = feedback;
+    ProbeRayRequest query{{grid, seed}, nullptr, &update};
+    lighting.probe_rays   = &query;
+    lighting.antialiasing = lighting.temporal_aa = false;
+    lighting.lighting_view                       = LightingView::diffuse_bounce;
+    Input input;
+    const uint64_t start = raster.stats().submitted;
+    uint32_t pass        = 0;
+    for (auto& point : checkpoints) {
+        while (pass < point.update) {
+            query.settings.pass  = pass;
+            update.reset_history = pass == 0;
+            if (pass + 1 == point.update) {
+                auto& image = feedback ? point.feedback : point.control;
+                image       = raster.sample(lighting, lighting.lighting_view);
+            } else
+                raster.submit(lighting, input);
+            const auto stats = raster.stats();
+            const auto& r    = stats.probe_rays;
+            if (!r.updated || r.feedback_enabled != feedback ||
+                r.history_submission != (pass ? start + pass : 0) ||
+                stats.submitted != start + pass + 1)
+                throw std::runtime_error("Missing update in feedback replay");
+            ++pass;
+        }
+    }
+}
+
+inline LiveProbes compare(Raster& raster, Lighting lighting, const trace::PathTracer& tracer,
+                          const ProbeGrid& grid, uint32_t seed, uint32_t frames, unsigned workers,
+                          const fs::path& root, bool feedback) {
+    if (!feedback) return study(raster, lighting, tracer, grid, seed, frames, workers, root, false);
+    fs::create_directory(root / "control");
+    auto control =
+        study(raster, lighting, tracer, grid, seed, frames, workers, root / "control", false);
+    auto result = study(raster, lighting, tracer, grid, seed, frames, workers, root, true);
+    if (control.cold.pixels != result.cold.pixels)
+        throw std::runtime_error("Feedback changed the cold frame");
+    verifyPair(*control.first, *result.first, true);
+    verifyPair(*control.last, *result.last, false);
+    result.control      = std::move(control.last);
+    result.controlImage = std::move(control.accumulated);
+    control             = {};
+    for (uint32_t n :
+         {1u, 2u, 4u, 8u, 16u, 32u, 64u, 96u, 128u, 192u, 256u, 384u, 512u, 768u, 1024u})
+        if (n < result.updates) result.checkpoints.push_back({n, {}, {}});
+    result.checkpoints.push_back({result.updates, {}, {}});
+    trajectory(raster, lighting, grid, seed, false, result.checkpoints);
+    trajectory(raster, lighting, grid, seed, true, result.checkpoints);
     return result;
 }
 }  // namespace reference::live

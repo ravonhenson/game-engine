@@ -348,7 +348,7 @@ if ($LASTEXITCODE -ne 0) { throw "Review generation failed" }
 Start-Process "$study/review.html"
 ```
 
-- `--live-probes` requires Vulkan ray queries. On unsupported devices the tool exits with 77 before creating a run directory. The [CPU-filled comparison](#diffuse-probe-measurements) and ordinary rendering still work. Omit `--no-validation` for correctness runs.
+- `--live-probes` preserves the step 3 control with feedback disabled. Use [the paired study](#probe-feedback-measurements) to enable feedback. Both require Vulkan ray queries. On unsupported devices the tool exits with 77 before creating a run directory. The [CPU-filled comparison](#diffuse-probe-measurements) and ordinary rendering still work. Omit `--no-validation` for correctness runs.
 - The [viewer](../tools/probe_review.py) starts with **First update / Accumulated** and **Diffuse total**. Inspect the walls and blocks in the point room. Then choose **Accumulated / Path traced**. In the panel room switch between **Emitters** and **Bounce** to see where light is missing. **Auto** lifts dark layers on both sides equally using the reference mean. **Reset** restores the recorded exposure. Values in the table and pixel readout stay linear.
 - `--probe-frames N` selects timed updates, default 120. Two diagnostic rotations precede 24 warm-up frames. One last capture follows the N timed frames. At N = 240 the final image represents update 267. Every update rotates 64 directions per probe. The first observation has full weight. All later ones retain 97% of the previous light and both distance moments.
 - The [comparison pass](../tools/probe_compare.h) checks that rendering from the first and last snapshots reproduces each live HDR image exactly. It uses the snapshots to isolate the contributions and capture the toon and zine variants without changing the sampling pattern. Keep `--hdr` for exact pixel values and exposure controls. Omitting it creates a smaller preview page.
@@ -368,7 +368,7 @@ Windows Release on an RTX 4070 SUPER, driver 596.49. View 1, seed 156. The numbe
 
 The 96 reference and baseline PFM files checked against [step 1](#diffuse-probe-measurements) matched byte for byte. An independent pass through the saved pixels and masks reproduced all 126 error rows. Direct and specular images were identical with probes off, at the first update and after accumulation. The first rotation alone increased diffuse error in Bistro interior. Accumulation reduced it by 38.0% relative to that first rotation. Results depend on the grid, lighting and view.
 
-**What is still missing.** The point room receives one reflection of direct light. The panel room receives direct diffuse illumination from visible emissive geometry. The live panel's emitter error fell from 0.05399 to 0.01908, but its bounce term remained black. That room contains neither sunlight nor punctual lights. Light reflected from the walls after hitting the panel needs the [next feedback step](RENDERER_ROADMAP.md#ddgi-build-order). Direct local shadows at the camera, reflected scene geometry, probe relocation and a dedicated area-light estimator remain separate work.
+**First-hit limits.** The point room receives one reflection of direct light. The panel room receives direct diffuse illumination from visible emissive geometry. The live panel's emitter error fell from 0.05399 to 0.01908, but its bounce term remained black. That room contains neither sunlight nor punctual lights. Light reflected from the walls after hitting the panel appears with [last-frame feedback](#probe-feedback-measurements). Direct local shadows at the camera, reflected scene geometry, probe relocation and a dedicated area-light estimator remain separate work.
 
 ### GPU update costs
 
@@ -405,6 +405,91 @@ Use the original compressed assets for the main comparison. To isolate opacity d
 In the initial implementation, a tiny change in the sign of the shading normal's dot product with the outgoing ray could switch the entire response to the geometric normal. In Sponza at probe 7,617 lane 7 the CPU measured +2.80e-5, while the GPU measured −1.87e-5. Both paths reached the same triangle. Disabling sunlight visibility or expanding the opacity map left the discrepancy intact.
 
 The [live shader](../engine/renderer/shaders/probe_light.comp) and [CPU replay](../engine/renderer/path/integrator.cpp) now blend the two direct responses over a cosine range from 0 to 0.025. This bounds the result without introducing a highlight along an intermediate normal. At the first rotation this reduced Sponza's peak per-channel reflected-light error from 0.1288 to 0.0672 and Bistro's reflected-light RMSE from 0.000955 to 0.000785. In four short control runs the difference in full-frame MAE stayed below 1e-6. The purpose is stability near the cutoff. The independent camera reference stayed byte-identical.
+
+## Probe feedback measurements
+
+[DDGI step 4](../engine/renderer/README.md#last-frame-probe-feedback) carries diffuse illumination from the previous volume into the next set of ray hits. [The benchmark](../tools/probe_update_compare.h) runs the same scene twice. **Feedback off** is the [step 3](#live-probe-measurements) control. It traces rays, lights the first hit and blends 97% history. **Feedback on** also reflects previous irradiance at that hit. **GI off** is the original raster baseline. The ordinary renderer and CPU-filled volumes remain available without ray queries.
+
+### Reproduce the feedback comparison
+
+Run the two built-in scenes from PowerShell at the repository root. The benchmark uses a fresh output directory and requires Vulkan ray queries. Omit `--no-validation` for correctness checks.
+
+```powershell
+cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" && cmake --build build\win --parallel --target path_trace'
+$study = "build/benchmarks/probe-feedback/check-$(Get-Date -Format yyyyMMdd-HHmmss)"
+$runs = @()
+foreach ($scene in @("room", "bounce")) {
+    .\build\win\path_trace.exe $scene --probe-feedback --view 1 --size 416x416 --samples 512 --bounces 8 --batch 32 --seed 156 --exposure 1 --threads 12 --grid 2 --probe-resolution 20 --probe-frames 240 --no-validation --output "$study/$scene"
+    if ($LASTEXITCODE -ne 0) { throw "Feedback study exited with $LASTEXITCODE" }
+    $runs += "$study/$scene"
+}
+python -B tools/probe_review.py @runs --hdr --output "$study/review.html"
+if ($LASTEXITCODE -ne 0) { throw "Review generation failed" }
+Start-Process "$study/review.html"
+```
+
+- For all six scenes, use the [same cases and settings as step 3](#reproduce-the-live-study) with `--probe-feedback` in place of `--live-probes` and a new study directory. The live engine API enables feedback by default. The older benchmark flag deliberately preserves the first-hit control.
+- Open **Ceiling panel** and drag the divider. **Emitters** shows the same direct panel contribution on either side. **Bounce** starts black in the control. **Added light** subtracts the control bounce from the feedback bounce in linear HDR before display exposure. This view requires `--hdr`. Try it in **Point light** to separate the extra reflections from the first one. Switch to **Feedback on / Path traced** to check what remains missing.
+- The [viewer](../tools/probe_review.py) plots mean bounce luminance and RGB mean absolute error (MAE) at recorded updates. Use the pointer or arrow keys to inspect a checkpoint. The images above show the selected capture pair. Toon and zine previews use the same frozen volumes. The error table always measures the realistic shader.
+- Each run starts with a fresh history and the same seed, grid, rotations and camera. There are two diagnostics, 24 warm-ups, 240 timed updates and a final capture at update 267 per mode. Two separate untimed sequences reproduce the bounce trajectory. The first and last images must match the corresponding snapshots. The checkpoint images never enter the GPU timing sample.
+- `live-timing.csv`, `live-replay.csv`, `live-worst.csv` and `live-memory.csv` contain feedback data. The matching files in `control/` describe the first-hit run. `probe-comparison.csv` uses the same path-traced camera reference and opaque mask for all four variants. `feedback-convergence.csv` uses that mask for every checkpoint.
+
+### Image accuracy and cost
+
+Windows Release, RTX 4070 SUPER, driver 596.49, two frame slots. Same 512-sample rooms and 256-sample imported views as [step 3](#reproduce-the-live-study). Each cell gives mean absolute error per linear RGB channel, **feedback off → on**, relative to the path tracer. Smaller values are better.
+
+| Scene | Bounce | Total diffuse | Full image |
+| --- | ---: | ---: | ---: |
+| Point room | 0.062286 → 0.014345 | 0.062286 → 0.014345 | 0.087053 → 0.038912 |
+| Panel room | 0.062655 → 0.012781 | 0.068635 → 0.024449 | 0.090100 → 0.042747 |
+| Flight Helmet | 0.001266 → 0.001145 | 0.002394 → 0.002387 | 0.017013 → 0.017071 |
+| Sponza | 0.000889 → 0.000559 | 0.001063 → 0.001005 | 0.011571 → 0.012214 |
+| Bistro | 0.003247 → 0.002751 | 0.005070 → 0.007044 | 0.010623 → 0.013776 |
+| Bistro interior | 0.004315 → 0.004202 | 0.004317 → 0.004223 | 0.012262 → 0.012496 |
+
+Bounce error fell on all six scenes. Total diffuse error fell on five. The full image improved by 55.3% in the point room and 52.6% in the panel room. It got worse by 0.34% on Flight Helmet, 5.55% in Sponza, 29.69% in Bistro and 1.91% in Bistro interior. The unchanged direct, sky, emission and reflection terms can already be too bright where feedback adds light.
+
+- In Sponza, 92.9% of the added RGB energy in the full image landed in channels that had already reached or exceeded their reference value. Mean reflected specular luminance was 0.01178 against 0.00103 traced. Subtracting each image's specular residual for analysis changed the full error comparison to 0.002111 → 0.002014. The renderer still uses environment reflections.
+- In Bistro, the camera's sky contribution was 0.01044 against 0.00556 traced. Mean bounce rose from 0.00722 to 0.01111 against 0.00943 traced. More than 82% of the additional energy went to channels already at or above the reference value. The 31×11×32 grid spaces probes 6.096 world units apart.
+- Grid check. Repeat Bistro with `--probe-resolution 64` instead of 32. The denser 61×19×64 grid reduced spacing to 2.963 world units. With feedback, diffuse MAE dropped from 0.007044 to 0.005659, still above 0.004767 without feedback on that grid. Mean bounce moved closer to the traced value at 0.00994. Memory for probe buffers rose from 182.5 to 1,240.5 MiB and median update time rose from 1.548 to 6.985 ms. Greater density helps in this scene but leaves substantial excess sky light.
+
+The table below reports GPU milliseconds from the same update sequences. Total includes tracing, hit lighting and blending. Percentiles use per-submission totals. The maximum is the slowest feedback update. The control runs first, and clocks and scheduling varied. These timings describe this device and run. They exclude readback, CPU reference generation and the extra convergence replays.
+
+| Scene | Light hits median off → on | Total median off → on | Total p95 off → on | Max on |
+| --- | ---: | ---: | ---: | ---: |
+| Point room | 0.151 → 1.674 | 0.966 → 1.976 | 1.782 → 7.409 | 11.290 |
+| Panel room | 0.063 → 1.473 | 0.307 → 1.710 | 1.467 → 5.917 | 9.583 |
+| Flight Helmet | 0.599 → 3.250 | 1.361 → 4.110 | 2.252 → 4.837 | 5.393 |
+| Sponza | 0.935 → 1.452 | 1.478 → 1.839 | 2.060 → 2.432 | 2.958 |
+| Bistro | 0.574 → 1.066 | 1.107 → 1.548 | 1.855 → 1.915 | 2.591 |
+| Bistro interior | 0.220 → 1.671 | 0.718 → 2.292 | 1.537 → 2.817 | 3.044 |
+
+The feedback lookup requires no new acceleration structure, ray dispatch, probe volume or per-frame CPU copy. Both modes use the [same buffer sizes](#gpu-update-costs). Sampling up to eight neighbors at every diffuse hit adds substantial GPU work. In particular, the first point-room run had an 11.29 ms spike. The timings are for static camera views with a fixed grid.
+
+### Convergence, energy and synchronization
+
+The point and ceiling-panel rooms isolate two ways of getting light into a volume. The point light already contributes through a lit wall on update 1. The emissive panel can first light another surface through feedback on update 2. The table gives mean **Bounce** luminance over 150,544 common opaque pixels for each view. Each reference uses 512 samples per pixel and an eight-bounce limit.
+
+| Update | Point off | Point on | Panel off | Panel on |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.08566 | 0.08566 | 0.00000 | 0.00000 |
+| 2 | 0.08559 | 0.08660 | 0.00000 | 0.00096 |
+| 16 | 0.08569 | 0.09924 | 0.00000 | 0.01291 |
+| 64 | 0.08579 | 0.12469 | 0.00000 | 0.03689 |
+| 128 | 0.08564 | 0.13746 | 0.00000 | 0.04900 |
+| 267 | 0.08617 | 0.14401 | 0.00000 | 0.05433 |
+| 384 | 0.08602 | 0.14448 | 0.00000 | 0.05468 |
+| 512 | 0.08569 | 0.14416 | 0.00000 | 0.05480 |
+| 768 | 0.08610 | 0.14455 | 0.00000 | 0.05481 |
+| 1024 | 0.08631 | 0.14495 | 0.00000 | 0.05494 |
+| Traced | 0.15394 | 0.15394 | 0.06754 | 0.06754 |
+
+To repeat the extended measurements, use `--probe-frames 997` for each room. The two runs reproduced every shared checkpoint through update 256 and both path-traced reference images byte for byte. At update 1,024, mean bounce was 94.2% of the reference in the point room and 81.4% in the panel room. Further accumulation alone did not recover all missing light. Feedback update times in ms (median / p95 / max) were 2.127 / 5.941 / 13.301 for the point room and 2.044 / 5.996 / 8.495 for the panel room.
+
+- The [closed-box test](../tests/probe_update_rendering.cpp) uses six inward-facing emissive walls, eight probes and fixed rays. Each channel has a known diffuse reflectance `r` (0.96 after limiting an overbright red tint, 0.48 green, 0 blue). With source `E`, the first total is `E`. Every later update gives `T' = 0.97 T + 0.03 (E + r T)`. Emission stops after update 256. Over 385 updates, the largest observed difference at the checkpoints was 1.67e−6 with either one or two frames in flight. Resetting the dark box gave zero. The high-reflectance channel still held 1.256 after 129 dark updates, illustrating the lag of a fixed history weight.
+- A second 16-update sequence rotates the rays and builds an independent CPU history from the same directions. Visibility rejected 4 of the 7,680 reflected lookups near edges. The largest CPU/GPU ray radiance difference was 4.77e−7. The [compiled graph](../engine/renderer/vulkan/frame_graph.cpp) is checked for the first read after the previous write. [Rejected submissions](../tests/frame_recovery.mm) preserve both the volume and the feedback setting.
+- In the six paired runs, the first GPU volumes matched exactly. The final sky, emission and both distance moments matched for every texel. Direct and specular images also matched. With feedback enabled, CPU replay agreed on all 6,605,312 hit/sky decisions from the first two rotations. All 63,163,296 scalar filter checks passed with a maximum scaled error of 1.9521e−5. Across both rotations Bistro had the highest reflected ray MAE (0.000196) and a 0.4504 peak difference. See the [opacity controls](#opacity-and-visibility-controls) for the related first-hit differences.
+- The six synchronization-validation runs matched the measured replay, worst-ray and memory records in each mode. The step 3 baseline, reference, cold and accumulated captures matched the new control in all 192 files checked. An independent read of the PFM files and masks reproduced all 168 error rows. A separate 41³ test traced 4,410,944 rays per update through the split dispatch. Hiding ray extensions preserved ordinary rendering and fixed probes. The feedback tool reported unsupported with exit 77 and created no output. Hardware checks used the RTX card. Physical non-RT hardware, macOS and Linux remain untested.
 
 ## GPU-driven geometry measurements
 

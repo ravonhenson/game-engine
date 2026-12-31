@@ -199,7 +199,7 @@ struct Path {
 }  // namespace
 
 ProbeRadiance lightProbeHit(const World& world, const Frame& frame, const Ray& ray, float farT,
-                            ProbeQuery query) {
+                            ProbeQuery query, const ProbeVolume* previous) {
     Sampler rng{query.key};
     Hit hit;
     if (!world.intersect(ray, farT, rng, hit, Query::closest, nullptr, &query))
@@ -225,6 +225,17 @@ ProbeRadiance lightProbeHit(const World& world, const Frame& frame, const Ray& r
         const float a = bsdf.nv / band;
         result.light  = mix(path.punctual(Bsdf(face, -ray.direction), {}, 0), result.light,
                             a * a * (3 - 2 * a));
+    }
+    // This is only the live replay. The camera integrator still traces its
+    // own bounces. A prior volume stores irradiance divided by pi already.
+    if (previous) {
+        const auto reflectance = (one - s.f0) * s.diffuse;
+        const auto passive     = [](float x) { return std::clamp(x, 0.f, .96f); };
+        const Vec3 receiver{passive(reflectance.x), passive(reflectance.y), passive(reflectance.z)};
+        if (peak(receiver) > 0) {
+            const auto indirect = previous->lookup(s.point, s.normal, s.geometric);
+            result.light        = result.light + receiver * indirect.light.total();
+        }
     }
     return result;
 }

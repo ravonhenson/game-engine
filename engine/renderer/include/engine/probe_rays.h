@@ -58,7 +58,8 @@ struct ProbeRayCapture {
 };
 // Radiance reaching the probe along one ray, before convolution and blending.
 // A negative distance denotes sky. On a hit, light is reflected sunlight and
-// local light. The surface's own radiance is kept separate from that reflection.
+// local light, plus reflected diffuse probe light when feedback has a prior volume.
+// The surface's own radiance is kept separate from that reflection.
 struct alignas(16) ProbeRadiance {
     Vec3 light{};
     float distance = -1;
@@ -74,6 +75,8 @@ struct ProbeUpdate {
     static constexpr float history_weight = .97f;
     bool reset_history{};            // First observation of a new scene on the same grid.
     ProbeUpdateCapture* readback{};  // Optional synchronous diagnostics only.
+    // Disable for first-hit lighting with the same temporal blend. Switching starts fresh.
+    bool feedback = true;
 };
 struct ProbeRayRequest {
     ProbeRaySettings settings;

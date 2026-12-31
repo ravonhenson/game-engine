@@ -200,6 +200,11 @@ void RayFrame::trace(VkCommandBuffer cmd) const {
 void RayFrame::illuminate(VkCommandBuffer cmd, VkDescriptorSet frame, const Buffer& palette) const {
     auto params = parameters_;
     if (stats.posed_meshes) params.palette = palette.address();
+    // The control still blends 97% history. Disable only the hit shader's read.
+    if (!stats.feedback_enabled) {
+        params.previous      = 0;
+        params.historyWeight = 0.f;
+    }
     dispatch(cmd, pipeline_.light, params, frame);
 }
 void RayFrame::blend(VkCommandBuffer cmd) const {

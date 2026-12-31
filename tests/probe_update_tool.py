@@ -1,4 +1,5 @@
 """Exercise the live lighting benchmark, captures and measured timing sequence."""
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -11,8 +12,9 @@ from probe_review import inspect
 exe = Path(sys.argv[1]).resolve()
 
 
-def run(root, *args, success=True):
-    result = subprocess.run([exe, "room", "--live-probes", "--size", "96x96", "--samples", "4",
+def run(root, *args, success=True, feedback=False):
+    mode = "--probe-feedback" if feedback else "--live-probes"
+    result = subprocess.run([exe, "room", mode, "--size", "96x96", "--samples", "4",
                              "--grid", "2", "--seed", "156", "--threads", "2", "--probe-frames",
                              "3", "--probe-resolution", "7", *args], cwd=root, timeout=25,
                             capture_output=True, text=True)
@@ -22,7 +24,8 @@ def run(root, *args, success=True):
     assert result.returncode == (0 if success else 1), (args, result.stdout, result.stderr)
     assert not any(x in result.stderr for x in ("VUID-", "SYNC-HAZARD", "[vulkan error]")), result.stderr
     if success:
-        assert "Live HDR matched both captured volumes exactly" in result.stdout
+        marker = "Feedback off and on matched" if feedback else "Live HDR matched both captured volumes exactly"
+        assert marker in result.stdout
 
 
 with tempfile.TemporaryDirectory() as temporary:
@@ -52,7 +55,7 @@ with tempfile.TemporaryDirectory() as temporary:
     assert set(live["timing"]) == {"trace_ms", "light_ms", "blend_ms", "update_ms", "scene_ms",
                                    "frame_ms"}
     for layer in ("primary", "specular", "bounce", "sky"):
-        # No sun or local lights in this room. Feedback is a separate stage.
+        # No sun or local lights in this room. The step 3 control omits feedback.
         assert len({result["images"][layer + "_" + k]["rgb"] for k in ("off", "cold", "on")}) == 1
     for layer in ("beauty", "diffuse", "emitters"):
         assert len({result["images"][layer + "_" + k]["rgb"] for k in ("off", "cold", "on")}) == 3
@@ -61,11 +64,41 @@ with tempfile.TemporaryDirectory() as temporary:
     for style in ("toon", "zine"):
         assert len({(folder / f"probe-{style}-{k}.png").read_bytes()
                     for k in ("off", "cold", "on")}) == 3
-    cmd = [sys.executable, "-B", tools / "probe_review.py", folder, "--hdr", "--output", page]
+
+    paired = root / "feedback"
+    run(root, "--output", paired, feedback=True)
+    comparison = inspect(paired, page, hdr=True)
+    data = comparison["live"]
+    assert data["control"]["bytes"] == data["bytes"] == live["bytes"]
+    assert len(data["control"]["updates"]) == len(data["updates"]) == 3
+    assert data["control"]["rays"]["reflected"] == [0., 0.]
+    assert data["control"]["timingFile"] == "feedback/control/live-timing.csv"
+    assert data["convergenceFile"] == "feedback/feedback-convergence.csv"
+    assert data["filterMax"] < .0001 and data["disagreements"] == 0
+    assert [r["update"] for r in data["convergence"]] == [1, 2, 4, 8, 16, 30]
+    # The ceiling panel supplies emission only. Any light in the reflected
+    # layer has to arrive via another surface, starting on the second update.
+    for row in data["convergence"]:
+        assert row["control_luminance"] == 0
+        assert (row["feedback_luminance"] > 0) == (row["update"] > 1)
+    assert data["convergence"][-1]["feedback_mae"] < data["convergence"][-1]["control_mae"]
+    for term in ("primary", "specular", "sky", "emitters", "bounce", "diffuse", "beauty"):
+        images = comparison["images"]
+        assert images[term + "_control"]["rgb"] == result["images"][term + "_on"]["rgb"]
+        assert images[term + "_cold"]["rgb"] == result["images"][term + "_cold"]["rgb"]
+        changed = images[term + "_control"]["rgb"] != images[term + "_on"]["rgb"]
+        assert changed == (term in ("bounce", "diffuse", "beauty"))
+    for style in ("toon", "zine"):
+        assert (paired / f"probe-{style}-control.png").read_bytes() != (
+            paired / f"probe-{style}-on.png").read_bytes()
+    cmd = [sys.executable, "-B", tools / "probe_review.py", folder, paired, "--hdr", "--output", page]
     subprocess.run(cmd, cwd=root, check=True)
     html = page.read_text(encoding="utf-8")
     assert "/*PROBE_DATA*/" not in html and "live%20frames/live-timing.csv" in html
+    runs, _ = json.JSONDecoder().raw_decode(html.split("const runs=", 1)[1])
+    assert "First hit" in runs[0]["label"] and "Feedback" in runs[1]["label"]
     assert "live%20frames/probe-cold-diffuse.png" in html
+    assert "feedback/feedback-convergence.csv" in html and "feedback/probe-control-bounce.png" in html
     assert subprocess.run(cmd, cwd=root, capture_output=True).returncode != 0
     # A missing frame must fail inspection instead of changing the percentile.
     timing = folder / "live-timing.csv"
@@ -74,3 +107,15 @@ with tempfile.TemporaryDirectory() as temporary:
     cmd[-1] = root / "incomplete.html"
     assert subprocess.run(cmd, cwd=root, capture_output=True).returncode != 0
     assert not cmd[-1].exists()
+
+    for file in (paired / "feedback-convergence.csv", paired / "control" / "live-timing.csv"):
+        original = file.read_bytes()
+        rows = original.splitlines(keepends=True)
+        file.write_bytes(b"".join(rows[:3] + rows[4:]))
+        try:
+            inspect(paired, page)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Missing rows accepted in {file}")
+        file.write_bytes(original)

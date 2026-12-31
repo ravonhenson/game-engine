@@ -1,5 +1,10 @@
+// The fragment pass reads the current descriptor. Probe hit lighting supplies
+// a read-only address for the preceding update, with the same grid and lookup.
+#ifndef PROBE_SOURCE
 #include "probe_data.glsl"
 layout(std430,set=0,binding=14) readonly buffer DiffuseProbes { ProbeData probeData[]; };
+#define PROBE_SOURCE probeData
+#endif
 
 struct ProbeResult {
     vec3 sky;
@@ -32,7 +37,7 @@ float probeVisibility(uint i,vec3 delta,float range) {
     if(range<=1.e-10) return 1.;
     ProbeFilter f=probeFilter(delta,12);
     vec2 m=vec2(0);
-    for(int k=0;k<4;++k) m+=f.factors[k]*probeData[i].distanceMoments[f.texels[k]];
+    for(int k=0;k<4;++k) m+=f.factors[k]*PROBE_SOURCE[i].distanceMoments[f.texels[k]];
     if(range<=m.x) return 1.;
     float variance=max(0.,m.y-m.x*m.x), gap=range-m.x;
     float p=variance/(variance+gap*gap);
@@ -68,7 +73,7 @@ ProbeResult sampleProbes(vec3 position,vec3 normal,vec3 geometric) {
         float front=clamp((side+.05)/.3,0.,1.);
         w*=vis*(.005+.995*front*front*(3.-2.*front));
         for(int k=0;k<4;++k) {
-            ProbeLight l=probeData[j].light[f.texels[k]];
+            ProbeLight l=PROBE_SOURCE[j].light[f.texels[k]];
             float s=w*f.factors[k];
             result.sky+=l.sky.rgb*s;
             result.bounce+=l.bounce.rgb*s;
@@ -83,3 +88,4 @@ ProbeResult sampleProbes(vec3 position,vec3 normal,vec3 geometric) {
     }
     return result;
 }
+#undef PROBE_SOURCE

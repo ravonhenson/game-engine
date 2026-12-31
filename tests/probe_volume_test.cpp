@@ -7,6 +7,152 @@ namespace {
 using namespace test;
 constexpr Vec3 up{0, 1, 0}, forward{0, 0, 1};
 
+int nested() {
+    constexpr std::array<uint32_t, 3> dims{8, 8, 8};
+    const auto grid = ProbeGrid::around({}, 1, dims, 3);
+    CHECK(grid.size() == 1536 && grid.level(1).spacing == 2 && grid.level(2).spacing == 4);
+    CHECK(grid.center(0) == Vec3{-3, -3, -3} && grid.center(512) == Vec3{-6, -6, -6});
+    const auto subcell = ProbeGrid::around({.99f, .99f, .99f}, 1, dims, 3);
+    CHECK(grid.origin == subcell.origin &&
+          ProbeOverlap::between(grid, subcell).retained == grid.size());
+    const auto one = ProbeGrid::around({}, 1, dims, 1);
+    CHECK(ProbeOverlap::between(grid, one).retained == one.size());
+    CHECK(ProbeOverlap::between(one, ProbeGrid::around({1, 0, 0}, 1, dims, 1)).retained == 448);
+    CHECK(rejects([&] { ProbeGrid::around({}, 1, dims, 0); }));
+    CHECK(rejects([&] { ProbeGrid::around({}, 1, dims, ProbeGrid::max_levels + 1); }));
+    CHECK(rejects([&] { ProbeGrid::around({1.e12f, 0, 0}, 1, dims, 3); }));
+    CHECK(rejects([&] { ProbeGrid::around({}, 1, {70, 70, 70}, 6); }));
+    auto bad = grid;
+    bad.origin.z += .2f;
+    CHECK(rejects([&] { bad.size(); }));
+    bad = grid;
+    bad.focus->x += 1;
+    CHECK(rejects([&] { bad.size(); }));
+    // Compare the integer remap to a brute-force match by world center and
+    // spacing, including negative coordinates, cuts and a zoom in both directions.
+    const auto verify = [](const ProbeGrid& a, const ProbeGrid& b) {
+        const auto m      = ProbeOverlap::between(a, b);
+        uint32_t retained = 0;
+        for (uint32_t i = 0; i < a.size(); ++i) {
+            const auto p   = a.center(i);
+            uint32_t index = UINT32_MAX;
+            for (uint32_t j = 0, n = b.size(); j < n; ++j)
+                if (p == b.center(j) && a.spacing_at(i) == b.spacing_at(j)) {
+                    index = j;
+                    break;
+                }
+            CHECK(m.previous_index(a, i) == index);
+            retained += index != UINT32_MAX;
+        }
+        CHECK(m.retained == retained && m.previous_index(a, a.size()) == UINT32_MAX);
+        return 0;
+    };
+    for (auto focus : {Vec3{}, Vec3{524288, -524288, 262144}}) {
+        const auto initial = ProbeGrid::around(focus, .25f, {5, 4, 6}, 4);
+        for (auto next : {ProbeGrid::around(focus + Vec3{.26f, -.2f, .5f}, .25f, {5, 4, 6}, 4),
+                          ProbeGrid::around(focus, .5f, {5, 4, 6}, 3),
+                          ProbeGrid::around(focus + Vec3{-100, 50, -80}, .25f, {5, 4, 6}, 4)}) {
+            CHECK(!verify(initial, next) && !verify(next, initial));
+        }
+    }
+    // A decimal spacing does not divide a large world coordinate exactly.
+    // Verify the physical centers as well as the integer history addresses.
+    for (const auto step : {.1f, .2f, .37f}) {
+        const Vec3 p{524288, -524288, 262144};
+        const auto a       = ProbeGrid::around(p, step, {12, 8, 6}, 3);
+        const auto b       = ProbeGrid::around(p + Vec3{step, -step, step}, step, a.counts, 3);
+        const auto overlap = ProbeOverlap::between(b, a);
+        CHECK(overlap.retained && overlap.retained < b.size());
+        unsigned matched = 0;
+        for (uint32_t i = 0, n = b.size(); i < n; ++i) {
+            const auto level = i / b.cells_per_level();
+            CHECK(b.center(i) == b.level(level).center(i % b.cells_per_level()));
+            const auto old = overlap.previous_index(b, i);
+            if (old == UINT32_MAX) continue;
+            CHECK(b.center(i) == a.center(old));
+            ++matched;
+        }
+        CHECK(matched == overlap.retained);
+        // Paint each world center with a different value. A stationary
+        // receiver in the common interior must see the same interpolation.
+        const auto sample = [&](const ProbeGrid& g) {
+            std::vector<Probe> data(g.size());
+            for (uint32_t i = 0; i < data.size(); ++i) {
+                const auto c = g.center(i) + p * -1.f;
+                data[i].distance.fill({8, 64});
+                for (auto& l : data[i].light)
+                    l.sky = {12 + c.x, 12 + c.y, 12 + c.z};
+            }
+            return ProbeVolume(g, std::move(data)).lookup_relative(p, {.01f, .02f, .03f}, up, up);
+        };
+        const auto before = sample(a), after = sample(b);
+        CHECK(before.weight > 0 && after.weight > 0 &&
+              close(before.light.sky, after.light.sky, .00002f));
+    }
+    std::vector<Probe> cells(grid.size());
+    constexpr Vec3 colors[] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    for (uint32_t i = 0; i < grid.size(); ++i) {
+        cells[i].distance.fill({16, 256});
+        for (auto& l : cells[i].light)
+            l.sky = colors[i / 512];
+    }
+    const ProbeVolume volume(grid, cells);
+    auto sample = [&](float x) { return volume.lookup({x, 0, 0}, up, up); };
+    CHECK(close(sample(0).light.sky, colors[0]));
+    CHECK(close(sample(2.625f).light.sky, {.5f, .5f, 0}));
+    CHECK(close(sample(3.5f).light.sky, colors[1]));
+    CHECK(close(sample(5.25f).light.sky, {0, .5f, .5f}));
+    CHECK(close(sample(7).light.sky, colors[2]));
+    CHECK(sample(18).covered && !sample(18.001f).covered);
+    for (float edge : {1.75f, 3.5f, 7.f}) {
+        CHECK(close(sample(edge - .001f).light.sky, sample(edge + .001f).light.sky, .0001f));
+    }
+    // With one field per level the same receiver must not pop as the
+    // lattice crosses a cell. A new fine level can sample the previous coarse one.
+    auto crossing = [&](float x) {
+        const ProbeVolume v(ProbeGrid::around({x, 0, 0}, 1, dims, 3), cells);
+        return v.lookup({3.625f, 0, 0}, up, up).light.sky;
+    };
+    CHECK(close(crossing(.9999f), crossing(1.0001f), .0003f));
+    // A changing cell must not flash through the fade. Keep the receiver
+    // still and put all the light in just the arriving or departing column.
+    const auto edgeField = [&](float x, float column, float receiver, Vec3 ng) {
+        auto g = ProbeGrid::around({x, 0, 0}, 1, dims, 2);
+        std::vector<Probe> values(g.size());
+        for (uint32_t i = 0; i < g.cells_per_level(); ++i) {
+            values[i].distance.fill({16, 256});
+            if (g.center(i).x == column)
+                for (auto& l : values[i].light)
+                    l.sky = white;
+        }
+        return ProbeVolume(g, std::move(values)).lookup({receiver, 0, 0}, up, ng).light.sky;
+    };
+    for (float side : {-1.f, 1.f}) {
+        for (float offset : {-.08f, .2f}) {
+            const auto at = [&](float x) {
+                return edgeField(x, 1 + side * 4, 1 + side * (3 + offset), {side, 0, 0});
+            };
+            CHECK(close(at(.99999f), at(1.00001f), .0001f));
+        }
+    }
+    const ProbeReprojection zoom(ProbeGrid::around({}, .5f, dims, 4), grid);
+    CHECK(close(volume.lookup({}, up, up, {}, &zoom).light.sky, colors[0]));
+    for (size_t i = 0; i < 512; ++i)
+        cells[i].placement.state = ProbeState::inactive;
+    const ProbeVolume blocked(grid, cells);
+    CHECK(blocked.lookup({}, up, up).light.sky == Vec3{});
+    CHECK(close(blocked.lookup({2.625f, 0, 0}, up, up).light.sky, {0, .5f, 0}));
+    cells[1].samples.sources = 0;
+    CHECK(rejects([&] { ProbeVolume v(grid, cells); }));
+    cells[1].samples.sources  = 1;
+    cells[1].samples.recovery = .5f;
+    CHECK(rejects([&] { ProbeVolume v(grid, cells); }));
+    cells[1].samples.recovery = 0;
+    cells[1].samples.light    = 0;
+    CHECK(rejects([&] { ProbeVolume v(grid, cells); }));
+    return 0;
+}
+
 int lookup() {
     ProbeGrid grid;
     CHECK(grid.size() == 8 && grid.center(3) == Vec3{1, 1, 0});
@@ -75,6 +221,65 @@ int lookup() {
     return 0;
 }
 
+int groundedSolid() {
+    // Both closed blocks share their lower face with the floor. The floor
+    // and block have opposite winding. Either can win five equal-depth hits.
+    ModelInfo info;
+    auto light = dark();
+    const PathTracer room(reference::room(false, info, light), 2);
+    const float spacing = 2.f / (20 - 1.75f);
+    const auto origin   = Vec3{0, 1, 0} + Vec3{19, 19, 19} * (-.5f * spacing);
+    const ProbeRaySettings cfg{{origin, spacing, {20, 20, 20}}};
+    const auto cells = room.place_probes(cfg);
+    // One center in the tall block and two in the short one.
+    for (uint32_t i : {2446, 4852, 4853})
+        CHECK(cells[i].state == ProbeState::inactive);
+    return 0;
+}
+
+int locations() {
+    using enum ProbeState;
+    ProbeGrid grid;
+    std::vector<Probe> data(grid.size());
+    for (auto& p : data) {
+        p.placement.state = inactive;
+        p.light.fill({white * 12});
+        p.distance.fill({2, 4});
+    }
+    const Vec3 pos{.5f, 0, 0};
+    auto sample = [&] { return ProbeVolume(grid, data).lookup(pos, up, up); };
+    auto empty  = sample();
+    CHECK(empty.covered && !empty.weight && empty.light.total() == Vec3{});
+    auto& p     = data[0];
+    p.placement = {};
+    p.light.fill({white});
+    p.distance.fill({.3f, .09f});
+    CHECK(!sample().weight);
+    // The displaced origin is closer and in front of the receiver.
+    p.placement = {{.35f, .2f, 0}, relocated};
+    const ProbeVolume volume(grid, data);
+    CHECK(volume.counts() == ProbeCounts{0, 1, 7});
+    CHECK(sample().weight > .35f && close(sample().light.sky, white));
+    std::array<ProbePlacement, 8> current{};
+    CHECK(!volume.lookup(pos, up, up, current).weight);
+    current[0] = p.placement;
+    CHECK(close(volume.lookup(pos, up, up, current).light.sky, white));
+    current[0].offset.x -= .01f;
+    CHECK(!volume.lookup(pos, up, up, current).weight);
+    CHECK(rejects([&] { volume.lookup(pos, up, up, {current.data(), 1}); }));
+    p.distance.fill({2, 4});
+    p.placement.offset.y = -.2f;
+    CHECK(sample().weight > 0 && sample().weight < .003f);
+    for (auto invalid :
+         {ProbePlacement{{.01f, 0, 0}, valid}, ProbePlacement{{}, relocated},
+          ProbePlacement{{.4f, .4f, 0}, relocated}, ProbePlacement{{}, ProbeState(3)},
+          ProbePlacement{{std::numeric_limits<float>::quiet_NaN(), 0, 0}, relocated}}) {
+        p.placement = invalid;
+        CHECK(rejects([&] { sample(); }));
+    }
+    return 0;
+}
+
 int sky() {
     Scene empty;
     const Vec3 blue{.1f, .2f, .5f};
@@ -98,6 +303,14 @@ int sky() {
         }
         for (auto m : p.distance)
             CHECK(close(m.mean, 4) && close(m.square, 16));
+    }
+    const auto nested  = ProbeGrid::around({}, .5f, {3, 4, 5}, 4);
+    const auto skyGrid = tracer.fill_probes(nested, lighting, {1, 23, 1, true});
+    for (uint32_t i = 0; i < nested.size(); ++i) {
+        const auto& cell  = skyGrid->data()[i];
+        const float limit = 2 * nested.spacing_at(i);
+        CHECK(close(cell.light[0].sky, blue * 2) && close(cell.distance[0].mean, limit) &&
+              close(cell.distance[0].square, limit * limit));
     }
     lighting.probes      = volume;
     lighting.exposure    = 10;
@@ -222,10 +435,23 @@ int partition() {
     std::cout << "Wall front " << front.light.emitters.x << " weight " << front.weight << " back "
               << back.light.emitters.x << " weight " << back.weight << "\n";
     CHECK(back.covered && back.light.emitters.x < .01f);
+    const auto near = t.fill_probes({{-.5f, -.5f, .0005f}, 1}, dark(), {8, 156, 0, true});
+    CHECK(near->counts() == ProbeCounts{4, 4, 0});
+    for (int i = 0; i <= 8; ++i) {
+        const float x       = i / 8.f - .5f;
+        const auto frontLit = near->lookup({x, 0, .15f}, forward * (-1), forward);
+        const auto blocked  = near->lookup({x, 0, -.25f}, forward * (-1), forward * (-1));
+        CHECK(frontLit.light.emitters.x > 1.7f);
+        CHECK(blocked.covered && blocked.light.total() == Vec3{});
+    }
     return 0;
 }
 }  // namespace
 
-int main() {
-    return lookup() || sky() || split() || quadrature() || partition();
+int main() try {
+    return nested() || lookup() || groundedSolid() || locations() || sky() || split() ||
+           quadrature() || partition();
+} catch (const std::exception& e) {
+    std::cerr << "Unexpected error while checking probe volumes: " << e.what() << '\n';
+    return 1;
 }

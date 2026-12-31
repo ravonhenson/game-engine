@@ -38,8 +38,9 @@ void main() {
     uint probe=gl_WorkGroupID.x + gl_NumWorkGroups.x*gl_WorkGroupID.y;
     uvec3 count=params.counts;
     if (probe>=count.x*count.y*count.z) return;
-    uvec3 cell=uvec3(probe%count.x,probe/count.x%count.y,probe/count.x/count.y);
-    precise vec3 origin=params.origin+vec3(cell)*params.spacing;
+    probe+=levelBase();
+    // Keep all 64 geometric observations available even for inactive probes.
+    precise vec3 origin=nominalCenter(probe)+placementOf(probe).offset*params.spacing;
     uint lane=gl_LocalInvocationIndex;
     uint key=scramble(probe^scramble(params.seed));
     vec3 direction=probeDirection(key,lane);

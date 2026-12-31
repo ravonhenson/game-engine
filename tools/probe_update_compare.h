@@ -48,7 +48,11 @@ inline void validate(std::ostream& output, std::ostream& worst, const trace::Pat
     if (gpu.rays.size() != n || !gpu.volume || hits.directions.size() != n || hits.hits.size() != n)
         throw std::runtime_error("Incomplete live probe readback");
     const auto* prior = light.probe_rays->update->feedback ? previous : nullptr;
-    const auto cpu    = tracer.light_probe_rays(settings, light, hits.directions, {}, prior);
+    const auto cpu =
+        tracer.light_probe_rays(settings, light, hits.directions, {}, prior, hits.placements);
+    const auto count = settings.grid.size();
+    if (hits.placements.size() != (light.probe_rays->update->classify ? count : 0))
+        throw std::runtime_error("Incomplete probe placement readback");
     Differences sky, bounce, glow, visibility;
     for (size_t i = 0; i < n; ++i) {
         const auto& a = cpu[i];
@@ -85,12 +89,15 @@ inline void validate(std::ostream& output, std::ostream& worst, const trace::Pat
     point(bounce, "reflected");
     point(glow, "emission", true);
 
-    const auto replay =
-        trace::blend_probe_rays(settings, gpu.rays, hits.directions, previous, workers);
+    const auto replay = trace::blend_probe_rays(settings, gpu.rays, hits.directions, previous,
+                                                workers, hits.placements);
     Differences lightMap, mean, square;
     for (size_t i = 0; i < gpu.volume->data().size(); ++i) {
         const auto& x = replay->data()[i];
         const auto& y = gpu.volume->data()[i];
+        if (x.placement != y.placement ||
+            (previous && previous->data()[i].placement != y.placement))
+            throw std::runtime_error("Probe placement changed in a static scene");
         for (size_t k = 0; k < x.light.size(); ++k) {
             const auto& a    = x.light[k];
             const auto& b    = y.light[k];
@@ -120,19 +127,64 @@ inline void validate(std::ostream& output, std::ostream& worst, const trace::Pat
         throw std::runtime_error("GPU convolution or temporal blend differs from CPU replay");
 }
 
+// Compare placement independently. Lighting and filtering are replayed at the
+// actual GPU origins so a single ambiguous boundary can't hide another error.
+inline void placements(const fs::path& path, const trace::PathTracer& tracer,
+                       const ProbeRaySettings& settings, const ProbeVolume& volume) {
+    const auto expected = tracer.place_probes(settings);
+    auto out            = rays::file(path / "probe-placements.csv");
+    out << "probe,x,y,z,state,dx,dy,dz,cpu_state,cpu_dx,cpu_dy,cpu_dz\n";
+    const auto [nx, ny, nz] = settings.grid.counts;
+    unsigned differences    = 0;
+    auto write              = [&](const ProbePlacement& p) {
+        static constexpr const char* states[] = {"valid", "relocated", "inactive"};
+        const auto o                          = p.offset;
+        out << ',' << states[uint32_t(p.state)] << ',' << o.x << ',' << o.y << ',' << o.z;
+    };
+    for (uint32_t i = 0; i < expected.size(); ++i) {
+        const auto& p = volume.data()[i].placement;
+        out << i << ',' << i % nx << ',' << i / nx % ny << ',' << i / nx / ny;
+        write(p);
+        write(expected[i]);
+        out << '\n';
+        differences += p != expected[i];
+    }
+    out.close();
+    const auto counts = volume.counts();
+    std::cout << "Valid " << counts.valid << "   relocated " << counts.relocated << "   inactive "
+              << counts.inactive << "   CPU placement disagreements " << differences << "\n";
+}
+
+enum class Mode { firstHit, feedback, states };
+
+inline ProbeUpdate options(Mode mode) {
+    ProbeUpdate update;
+    update.feedback = mode != Mode::firstHit;
+    update.classify = mode == Mode::states;
+    update.adaptive = false;  // Preserve the fixed-history controls.
+    return update;
+}
+
 inline LiveProbes study(Raster& raster, Lighting lighting, const trace::PathTracer& tracer,
                         const ProbeGrid& grid, uint32_t seed, uint32_t frames, unsigned workers,
-                        const fs::path& root, bool feedback) {
+                        const fs::path& root, Mode mode) {
     LiveProbes result;
+    auto update     = options(mode);
     auto timings    = rays::file(root / "live-timing.csv");
     auto validation = rays::file(root / "live-replay.csv");
     auto worst      = rays::file(root / "live-worst.csv");
     timings << "phase,submission,rotation,build_ms,trace_ms,light_ms,blend_ms,update_ms,scene_ms,"
-               "frame_ms,upload_bytes\n";
+               "frame_ms,upload_bytes";
+    if (update.classify) timings << ",classify_ms,valid,relocated,inactive";
+    timings << '\n';
     validation << "rotation,field,samples,channels,mae,rmse,max_abs,max_scaled,above,worst_index\n";
     worst << "rotation,field,probe,lane,draw,primitive,cpu_distance,gpu_distance,cpu_r,cpu_g,cpu_b,"
              "gpu_r,gpu_g,gpu_b\n";
-    const uint64_t start = raster.stats().submitted;
+    // A raster baseline has already submitted frames. Only the first
+    // live trajectory builds a hierarchy for each slot.
+    const auto initial   = raster.stats();
+    const uint64_t start = initial.submitted;
+    const auto builds    = initial.probe_rays.updated ? 0u : initial.frames_in_flight;
     // Two synchronous diagnostic rotations, warm up, time ordinary updates,
     // then capture one further observation for visual inspection.
     constexpr uint32_t warm = 24, firstSteady = warm + 2;
@@ -152,10 +204,13 @@ inline LiveProbes study(Raster& raster, Lighting lighting, const trace::PathTrac
             return *entry->gpu_ms;
         };
         const bool diagnostic = pass < 2 || pass + 1 == result.updates;
-        const double build    = duration("Build probe hierarchy", !feedback && pass < 2);
-        const double trace    = duration("Trace probe rays");
-        const double light    = duration("Light probe hits");
-        const double blend    = duration("Blend probe volume");
+        const double build    = duration("Build probe hierarchy", pass < builds);
+        const double classify = duration("Classify probes", update.classify);
+        if (frame.previous_probe_states.has_value() != update.classify)
+            throw std::runtime_error("Missing or unexpected probe state counts");
+        const double trace = duration("Trace probe rays");
+        const double light = duration("Light probe hits");
+        const double blend = duration("Blend probe volume");
         if (!diagnostic &&
             (build || frame.previous_upload_bytes || duration("Read probe lighting", false) ||
              duration("Read probe hits", false)))
@@ -164,14 +219,20 @@ inline LiveProbes study(Raster& raster, Lighting lighting, const trace::PathTrac
                           : pass < firstSteady ? "warmup"
                                                : "steady")
                 << ',' << frame.completed_submission << ',' << pass << ',' << build << ',' << trace
-                << ',' << light << ',' << blend << ',' << trace + light + blend << ','
+                << ',' << light << ',' << blend << ',' << classify + trace + light + blend << ','
                 << duration("Scene") << ',' << *frame.previous_gpu_ms << ','
-                << frame.previous_upload_bytes << '\n';
+                << frame.previous_upload_bytes;
+        if (const auto c = frame.previous_probe_states) {
+            if (!result.first ||
+                ProbeCounts{c->valid, c->relocated, c->inactive} != result.first->counts())
+                throw std::runtime_error("Probe counts disagree with captured volume");
+            timings << ',' << classify << ',' << c->valid << ',' << c->relocated << ','
+                    << c->inactive;
+        }
+        timings << '\n';
     };
     ProbeRayCapture paths;
     ProbeUpdateCapture output;
-    ProbeUpdate update;
-    update.feedback = feedback;
     ProbeRayRequest query{{grid, seed}, nullptr, &update};
     lighting.probe_rays   = &query;
     lighting.antialiasing = lighting.temporal_aa = false;
@@ -190,24 +251,25 @@ inline LiveProbes study(Raster& raster, Lighting lighting, const trace::PathTrac
             raster.submit(lighting, input);
         const auto stats = raster.stats();
         const auto& r    = stats.probe_rays;
-        if (stats.submitted != start + i + 1 || !r.updated || r.feedback_enabled != feedback ||
+        if (stats.submitted != start + i + 1 || !r.updated ||
+            r.feedback_enabled != update.feedback || r.classified != update.classify ||
             r.probes != grid.size() || r.history_submission != (i ? start + i : 0) ||
             r.readback != (i < 2) || r.update_readback != bool(update.readback))
             throw std::runtime_error("Live lighting lost an observation or reused invalid history");
         if (i >= 2 &&
             (r.built_top || r.built_meshes || r.surface_bytes_written || r.descriptors_updated))
             throw std::runtime_error("Static scene was resubmitted during live updates");
-        collect(stats.frame);
         if (i < 2) {
             validate(validation, worst, tracer, query.settings, lighting, workers, paths, output,
                      result.first.get());
             if (!i) {
                 result.first = output.volume;
                 auto bytes   = rays::file(root / "live-memory.csv");
-                bytes << "probes,hit_bytes,direction_bytes,radiance_bytes,volume_bytes,slots\n"
+                bytes << "probes,hit_bytes,direction_bytes,radiance_bytes,volume_bytes,slots,"
+                         "placement_bytes\n"
                       << r.probes << ',' << r.hit_bytes << ',' << r.direction_bytes << ','
                       << r.radiance_bytes << ',' << r.volume_bytes << ',' << stats.frames_in_flight
-                      << '\n';
+                      << ',' << r.placement_bytes << '\n';
                 bytes.close();
             } else {
                 paths  = {};
@@ -215,6 +277,7 @@ inline LiveProbes study(Raster& raster, Lighting lighting, const trace::PathTrac
             }
         }
         if (end) result.last = output.volume;
+        collect(stats.frame);
     }
     for (const auto& frame : raster.drain())
         collect(frame);
@@ -222,6 +285,12 @@ inline LiveProbes study(Raster& raster, Lighting lighting, const trace::PathTrac
     timings.close();
     validation.close();
     worst.close();
+    if (update.classify) {
+        for (size_t i = 0; i < result.first->data().size(); ++i)
+            if (result.first->data()[i].placement != result.last->data()[i].placement)
+                throw std::runtime_error("Probe placement drifted during capture");
+        placements(root, tracer, query.settings, *result.last);
+    }
     return result;
 }
 
@@ -248,9 +317,9 @@ inline void verifyPair(const ProbeVolume& a, const ProbeVolume& b, bool cold) {
 // Repeat both trajectories after timing. Capturing individual frames here
 // avoids inserting host waits and extra draws into the measured sequence.
 inline void trajectory(Raster& raster, Lighting lighting, const ProbeGrid& grid, uint32_t seed,
-                       bool feedback, std::vector<ProbeCheckpoint>& checkpoints) {
-    ProbeUpdate update;
-    update.feedback = feedback;
+                       Mode mode, Image ProbeCheckpoint::* target,
+                       std::vector<ProbeCheckpoint>& checkpoints) {
+    auto update = options(mode);
     ProbeRayRequest query{{grid, seed}, nullptr, &update};
     lighting.probe_rays   = &query;
     lighting.antialiasing = lighting.temporal_aa = false;
@@ -263,13 +332,14 @@ inline void trajectory(Raster& raster, Lighting lighting, const ProbeGrid& grid,
             query.settings.pass  = pass;
             update.reset_history = pass == 0;
             if (pass + 1 == point.update) {
-                auto& image = feedback ? point.feedback : point.control;
+                auto& image = point.*target;
                 image       = raster.sample(lighting, lighting.lighting_view);
             } else
                 raster.submit(lighting, input);
             const auto stats = raster.stats();
             const auto& r    = stats.probe_rays;
-            if (!r.updated || r.feedback_enabled != feedback ||
+            if (!r.updated || r.feedback_enabled != update.feedback ||
+                r.classified != update.classify ||
                 r.history_submission != (pass ? start + pass : 0) ||
                 stats.submitted != start + pass + 1)
                 throw std::runtime_error("Missing update in feedback replay");
@@ -280,16 +350,22 @@ inline void trajectory(Raster& raster, Lighting lighting, const ProbeGrid& grid,
 
 inline LiveProbes compare(Raster& raster, Lighting lighting, const trace::PathTracer& tracer,
                           const ProbeGrid& grid, uint32_t seed, uint32_t frames, unsigned workers,
-                          const fs::path& root, bool feedback) {
-    if (!feedback) return study(raster, lighting, tracer, grid, seed, frames, workers, root, false);
+                          const fs::path& root, Mode mode) {
+    if (mode == Mode::firstHit)
+        return study(raster, lighting, tracer, grid, seed, frames, workers, root, mode);
+    const auto baseline = mode == Mode::states ? Mode::feedback : Mode::firstHit;
     fs::create_directory(root / "control");
     auto control =
-        study(raster, lighting, tracer, grid, seed, frames, workers, root / "control", false);
-    auto result = study(raster, lighting, tracer, grid, seed, frames, workers, root, true);
-    if (control.cold.pixels != result.cold.pixels)
-        throw std::runtime_error("Feedback changed the cold frame");
-    verifyPair(*control.first, *result.first, true);
-    verifyPair(*control.last, *result.last, false);
+        study(raster, lighting, tracer, grid, seed, frames, workers, root / "control", baseline);
+    auto result = study(raster, lighting, tracer, grid, seed, frames, workers, root, mode);
+    if (mode == Mode::states) {
+        result.regularFirst = std::move(control.first);
+    } else {
+        if (control.cold.pixels != result.cold.pixels)
+            throw std::runtime_error("Feedback changed the cold frame");
+        verifyPair(*control.first, *result.first, true);
+        verifyPair(*control.last, *result.last, false);
+    }
     result.control      = std::move(control.last);
     result.controlImage = std::move(control.accumulated);
     control             = {};
@@ -297,8 +373,9 @@ inline LiveProbes compare(Raster& raster, Lighting lighting, const trace::PathTr
          {1u, 2u, 4u, 8u, 16u, 32u, 64u, 96u, 128u, 192u, 256u, 384u, 512u, 768u, 1024u})
         if (n < result.updates) result.checkpoints.push_back({n, {}, {}});
     result.checkpoints.push_back({result.updates, {}, {}});
-    trajectory(raster, lighting, grid, seed, false, result.checkpoints);
-    trajectory(raster, lighting, grid, seed, true, result.checkpoints);
+    trajectory(raster, lighting, grid, seed, baseline, &ProbeCheckpoint::control,
+               result.checkpoints);
+    trajectory(raster, lighting, grid, seed, mode, &ProbeCheckpoint::feedback, result.checkpoints);
     return result;
 }
 }  // namespace reference::live

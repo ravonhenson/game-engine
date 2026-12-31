@@ -213,10 +213,13 @@ VkResult RayFrame::prepareTop(Resources& r,
 
 VkResult RayFrame::prepare(Resources& r, std::span<const engine::Draw> draws,
                            const engine::InstanceScene& population,
-                           const engine::ProbeRayRequest& request, const ProbeHistory& history) {
+                           const engine::ProbeRayRequest& request, const ProbeHistory& history,
+                           engine::PointLight primary, const engine::Lighting& lighting) {
     const auto& config = request.settings;
     const auto& grid   = config.grid;
     stats              = {};
+    settings_          = config;
+    stats.levels       = grid.levels;
     try {
         stats.probes = grid.size();
     } catch (const std::invalid_argument&) {
@@ -229,14 +232,22 @@ VkResult RayFrame::prepare(Resources& r, std::span<const engine::Draw> draws,
         return VK_ERROR_FEATURE_NOT_PRESENT;
     stats.instances = uint32_t(draws.size() + population.instances.size());
     static_assert(engine::ProbeRaySettings::rays_per_probe == 64);
-    stats.hit_bytes = VkDeviceSize(stats.probes) * 64 * sizeof(engine::ProbeRayHit);
-    stats.readback  = request.readback != nullptr;
-    stats.updated   = request.update != nullptr;
-    if (stats.readback || stats.updated) stats.direction_bytes = captureBytes() - stats.hit_bytes;
+    stats.hit_bytes  = VkDeviceSize(stats.probes) * 64 * sizeof(engine::ProbeRayHit);
+    stats.readback   = request.readback != nullptr;
+    stats.updated    = request.update != nullptr;
+    stats.classified = request.update && request.update->classify;
+    if (stats.readback || stats.updated)
+        stats.direction_bytes = VkDeviceSize(stats.probes) *
+                                engine::ProbeRaySettings::rays_per_probe * sizeof(engine::Vec3);
     const auto& basis = engine::ProbeRaySettings::basis();
     static_assert(sizeof(basis) == 64 * 3 * sizeof(float));
     const auto bytes = sizeof(basis) + stats.instances * sizeof(RayObject);
-    if (stats.hit_bytes > r.maxStorageBytes || bytes > r.maxStorageBytes)
+    const VkDeviceSize capacity =
+        request.update ? std::max(stats.probes, request.update->reserve_probes) : stats.probes;
+    const auto hitCapacity =
+        capacity * engine::ProbeRaySettings::rays_per_probe * sizeof(engine::ProbeRayHit);
+    if (capacity > UINT32_MAX / sizeof(engine::Probe) || hitCapacity > r.maxStorageBytes ||
+        bytes > r.maxStorageBytes)
         return VK_ERROR_FEATURE_NOT_PRESENT;
     parameters_ = {grid.origin,
                    grid.spacing,
@@ -355,7 +366,12 @@ VkResult RayFrame::prepare(Resources& r, std::span<const engine::Draw> draws,
         surfacesValid_              = true;
     }
     // Keep the original hit ABI. Live updates and captures share an exact direction tail.
-    const auto hitStorage = stats.hit_bytes + stats.direction_bytes;
+    // Keep the direction tail adjacent to active hits. Spare storage must
+    // not change the descriptor range, readback layout or dispatch count.
+    const auto hitStorage =
+        hitCapacity + (stats.direction_bytes ? capacity * engine::ProbeRaySettings::rays_per_probe *
+                                                   sizeof(engine::Vec3)
+                                             : 0);
     if (hitStorage > hits.capacity) boundBytes_ = 0;
     VK_TRY(grow(r, hits, hitStorage, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | addressable));
     if (stats.direction_bytes) parameters_.directions = hits.address() + stats.hit_bytes;
@@ -366,6 +382,8 @@ VkResult RayFrame::prepare(Resources& r, std::span<const engine::Draw> draws,
     }
     if (!stats.readback) readback.reset();
     VK_TRY(prepareUpdate(r, request, history, std::move(shading)));
+    if (stats.updated)
+        VK_TRY(detectChanges(r, request, history, primary, lighting, draws, population));
     return bind(textures);
 }
 

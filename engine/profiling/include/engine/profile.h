@@ -95,6 +95,10 @@ struct ClusterStats {
     uint32_t active{}, occupied{}, overflow{}, maximum{};
     uint64_t references{}, light_bytes{}, pyramid_bytes{}, list_bytes{}, readback_bytes{};
 };
+// Present with graph profiling on classified updates. Counts are disjoint.
+struct ProbeStateCounts {
+    uint32_t valid{}, relocated{}, inactive{};
+};
 struct Frame {
     // One-based ID for all previous_* values. Zero when there was no result to collect.
     uint64_t completed_submission = 0;
@@ -112,6 +116,7 @@ struct Frame {
     std::vector<PassTiming> previous_passes;
     std::optional<ClusterStats> previous_clusters;
     std::optional<GeometryStats> previous_geometry;
+    std::optional<ProbeStateCounts> previous_probe_states;
     // The upload batch, then the interval to the first pass. Both can include queue waits.
     uint64_t previous_upload_bytes = 0;
     std::optional<double> previous_upload_gpu_ms, previous_before_graph_ms;
@@ -146,6 +151,12 @@ struct ProbeRayStats {
     uint64_t bottom_bytes{}, top_bytes{}, scratch_bytes{}, hit_bytes{};
     bool updated{}, update_readback{};
     bool feedback_enabled{};  // Hit lighting samples history when history_submission is nonzero.
+    bool classified{};
+    uint64_t placement_bytes{};
+    uint32_t levels{}, retained{}, exposed{};  // Grid overlap before placement checks.
+    bool adaptive{}, global_change{};
+    uint32_t change_regions{};
+    uint64_t tracking_bytes{};      // Resident CPU scene data used to detect edits.
     uint64_t history_submission{};  // Zero initializes directly from this observation.
     uint64_t direction_bytes{}, radiance_bytes{}, volume_bytes{};  // Per active buffer.
 };

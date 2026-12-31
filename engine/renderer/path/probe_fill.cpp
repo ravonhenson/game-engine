@@ -1,4 +1,5 @@
 #include <atomic>
+#include <optional>
 #include <thread>
 
 #include "integrator.h"
@@ -96,7 +97,9 @@ struct Accumulator {
         }
     }
     bool finish(Probe& probe, const Probe* prior = nullptr) const {
-        constexpr float history = ProbeUpdate::history_weight;
+        const float history         = 1 - 1 / probe.samples.light;
+        const float distanceHistory = 1 - 1 / probe.samples.distance;
+        const float sourceHistory   = 1 - 1 / probe.samples.sources;
         for (size_t k = 0; k < flux.size(); ++k) {
             const auto& f = flux[k];
             if (!(f.weight > 0)) return false;
@@ -104,8 +107,8 @@ struct Accumulator {
             l       = {f.sky.mean(f.weight), f.bounce.mean(f.weight), f.emitters.mean(f.weight)};
             if (prior) {
                 const auto& p = prior->light[k];
-                l             = {mix(l.sky, p.sky, history), mix(l.bounce, p.bounce, history),
-                                 mix(l.emitters, p.emitters, history)};
+                l             = {mix(l.sky, p.sky, sourceHistory), mix(l.bounce, p.bounce, history),
+                                 mix(l.emitters, p.emitters, sourceHistory)};
             }
         }
         for (size_t k = 0; k < moments.size(); ++k) {
@@ -115,7 +118,8 @@ struct Accumulator {
             d       = {float(m.first / m.weight), float(m.second / m.weight)};
             if (prior) {
                 const auto& p = prior->distance[k];
-                d = {std::lerp(d.mean, p.mean, history), std::lerp(d.square, p.square, history)};
+                d             = {std::lerp(d.mean, p.mean, distanceHistory),
+                                 std::lerp(d.square, p.square, distanceHistory)};
             }
         }
         return true;
@@ -124,7 +128,12 @@ struct Accumulator {
 
 Probe gather(const World& world, const Frame& frame, const Directions& directions,
              const ProbeGrid& grid, uint32_t index, const ProbeSettings& settings) {
-    const Vec3 center  = grid.center(index);
+    Probe probe;
+    const auto nominal = grid.center(index);
+    const float step   = grid.spacing_at(index);
+    if (settings.classify) probe.placement = placeProbe(world, nominal, step, 0xff);
+    if (probe.placement.state == ProbeState::inactive) return probe;
+    const Vec3 center  = nominal + probe.placement.offset * step;
     const uint32_t key = scramble(index ^ scramble(settings.seed));
     Accumulator accum;
     Counts counters{};
@@ -139,11 +148,10 @@ Probe gather(const World& world, const Frame& frame, const Directions& direction
             // Misses reach the sky. At a surface, the tracer returns all
             // reflected transport separately from the first hit's own glow.
             const Vec3 reflected = path.direct + path.environment + path.indirect;
-            accum.add(directions, d, grid.spacing,
+            accum.add(directions, d, step,
                       {reflected, path.hit ? first.distance : -1.f, first.emission}, &first);
         }
     }
-    Probe probe;
     accum.finish(probe);
     return probe;
 }
@@ -164,10 +172,16 @@ void forEachProbe(uint32_t count, unsigned workers, Work visit) {
         worker();
     }
 }
-uint32_t validateReplay(const ProbeRaySettings& settings, std::span<const Vec3> replay) {
+uint32_t validateReplay(const ProbeRaySettings& settings, std::span<const Vec3> replay,
+                        std::span<const ProbePlacement> placements) {
     const auto count = settings.grid.size();
     require(std::isfinite(settings.max_distance) && settings.max_distance > 0,
             "Invalid probe ray distance");
+    if (!placements.empty()) {
+        require(placements.size() == count, "Incomplete placement capture");
+        for (const auto& p : placements)
+            require(p.well_formed(), "Invalid captured probe placement");
+    }
     if (!replay.empty()) {
         require(replay.size() == size_t(count) * rays, "Incomplete direction capture");
         for (auto d : replay)
@@ -188,13 +202,25 @@ void replayRays(const ProbeRaySettings& settings, std::span<const Vec3> replay, 
 }
 }  // namespace
 
+std::vector<ProbePlacement> placeProbes(const World& world, unsigned workers,
+                                        const ProbeRaySettings& settings) {
+    const auto count = validateReplay(settings, {}, {});
+    std::vector<ProbePlacement> result(count);
+    forEachProbe(count, workers, [&](uint32_t i) {
+        result[i] =
+            placeProbe(world, settings.grid.center(i), settings.grid.spacing_at(i), settings.mask);
+    });
+    return result;
+}
+
 std::vector<ProbeRayHit> traceProbes(const World& world, unsigned workers,
-                                     const ProbeRaySettings& settings,
-                                     std::span<const Vec3> replay) {
-    const auto count = validateReplay(settings, replay);
+                                     const ProbeRaySettings& settings, std::span<const Vec3> replay,
+                                     std::span<const ProbePlacement> placements) {
+    const auto count = validateReplay(settings, replay, placements);
     std::vector<ProbeRayHit> hits(size_t(count) * rays);
     replayRays(settings, replay, count, workers, [&](uint32_t i, const Vec3* directions) {
-        const auto origin = settings.grid.center(i);
+        const auto location = placements.empty() ? ProbePlacement{} : placements[i];
+        const auto origin = settings.grid.center(i) + location.offset * settings.grid.spacing_at(i);
         const auto key    = scramble(i ^ scramble(settings.seed));
         for (uint32_t lane = 0; lane < rays; ++lane) {
             const auto d = directions[lane];
@@ -222,9 +248,15 @@ std::vector<ProbeRayHit> traceProbes(const World& world, unsigned workers,
 std::vector<ProbeRadiance> lightProbes(const World& world, unsigned workers,
                                        const ProbeRaySettings& settings, const Lighting& lighting,
                                        std::span<const Vec3> replay, PointLight primary,
-                                       const ProbeVolume* previous) {
-    require(!previous || previous->grid() == settings.grid, "Mismatched probe feedback grid");
-    const auto count = validateReplay(settings, replay);
+                                       const ProbeVolume* previous,
+                                       std::span<const ProbePlacement> placements,
+                                       const ProbeChanges& changes) {
+    std::optional<ProbeReprojection> remap;
+    if (previous && previous->grid() != settings.grid) {
+        remap.emplace(settings.grid, previous->grid());
+        require(remap->overlap.retained != 0, "Mismatched probe history grid");
+    }
+    const auto count = validateReplay(settings, replay, placements);
     auto source      = lighting;
     source.effect    = {};
     std::vector<PointLight> points;
@@ -237,12 +269,19 @@ std::vector<ProbeRadiance> lightProbes(const World& world, unsigned workers,
     const Frame frame(Camera{}, source, Settings{1, 1, settings.seed, 0});
     std::vector<ProbeRadiance> results(size_t(count) * rays);
     replayRays(settings, replay, count, workers, [&](uint32_t i, const Vec3* directions) {
-        const auto origin = settings.grid.center(i);
+        const auto location = placements.empty() ? ProbePlacement{} : placements[i];
+        const auto origin = settings.grid.center(i) + location.offset * settings.grid.spacing_at(i);
         const auto key    = scramble(i ^ scramble(settings.seed));
+        const bool feedback =
+            previous &&
+            changes.limits(settings.grid.center(i), settings.grid.spacing_at(i)).light > 0;
         for (uint32_t lane = 0; lane < rays; ++lane) {
             const ProbeQuery query{rayKey(key, settings.pass, lane), settings.mask};
-            results[size_t(i) * rays + lane] = lightProbeHit(
-                world, frame, {origin, directions[lane]}, settings.max_distance, query, previous);
+            auto& obs = results[size_t(i) * rays + lane];
+            obs = lightProbeHit(world, frame, {origin, directions[lane]}, settings.max_distance,
+                                query, feedback ? previous : nullptr, placements,
+                                remap ? &*remap : nullptr);
+            if (location.state == ProbeState::inactive) obs.light = obs.emission = {};
         }
     });
     return results;
@@ -268,10 +307,16 @@ namespace engine::trace {
 std::shared_ptr<const ProbeVolume> blend_probe_rays(const ProbeRaySettings& settings,
                                                     std::span<const ProbeRadiance> observations,
                                                     std::span<const Vec3> replay,
-                                                    const ProbeVolume* previous, unsigned workers) {
+                                                    const ProbeVolume* previous, unsigned workers,
+                                                    std::span<const ProbePlacement> placements,
+                                                    const ProbeChanges& changes) {
     using namespace detail;
-    const auto count = validateReplay(settings, replay);
-    require(!previous || previous->grid() == settings.grid, "Mismatched probe history grid");
+    const auto count = validateReplay(settings, replay, placements);
+    std::optional<ProbeReprojection> remap;
+    if (previous && previous->grid() != settings.grid) {
+        remap.emplace(settings.grid, previous->grid());
+        require(remap->overlap.retained != 0, "Mismatched probe history grid");
+    }
     require(observations.size() == size_t(count) * rays, "Incomplete radiance capture");
     for (const auto& obs : observations)
         require(positive(obs.light) && positive(obs.emission) && std::isfinite(obs.distance),
@@ -280,11 +325,40 @@ std::shared_ptr<const ProbeVolume> blend_probe_rays(const ProbeRaySettings& sett
     std::atomic<bool> covered = true;
     std::vector<Probe> data(count);
     replayRays(settings, replay, count, workers, [&](uint32_t i, const Vec3* pattern) {
+        auto& out = data[i];
+        if (!placements.empty()) out.placement = placements[i];
+        if (out.placement.state == ProbeState::inactive) return;
         Accumulator accum;
         for (uint32_t lane = 0; lane < rays; ++lane)
-            accum.add(directions, pattern[lane], settings.grid.spacing,
+            accum.add(directions, pattern[lane], settings.grid.spacing_at(i),
                       observations[size_t(i) * rays + lane]);
-        if (!accum.finish(data[i], previous ? &previous->data()[i] : nullptr)) covered = false;
+        const auto j      = remap ? remap->overlap.previous_index(settings.grid, i) : i;
+        const auto* prior = previous && j != UINT32_MAX ? &previous->data()[j] : nullptr;
+        if (prior && prior->placement != out.placement) prior = nullptr;
+        if (changes.adaptive) {
+            if (prior) {
+                auto cap     = changes.limits(settings.grid.center(i), settings.grid.spacing_at(i));
+                auto advance = [](float age, float limit) {
+                    return std::min(ProbeHistoryLength::limit, 1 + std::min(age, limit));
+                };
+                // Let changed energy propagate through feedback for several
+                // bounces before growing the normal accumulation window.
+                float recovery = 0;
+                if (cap.light < ProbeHistoryLength::limit)
+                    recovery = ProbeHistoryLength::recovery_frames;
+                else if (prior->samples.recovery > 0) {
+                    recovery = prior->samples.recovery - 1;
+                    // Recover half a sample per update at first. A fixed
+                    // short window leaves visible speckle after the edit.
+                    cap.light = std::max(1.f, prior->samples.light - .5f);
+                }
+                out.samples = {advance(prior->samples.light, cap.light),
+                               advance(prior->samples.distance, cap.distance), recovery,
+                               advance(prior->samples.sources, cap.sources)};
+            } else if (previous || settings.grid.scrolling())
+                out.samples = {1, 1, 0, 1};
+        }
+        if (!accum.finish(out, prior)) covered = false;
     });
     require(covered.load(), "Incomplete angular coverage");
     return std::make_shared<const ProbeVolume>(settings.grid, std::move(data));

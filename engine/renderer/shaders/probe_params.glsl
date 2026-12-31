@@ -28,6 +28,10 @@ struct Observation {
 layout(buffer_reference, std430, buffer_reference_align=16) buffer Observations { Observation rays[]; };
 layout(buffer_reference, std430, buffer_reference_align=16) readonly buffer Previous { ProbeData data[]; };
 layout(buffer_reference, std430, buffer_reference_align=16) writeonly buffer Volume { ProbeData data[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) buffer Placements {
+    uint totals[4];
+    ProbePlacement entries[];
+};
 layout(push_constant) uniform Parameters {
     vec3 origin;
     float spacing;
@@ -46,7 +50,28 @@ layout(push_constant) uniform Parameters {
     Volume volume;
     float historyWeight;
     uint analyticSky;
+    Placements placements;
+    uint flags; // bit 0 placement, bit 1 counters, bit 2 absolute lattice indices
+    uint level;
 } params;
+
+ProbePlacement placementOf(uint probe) {
+    if((params.flags&1u)!=0u) return params.placements.entries[probe];
+    return ProbePlacement(vec3(0),PROBE_VALID);
+}
+uint levelBase() { return params.level*params.counts.x*params.counts.y*params.counts.z; }
+uvec3 probeCell(uint probe) {
+    uvec3 n=params.counts;
+    uint i=probe-levelBase();
+    return uvec3(i%n.x,i/n.x%n.y,i/n.x/n.y);
+}
+vec3 nominalCenter(uint probe) {
+    uvec3 cell=probeCell(probe);
+    // Keep the same world-space rounding for a cell through every scroll.
+    precise vec3 p=(params.flags&4u)!=0u ? (params.origin+vec3(cell))*params.spacing
+                                       : params.origin+vec3(cell)*params.spacing;
+    return p;
+}
 
 vec3 rayDirection(uint index) {
     uint i=index*3u;

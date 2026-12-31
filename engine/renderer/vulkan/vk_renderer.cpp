@@ -65,7 +65,7 @@ VkResult VulkanState::init(platform::Window* window, bool scene, const assets::P
         if (stats.ray_queries) {
             if (rayPipeline.init(context.device, context.physicalDevice, resources.frameLayout) ==
                 VK_SUCCESS)
-                stats.pipelines_created += 4;
+                stats.pipelines_created += 5;
             else
                 resources.rayQueries = stats.ray_queries = false;
         }
@@ -135,6 +135,7 @@ VkResult VulkanState::drainProfiles(std::vector<engine::profile::Frame>& complet
         VK_TRY(context.wait(slot.commands.submission));
         VK_TRY(profiler.collect(context.device, index, slot.instances, slot.clusters, slot.geometry,
                                 result));
+        VK_TRY(slot.data.collectProbeCounts(result));
         completed.push_back(result);
     }
     return VK_SUCCESS;
@@ -162,6 +163,14 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
     const auto* request = lighting.probe_rays;
     const auto* update  = request ? request->update : nullptr;
     if (update && lighting.probes) return VK_ERROR_INITIALIZATION_FAILED;
+    // Temporal continuity can compare snapped grids before preparing ray work.
+    if (update) {
+        try {
+            request->settings.grid.size();
+        } catch (const std::invalid_argument&) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
     const bool rayCapture = request && (request->readback || (update && update->readback));
     const auto device     = context.device;
     int width, height;
@@ -244,7 +253,10 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
         if (!rayStorage) rayStorage = std::make_unique<gpu::RayFrame>(rayPipeline);
         rays = rayStorage.get();
         // Reject unsupported geometry and oversized grids before acquiring an image.
-        VK_TRY(rays->prepare(resources, rayDraws, population, *request, probeHistory));
+        VK_TRY(rays->prepare(resources, rayDraws, population, *request, probeHistory, light,
+                             lighting));
+        if (rays->stats.classified && profiler.timesPasses())
+            VK_TRY(rays->profilePlacements(resources, data));
     } else if (rayStorage)
         rayStorage->releaseUpdate();
     if (scene_)
@@ -267,6 +279,7 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
         frame.outstanding_at_prepare = static_cast<uint32_t>(stats.submitted - completed);
         engine::profile::Scope timer(true, frame.instances_ms);
         VK_TRY(profiler.collect(device, slot, instances, clusters, geometry, frame));
+        VK_TRY(data.collectProbeCounts(frame));
     }
     geometry.reset(timing && scene_, draws.size(), population.instances.size());
     {
@@ -330,7 +343,7 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
             const float aspect = float(target.extent.width) / target.extent.height;
             VK_TRY(resources.updateCamera(data.camera, camera, aspect, light, lighting,
                                           data.targets.previous != nullptr, clusters.uniforms,
-                                          motion.uniforms));
+                                          motion.uniforms, update ? rays : nullptr));
             clusters.bind(resources, data, clusterPipelines, slot);
         }
     }
@@ -368,6 +381,7 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
     stats.submitted       = submission;
     const auto priorBytes = resources.uploads.bytes;
     resources.submitted(submission, data);
+    data.hasProbeCounts = rays && rays->counting();
     if (rays) rays->submitted();
     if (update)
         rays->publish(probeHistory, submission);

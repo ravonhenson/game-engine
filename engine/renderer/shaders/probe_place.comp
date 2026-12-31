@@ -1,0 +1,133 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+#include "probe_trace.glsl"
+
+// One group per nominal location. Fixed opposite directions keep the decision
+// independent of the 64 rotating lighting samples. See path/probe_placement.cpp.
+layout(local_size_x=16) in;
+const float r=.57735026919;
+const vec3 axes[14]=vec3[](
+    vec3(1,0,0),vec3(-1,0,0),vec3(0,1,0),vec3(0,-1,0),vec3(0,0,1),vec3(0,0,-1),
+    vec3(r,r,r),vec3(-r,-r,-r),vec3(r,r,-r),vec3(-r,-r,r),
+    vec3(r,-r,r),vec3(-r,r,-r),vec3(-r,r,r),vec3(r,-r,-r));
+const float epsilon=.0001, maxOffset=.45;
+shared vec4 contacts[14];
+shared vec3 moveBy;
+shared float reverseLimit,clearance;
+shared uint state;
+shared bool obstructed;
+
+// xyz is the outward geometric normal. Distance uses cell units, negative on a miss.
+// A reflected instance reverses winding but still has the same solid interior.
+vec4 contact(vec3 start,vec3 direction,float limit) {
+    rayQueryEXT ray;
+    rayQueryInitializeEXT(ray,objects,gl_RayFlagsNoneEXT,params.visibilityMask,
+                          start,0.,direction,limit);
+    while(rayQueryProceedEXT(ray)) {
+        if(rayQueryGetIntersectionTypeEXT(ray,false)!=gl_RayQueryCandidateIntersectionTriangleEXT)
+            continue;
+        uint index=rayQueryGetIntersectionInstanceCustomIndexEXT(ray,false);
+        if((table[index].ids.w&3u)==2u) continue;
+        if(accepts(index,rayQueryGetIntersectionPrimitiveIndexEXT(ray,false),
+                  rayQueryGetIntersectionBarycentricsEXT(ray,false),0u))
+            rayQueryConfirmIntersectionEXT(ray);
+    }
+    if(rayQueryGetIntersectionTypeEXT(ray,true)!=gl_RayQueryCommittedIntersectionTriangleEXT)
+        return vec4(0,0,0,-1);
+    RayObject obj=table[rayQueryGetIntersectionInstanceCustomIndexEXT(ray,true)];
+    uvec3 keys=verticesOf(obj.indices,rayQueryGetIntersectionPrimitiveIndexEXT(ray,true));
+    vec3 a=position(obj,keys.x);
+    mat3 m=mat3(rayQueryGetIntersectionObjectToWorldEXT(ray,true));
+    vec3 n=normalize(cross(m*(position(obj,keys.y)-a),m*(position(obj,keys.z)-a)));
+    if(determinant(m)<0.) n=-n;
+    return vec4(n,rayQueryGetIntersectionTEXT(ray,true)/params.spacing);
+}
+
+vec4 inspectPoint(vec3 p,vec3 dir) {
+    precise vec3 start=p-dir*(epsilon*params.spacing);
+    vec4 hit=contact(start,dir,3.402823466e38);
+    if(hit.w>=0.) hit.w=max(0.,hit.w-epsilon);
+    return hit;
+}
+
+int backFaces() {
+    int backs=0;
+    for(int i=0;i<14;++i)
+        if(contacts[i].w>=0. && dot(axes[i],contacts[i].xyz)>0.) ++backs;
+    return backs;
+}
+
+uint propose() {
+    moveBy=vec3(0);
+    float crossed=0.;
+    // Free probes only need a small contact offset. Pushing them a full
+    // exit distance can move them out of shelter at coarse spacing.
+    bool solid=backFaces()>=9; // At least two opposing pairs see back faces.
+    clearance=solid ? .08 : .001;
+    float target=solid ? .12 : .005;
+    if(solid) {
+        float best=maxOffset;
+        for(int i=0;i<14;++i) {
+            vec4 h=contacts[i];
+            float cosine=dot(axes[i],h.xyz);
+            if(h.w<0. || cosine<=0.) continue;
+            float d=h.w+target/cosine;
+            if(d<best-epsilon) {
+                best=d;
+                moveBy=axes[i]*d;
+                crossed=h.w;
+            }
+        }
+        if(all(equal(moveBy,vec3(0)))) return PROBE_INACTIVE;
+    } else {
+        for(int i=0;i<14;++i) {
+            vec4 h=contacts[i];
+            if(h.w<0. || h.w>=clearance) continue;
+            float cosine=dot(axes[i],h.xyz);
+            vec3 n=cosine>0. && h.w>epsilon ? -h.xyz : h.xyz;
+            moveBy+=n*max(0.,target-abs(cosine)*h.w-dot(n,moveBy));
+        }
+        if(all(equal(moveBy,vec3(0)))) return PROBE_VALID;
+    }
+    // Snap sub-cell noise so identical positions can reuse history exactly.
+    // Round both signs symmetrically to stay on the chosen exit ray.
+    moveBy=sign(moveBy)*floor(abs(moveBy)*1024.+.5)/1024.;
+    reverseLimit=length(moveBy)-crossed-epsilon;
+    if(!(dot(moveBy,moveBy)<=maxOffset*maxOffset) || !(reverseLimit>0.))
+        return PROBE_INACTIVE;
+    return PROBE_RELOCATED;
+}
+
+void main() {
+    uint probe=gl_WorkGroupID.x+gl_NumWorkGroups.x*gl_WorkGroupID.y;
+    if(probe>=params.counts.x*params.counts.y*params.counts.z) return;
+    probe+=levelBase();
+    uint lane=gl_LocalInvocationIndex;
+    vec3 p=nominalCenter(probe);
+    if(lane<14u) contacts[lane]=inspectPoint(p,axes[lane]);
+    barrier();
+    if(lane==0u) state=propose();
+    barrier();
+    if(state==PROBE_RELOCATED) {
+        precise vec3 destination=p+moveBy*params.spacing;
+        if(lane<14u) contacts[lane]=inspectPoint(destination,axes[lane]);
+        // Verify the swept segment back to the exit. A second thin sheet can
+        // hide entirely between the old and new locations.
+        if(lane==14u)
+            obstructed=contact(destination,-normalize(moveBy),reverseLimit*params.spacing).w>=0.;
+    }
+    barrier();
+    if(lane!=0u) return;
+    if(state==PROBE_RELOCATED) {
+        // A proposed exit needs at least seven directions clear of back faces.
+        // It can be outside the first slab and still inside another solid.
+        if(obstructed || backFaces()>7) state=PROBE_INACTIVE;
+        for(int i=0;i<14;++i)
+            if(contacts[i].w>=0. && contacts[i].w<clearance) state=PROBE_INACTIVE;
+    }
+    params.placements.entries[probe]=ProbePlacement(state==PROBE_RELOCATED?moveBy:vec3(0),state);
+    if((params.flags&2u)!=0u) atomicAdd(params.placements.totals[state],1u);
+}

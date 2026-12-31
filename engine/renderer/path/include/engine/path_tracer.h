@@ -39,6 +39,7 @@ struct ProbeSettings {
     // As in Settings, count scattering events after the receiver. Zero
     // gives direct sky and emitter irradiance with no reflected contribution.
     uint32_t passes = 1, seed = 1, bounces = 4;
+    bool classify{};  // Optional live-style placement before an offline fill.
 };
 
 struct Image {
@@ -71,20 +72,27 @@ public:
     // Fraction of primary samples hitting a surface. Used to exclude sky in comparisons.
     std::vector<float> coverage() const;
     Vec3 sky(Vec3 unit_direction) const;
-    // First intersections only. Neither film accumulation nor lighting is involved.
+    // One placement per nominal center. The survey depends on geometry and
+    // visibility masks, independently of the camera and radiance rotation.
+    std::vector<ProbePlacement> place_probes(const ProbeRaySettings& settings) const;
+    // First intersections only. Empty placements trace at nominal centers.
+    // For a classified replay, use positions from the same dispatch.
     // Empty directions generate the CPU pattern. Supply captured directions
     // to isolate traversal error from differences in shader math.
-    std::vector<ProbeRayHit> trace_probe_rays(const ProbeRaySettings& settings,
-                                              std::span<const Vec3> directions = {}) const;
+    std::vector<ProbeRayHit> trace_probe_rays(
+        const ProbeRaySettings& settings, std::span<const Vec3> directions = {},
+        std::span<const ProbePlacement> placements = {}) const;
     // Replay live hit lighting, optionally with the previous accepted volume
-    // on this grid. Null reproduces first-hit lighting. Leaves camera film intact.
+    // on overlapping cells. Pass the captured changes for live edits.
     std::vector<ProbeRadiance> light_probe_rays(const ProbeRaySettings& settings,
                                                 const Lighting& lighting,
                                                 std::span<const Vec3> directions = {},
                                                 PointLight primary               = {},
-                                                const ProbeVolume* previous      = nullptr) const;
+                                                const ProbeVolume* previous      = nullptr,
+                                                std::span<const ProbePlacement> placements = {},
+                                                const ProbeChanges& changes = {}) const;
     // Offline ground truth input for the real-time lookup. Each pass traces
-    // 64 directions at every center without reading or modifying the film.
+    // 64 directions at every active center without reading or modifying the film.
     std::shared_ptr<const ProbeVolume> fill_probes(const ProbeGrid& grid, const Lighting& lighting,
                                                    const ProbeSettings& settings = {}) const;
 
@@ -99,7 +107,9 @@ std::shared_ptr<const ProbeVolume> blend_probe_rays(const ProbeRaySettings& sett
                                                     std::span<const ProbeRadiance> observations,
                                                     std::span<const Vec3> directions = {},
                                                     const ProbeVolume* previous      = nullptr,
-                                                    unsigned workers                 = 1);
+                                                    unsigned workers                 = 1,
+                                                    std::span<const ProbePlacement> placements = {},
+                                                    const ProbeChanges& changes = {});
 
 // Use the same world directions as trace_probe_rays and the offline fill.
 std::array<Vec3, ProbeRaySettings::rays_per_probe> probe_directions(

@@ -58,6 +58,8 @@ public:
     enum class Operation {
         skinProbes,
         buildAcceleration,
+        placeProbes,
+        readProbeCounts,
         traceProbes,
         lightProbes,
         blendProbes,
@@ -123,8 +125,8 @@ private:
         bool driven, occlusion, predict, priorDepth, geometryStats;
         bool history, previous, recycled;
         bool lights, probes, reuseDepth, clustered, clusterStats, linear;
-        bool rayDispatch, raySkin, acceleration, rayReadback, update, probeHistory, feedback,
-            updateReadback;
+        bool rayDispatch, raySkin, acceleration, rayReadback, update, classify, probeCounts,
+            probeHistory, feedback, updateReadback;
         bool taa, temporalPrevious, temporalRecycled, diagnostics, transparency;
         uint32_t width, height;
         auto operator<=>(const Key&) const = default;
@@ -141,6 +143,8 @@ private:
         rayInstances,
         rayObjects,
         rayHits,
+        probeLocations,
+        probeCountReadback,
         rayCapture,
         rayMaterials,
         rayRadiance,
@@ -217,12 +221,12 @@ private:
         engine::EffectId effect;
         engine::LightingView view;
         std::shared_ptr<const engine::ProbeVolume> probes;
-        bool live{}, feedback{};
+        bool live{}, feedback{}, classify{}, adaptive{};
         engine::ProbeRaySettings settings{};
-        bool operator==(const Shading& other) const {
+        bool compatible(const Shading& other) const {
             return effect == other.effect && view == other.view && probes == other.probes &&
-                   live == other.live && feedback == other.feedback &&
-                   (!live || settings.compatible(other.settings));
+                   live == other.live && feedback == other.feedback && classify == other.classify &&
+                   adaptive == other.adaptive && (!live || settings.compatible(other.settings));
         }
     };
     static Shading shading(const engine::Lighting& lighting) {
@@ -230,6 +234,8 @@ private:
         if (const auto* rays = lighting.probe_rays; rays && rays->update) {
             result.live     = true;
             result.feedback = rays->update->feedback;
+            result.classify = rays->update->classify;
+            result.adaptive = rays->update->adaptive;
             result.settings = rays->settings;
         }
         return result;
@@ -237,7 +243,7 @@ private:
     bool continuous(const engine::Lighting& lighting) const {
         const auto* rays = lighting.probe_rays;
         return !(rays && rays->update && rays->update->reset_history) &&
-               previousShading_ == shading(lighting);
+               previousShading_.compatible(shading(lighting));
     }
     Shading previousShading_{}, currentShading_{};
     float jitterX_{}, jitterY_{};

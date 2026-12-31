@@ -85,7 +85,7 @@ struct Emitter {
 };
 // Delta lights can honor the engine's artistic shadow toggle. For finite
 // emitters the light sample and the BSDF sample must see the same surfaces.
-enum class Query { closest, deltaShadow, fromLight, visibility };
+enum class Query { closest, deltaShadow, fromLight, visibility, placement };
 struct World {
     std::vector<std::unique_ptr<Map>> maps;
     std::vector<MeshData> meshes;

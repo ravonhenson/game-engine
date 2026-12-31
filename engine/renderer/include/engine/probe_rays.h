@@ -30,9 +30,12 @@ struct ProbeRaySettings {
     float max_distance = std::numeric_limits<float>::max();
     uint8_t mask       = 0xff;  // Intersect an object only when (mask & draw.ray_mask) != 0.
     // Each pass can rotate the same sampling sequence without changing the volume.
+    bool same_sampling(const ProbeRaySettings& other) const {
+        return mask == other.mask && seed == other.seed && max_distance == other.max_distance;
+    }
     bool compatible(const ProbeRaySettings& other) const {
-        return grid == other.grid && mask == other.mask && seed == other.seed &&
-               max_distance == other.max_distance;
+        return same_sampling(other) &&
+               (grid == other.grid || ProbeOverlap::between(grid, other.grid).retained > 0);
     }
 };
 
@@ -55,6 +58,9 @@ struct ProbeRayCapture {
     std::vector<ProbeRayHit> hits;
     // Exact normalized input to each GPU query, for independent CPU replay.
     std::vector<Vec3> directions;
+    // Empty for regular-grid rays. Otherwise one entry per probe. All cells
+    // retain 64 intersections, including inactive cells with zero radiance.
+    std::vector<ProbePlacement> placements;
 };
 // Radiance reaching the probe along one ray, before convolution and blending.
 // A negative distance denotes sky. On a hit, light is reflected sunlight and
@@ -70,13 +76,23 @@ struct alignas(16) ProbeRadiance {
 struct ProbeUpdateCapture {
     std::vector<ProbeRadiance> rays;
     std::shared_ptr<const ProbeVolume> volume;  // After blending, as used for this frame.
+    ProbeChanges changes;  // Effective changes, including automatic detection, for CPU replay.
 };
 struct ProbeUpdate {
-    static constexpr float history_weight = .97f;
+    static constexpr float history_weight = ProbeHistoryLength::history_weight;
     bool reset_history{};            // First observation of a new scene on the same grid.
     ProbeUpdateCapture* readback{};  // Optional synchronous diagnostics only.
     // Disable for first-hit lighting with the same temporal blend. Switching starts fresh.
     bool feedback = true;
+    // Classify each nominal center before tracing. Changing mode starts fresh.
+    bool classify = true;
+    // The fixed 97% control ignores edits. Adaptive mode detects scene and
+    // light changes automatically. Extra regions are borrowed through render().
+    bool adaptive = true;
+    std::span<const ProbeChange> changes{};
+    // Optional minimum allocation per live frame slot and volume. Set it
+    // before warming up for a zoom. Only active cells are traced or copied.
+    uint32_t reserve_probes{};
 };
 struct ProbeRayRequest {
     ProbeRaySettings settings;

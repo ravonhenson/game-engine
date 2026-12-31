@@ -199,7 +199,9 @@ struct Path {
 }  // namespace
 
 ProbeRadiance lightProbeHit(const World& world, const Frame& frame, const Ray& ray, float farT,
-                            ProbeQuery query, const ProbeVolume* previous) {
+                            ProbeQuery query, const ProbeVolume* previous,
+                            std::span<const ProbePlacement> placements,
+                            const ProbeReprojection* remap) {
     Sampler rng{query.key};
     Hit hit;
     if (!world.intersect(ray, farT, rng, hit, Query::closest, nullptr, &query))
@@ -233,8 +235,12 @@ ProbeRadiance lightProbeHit(const World& world, const Frame& frame, const Ray& r
         const auto passive     = [](float x) { return std::clamp(x, 0.f, .96f); };
         const Vec3 receiver{passive(reflectance.x), passive(reflectance.y), passive(reflectance.z)};
         if (peak(receiver) > 0) {
-            const auto indirect = previous->lookup(s.point, s.normal, s.geometric);
-            result.light        = result.light + receiver * indirect.light.total();
+            const auto indirect =
+                previous->grid().scrolling()
+                    ? previous->lookup_relative(ray.origin, ray.direction * hit.bary.t, s.normal,
+                                                s.geometric, placements, remap)
+                    : previous->lookup(s.point, s.normal, s.geometric, placements, remap);
+            result.light = result.light + receiver * indirect.light.total();
         }
     }
     return result;

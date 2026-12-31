@@ -2,7 +2,7 @@
 
 This is the plan for the shared renderer. Each stage has an observable result and a way to check it. Use the [benchmark scenes](RENDER_BENCHMARKS.md), the globe's streaming route and the animated battlefield as different workloads. Keep one working comparison path while introducing each change.
 
-**Status** — The original six stages are implemented. [Real-time lighting](#real-time-lighting-roadmap) is in progress. The CPU-filled volume and diffuse lookup are ready for review.
+**Status** — The original six stages and all seven [DDGI steps](#ddgi-build-order) are implemented. Review [lighting response and scrolling grids](RENDER_BENCHMARKS.md#probe-motion-measurements) together. Local light shadows are the next [real-time lighting priority](#real-time-lighting-roadmap) after review.
 
 - Stage 1 has [scheduling measurements](RENDER_BENCHMARKS.md#frame-scheduling-comparison), [frame lifecycle notes](../engine/renderer/README.md#frame-lifecycle), an [animation comparison](../tests/frame_slots.cpp) and [recovery tests](../tests/frame_recovery.mm).
 - Stage 2 has [graph measurements](RENDER_BENCHMARKS.md#render-graph-measurements), [resource and history rules](../engine/renderer/README.md#render-graph) and [scene ID conventions](../engine/renderer/README.md#scene-identities).
@@ -13,7 +13,10 @@ This is the plan for the shared renderer. Each stage has an observable result an
 - DDGI step 1 has a [CPU-filled probe volume and common lookup](../engine/renderer/README.md#diffuse-probe-lighting), [pixel parity tests](../tests/probe_rendering.cpp) and [isolated lighting measurements](RENDER_BENCHMARKS.md#diffuse-probe-measurements).
 - DDGI step 2 has [GPU acceleration structures and probe rays](../engine/renderer/README.md#gpu-probe-rays), [CPU replay](../tests/probe_ray_reference.cpp), [GPU checks](../tests/probe_ray_rendering.cpp) and [six-scene traversal measurements](RENDER_BENCHMARKS.md#probe-ray-measurements).
 - DDGI step 3 has [GPU hit lighting and temporal blending](../engine/renderer/README.md#live-probe-lighting), [CPU replay](../tests/probe_update_reference.cpp), [Vulkan checks](../tests/probe_update_rendering.cpp) and [live lighting measurements](RENDER_BENCHMARKS.md#live-probe-measurements).
-- DDGI step 4 has [last-frame diffuse feedback](../engine/renderer/README.md#last-frame-probe-feedback), [closed-box and rotation tests](../tests/probe_update_rendering.cpp) and [paired convergence measurements](RENDER_BENCHMARKS.md#probe-feedback-measurements). Next is probe classification and relocation.
+- DDGI step 4 has [last-frame diffuse feedback](../engine/renderer/README.md#last-frame-probe-feedback), [closed-box and rotation tests](../tests/probe_update_rendering.cpp) and [paired convergence measurements](RENDER_BENCHMARKS.md#probe-feedback-measurements).
+- DDGI step 5 has [probe classification and relocation](../engine/renderer/README.md#probe-states), [thin-wall and history tests](../tests/probe_update_rendering.cpp) and [paired measurements](RENDER_BENCHMARKS.md#probe-state-measurements).
+- DDGI step 6 has [adaptive history](../engine/renderer/README.md#fast-changes), [scene change tracking](../engine/renderer/vulkan/probe_changes.cpp) and [motion measurements](RENDER_BENCHMARKS.md#probe-motion-measurements) for lights, material edits and streamed geometry.
+- DDGI step 7 has [nested scrolling grids](../engine/renderer/README.md#nested-grids), [world-space remapping tests](../tests/probe_volume_test.cpp) and a [camera study](RENDER_BENCHMARKS.md#scrolling-and-zoom) with pan, zoom and cuts.
 
 ## 1. Frame scheduling and synchronization
 
@@ -84,11 +87,11 @@ Use **dynamic diffuse global illumination (DDGI)**. Hardware ray tracing is opti
 2. **GPU acceleration structures and rays (implemented).** Share a bottom-level structure per mesh revision or distinct skinned pose and maintain a top-level structure over objects in each frame slot. Trace 64 rays per probe for every probe. Check hit distances, normals, material IDs, masks, transforms and sky misses against CPU rays before adding shading.
 3. **Hit lighting and blending (implemented).** Shade the hits using materials, sun, local lights with visibility, emission and the sky on misses. Accumulate directional light, distance and squared distance. Use 0.97 previous weight and 0.03 new weight for valid history. Initialize new data from observations.
 4. **Last-frame feedback (implemented).** Reflect indirect light from the last accepted probe update at ray hits. Keep read and write volumes distinct and publish only successful updates. Check energy stability and convergence against multi-bounce CPU transport.
-5. **Probe states.** Classify, relocate or disable invalid probes in solids. Reset affected history on changes. Track valid, relocated and inactive counts and test thin walls.
-6. **Fast changes.** Respond to moving lights, edits and streaming without leaving stale illumination. Measure settling, flicker, update time, memory and frame-time spikes.
-7. **Nested grids.** Add scrolling grids with fine spacing near the viewer and coarse spacing farther out. Preserve overlapping cells, initialize exposed cells and blend across boundaries. Test camera cuts, zoom and large worlds.
+5. **Probe states (implemented).** Classify probes, relocate unsafe centers or disable them, and reset affected history. Track valid, relocated and inactive counts and test thin walls.
+6. **Fast changes (implemented).** Respond to moving lights, edits and streaming without leaving stale illumination. Measure settling, flicker, update time, memory and frame-time spikes.
+7. **Nested grids (implemented).** Add scrolling grids with fine spacing near the viewer and coarse spacing farther out. Preserve overlapping cells, initialize exposed cells and blend across boundaries. Test camera cuts, zoom and large worlds.
 
-The live path traces the two-level hierarchy and lights first hits. Each diffuse hit can sample the previous volume before the 0.97 history blend. Clustered forward shading reads the new volume in the same frame. Set `ProbeUpdate::feedback` to false to reproduce the step 3 control. The CPU fill bypasses this update loop so lookup and shading can be measured independently.
+The live path surveys the grid against the two-level hierarchy, traces 64 rays per probe and lights active first hits. Diffuse hits can sample the last accepted volume. Changed cells shorten or discard history, then return to a 0.97 history weight. Clustered forward shading reads the new volume in the same frame. For the step 5 control use a fixed grid with `ProbeUpdate::adaptive` disabled. Also disable `classify` for step 4 and `feedback` for step 3. The CPU fill bypasses this update loop so lookup and shading can be measured independently.
 
 **Review** — Measure direct light, diffuse sky, diffuse bounce, direct diffuse illumination from emitters and reflected specular separately. Turning off the environment leaves point-light bounces intact. The original tracer's indirect layer also includes glossy transport. Use matched linear HDR contributions to check red and green wall transfer in the point room, the ceiling panel in the area room, and exposed versus sheltered surfaces in Bistro and Sponza.
 

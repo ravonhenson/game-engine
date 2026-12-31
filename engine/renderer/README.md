@@ -289,9 +289,9 @@ bool draw_with_probes(engine::Engine& app, engine::StaticScene scene,
 
 Keep the draws and snapshot across frames. Call `fill_probes` outside the render loop and replace the snapshot when geometry, transforms, emitters, sky or lights change. Moving the camera needs no refill. Use `Lighting::points` and `spots` to share local lights with the tracer. The separate legacy light argument to `render` has no counterpart in the CPU scene. `lighting.probes.reset()` restores ordinary shading. Changing the snapshot or diagnostic view invalidates previous color and temporal AA history on the next accepted submission.
 
-- **Grid.** The origin is the first center. Spacing is uniform. Each axis needs at least two centers. Linear storage varies X fastest, then Y and Z. Include space for probes on the visible side of exterior faces. Even a covered surface can have all its neighbors inside a solid if the grid only fits the inside of the mesh.
-- **Fill.** Every pass casts 64 rotated Fibonacci directions at every center. The CPU integrator also traces secondary paths, light connections and visibility rays. `ProbeSettings::passes` repeats the offline estimate with fresh rotations. `bounces` counts scattering events after the receiver. Zero still collects sky and first-hit emission. Neither the existing probes nor the camera film feeds this estimate. Worker count does not change the sequence.
-- **Data.** Each probe stores a 6×6 octahedral map of incoming irradiance divided by π. Separate RGB channels hold sky misses, reflected radiance and first-hit mesh emission. A 12×12 map stores the mean distance and mean squared distance in each direction. Only distance is capped at twice the spacing. A probe occupies 2,880 bytes in the shared CPU and shader layout.
+- **Grid.** The origin is the first center of the finest level. Spacing is uniform within each level. See [nested grids](#nested-grids) for scrolling. Each axis needs at least two centers. Linear storage varies X fastest, then Y and Z. Include space for probes on the visible side of exterior faces. Even a covered surface can have all its neighbors inside a solid if the grid only fits the inside of the mesh.
+- **Fill.** Each pass casts 64 rotated Fibonacci directions at every active center. The CPU integrator also traces secondary paths, light connections and visibility rays. `ProbeSettings::passes` repeats the offline estimate with fresh rotations. `bounces` counts scattering events after the receiver. Zero still collects sky and first-hit emission. Neither the existing probes nor the camera film feeds this estimate. Worker count does not change the sequence.
+- **Data.** Each probe stores a 6×6 octahedral map of incoming irradiance divided by π. Separate RGB channels hold sky misses, reflected radiance and first-hit mesh emission. A 12×12 map stores the mean distance and mean squared distance in each direction. Only distance is capped at twice the spacing. The maps occupy 2,880 bytes. A 16-byte [placement](#probe-states) and 16 bytes for [adaptive history](#fast-changes) bring the shared CPU and shader stride to 2,912 bytes. Rebuild shaders and applications together.
 - **Lookup.** [CPU](probe_volume.cpp) and [GLSL](shaders/probes.glsl) use the eight corners around the surface biased 0.12 spacings along its geometric normal. Multiply each trilinear weight by a smooth function of the corner's signed distance from the receiver plane. This keeps weights stable across flat walls and gives less weight to probes behind them. For distances beyond the mean, cube the one-sided Chebyshev visibility bound and reject values below 0.1 before normalization. Bilinear taps fold across octahedral seams. Outside the half-cell border the application keeps its fallback. Inside with every neighbor blocked the result is black.
 - **Submission.** A [device-local buffer](vulkan/resources.cpp) at set 0 binding 14 uses the ordinary upload command buffer. Both timeline-protected slots can share it. `stats().uploads.probe_volumes` counts successful uploads. The graph reads it in the scene pass. A disabled volume uses an existing buffer for a never-read descriptor. The engine rejects volumes above the device's `maxStorageBufferRange` before acquiring a swapchain image.
 
@@ -371,9 +371,10 @@ Open with `RendererOptions::probe_rays = true` as [above](#opting-in). A caller 
 bool drawLive(engine::Engine& app, const engine::Camera& camera,
               std::span<const engine::Draw> draws, const engine::InstanceScene& actors,
               engine::Lighting light, engine::ProbeGrid grid, uint32_t rotation,
-              bool newScene) {
+              bool newScene, uint32_t reserveProbes = 0) {
     engine::ProbeUpdate update;
     update.reset_history = newScene;
+    update.reserve_probes = reserveProbes;
     engine::ProbeRayRequest query{{grid, 156, rotation}, nullptr, &update};
     light.probe_rays = nullptr;
     if (app.stats().ray_queries) {
@@ -384,7 +385,7 @@ bool drawLive(engine::Engine& app, const engine::Camera& camera,
 }
 ```
 
-Advance the rotation after each accepted update. Omitting `query.update` keeps the intersection-only behavior. Supplying both a live update and a fixed volume fails before drawing. The two optional output pointers have independent costs. `query.readback` returns intersections and directions. `update.readback` returns the 64 [radiance records](include/engine/probe_rays.h) per probe and an immutable snapshot of the blended volume. Leave both null during play to avoid copies and CPU waits.
+Advance the rotation after each accepted update. Omitting `query.update` keeps the intersection-only behavior. Supplying both a live update and a fixed volume fails before drawing. The two optional output pointers have independent costs. `query.readback` returns intersections, directions and, on classified updates, one placement per cell. `update.readback` returns the 64 [radiance records](include/engine/probe_rays.h) per probe, the effective scene changes and an immutable snapshot of the blended volume. Leave both null during play to avoid copies and CPU waits.
 
 ### Light the hit points
 
@@ -396,7 +397,7 @@ The shader considers the sun, the single point light and all submitted points an
 
 ### Last-frame probe feedback
 
-[DDGI step 4](../../docs/RENDERER_ROADMAP.md#ddgi-build-order) is enabled by default on a live `ProbeUpdate`. This leaves the ordinary renderer, fixed CPU volumes and intersection-only requests unchanged. Set `update.feedback = false` to keep first-hit lighting with the same 97% temporal filter. Compare the two using [`--probe-feedback`](../../docs/RENDER_BENCHMARKS.md#probe-feedback-measurements).
+[DDGI step 4](../../docs/RENDERER_ROADMAP.md#ddgi-build-order) is enabled by default on a live `ProbeUpdate`. This leaves the ordinary renderer, fixed CPU volumes and intersection-only requests unchanged. Set `update.feedback = false` to keep first-hit lighting. Set `update.adaptive = false` for the original 97% temporal filter. Compare the two using [`--probe-feedback`](../../docs/RENDER_BENCHMARKS.md#probe-feedback-measurements).
 
 When there is compatible history, the hit shader reads the last accepted volume through the same [eight-corner lookup](shaders/probes.glsl) used by camera surfaces. The grid, surface bias, directional moments and visibility threshold are shared. There is no lookup on a miss, an unlit hit or a surface with no diffuse response. Outside the volume or with all neighbors blocked, the indirect contribution is zero.
 
@@ -404,16 +405,74 @@ The previous map already stores irradiance divided by π. At the hit, the shader
 
 A sky miss or visible emitter contributes to its own layer once. When another surface reflects that light on a later update, that contribution belongs to **Bounce**. No additional rays or screen history are used for this lookup. After shading, the blend pass reads the same previous buffer and writes the other volume. A new sequence initializes directly from current observations. For abrupt edits `reset_history` removes stale light immediately at the cost of a fresh noisy sample.
 
+### Probe states
+
+[DDGI step 5](../../docs/RENDERER_ROADMAP.md#ddgi-build-order) runs **Classify probes** before **Trace probe rays** by default on live updates. Use `update.classify = false` to keep the regular lattice from step 4. To reproduce step 5, use a fixed grid with `adaptive` disabled. Disable `classify` as well for step 4 and all three options for step 3. Geometry-only ray requests still use the regular grid.
+
+1. **Survey the center.** The [Vulkan pass](shaders/probe_place.comp) and [CPU reference](path/probe_placement.cpp) use six axial directions and eight cube diagonals. This fixed survey is independent of the rotating lighting rays and their range. It sees the current transforms, posed geometry, masks and alpha cutouts. Partially transparent materials using alpha blending cannot define solid boundaries. Reflected instances use the original outward orientation.
+2. **Choose a position.** Nine or more first hits on back faces indicate a solid. Opposite directions keep a single sheet below this threshold. Inside a solid, aim for 0.12 spacings beyond a back face and require 0.08 spacings of clearance at the destination. In free space, only contacts within 0.001 spacings push a probe away on its current side. These target 0.005 spacings and require 0.001. This avoids large movements out of shelter on coarse grids. Snap the displacement to 1/1024 spacing per axis, limit its length to 0.45 spacing, test the segment back toward the exit and survey the destination again. At the destination, at least seven directions must miss or hit front faces. That stricter test keeps a probe that clears one slab from landing inside an overlapping shell. A second wall in the way, a blocked destination or no safe candidate disables the cell. Recheck inactive cells on every update.
+3. **Trace and sample.** A [ProbePlacement](include/engine/probe_volume.h) contains a cell-relative offset and one state. **Valid** uses the nominal grid center. **Relocated** uses `grid.center(i) + placement.offset * grid.spacing_at(i)`. **Inactive** contributes no light, stores zero moments and gets no interpolation weight. Each live cell still records 64 intersections for consistent indexing and diagnostics. Inactive lanes skip hit lighting. The eight candidates and trilinear factors come from the original lattice. Distances, directions and receiver-plane weights use the actual centers.
+4. **Reject stale history.** A state or offset change excludes that cell from every previous-volume lookup before hit lighting. The blend then initializes its maps from the new samples. Settled cells outside changed regions keep the usual 0.97 history. A slot owns its placement buffer until its submission retires. A failed submit cannot publish a new placement or volume.
+
+For CPU-only fills set `trace::ProbeSettings::classify = true` before `fill_probes`. It defaults to false for the original offline study. To check the classifier independently, call `tracer.place_probes(settings)`. To isolate ray, material and filter error, pass the captured `directions` and `placements` to `trace_probe_rays`, `light_probe_rays` and `blend_probe_rays`. An empty placement span selects the original grid.
+
+`volume->counts()` returns disjoint valid, relocated and inactive totals for a captured or CPU-filled snapshot. With `profile::Detail::graph`, the GPU copies three counters (12 bytes) per classified submission. Read `frame.previous_probe_states` with `frame.completed_submission` and drain outstanding profiles at the end. Normal play needs no diagnostic copy or wait. `stats().probe_rays.classified` and `placement_bytes` describe the submitted work, independently of those delayed counters.
+
+The survey is a geometric heuristic. Reversed winding, intersecting shells, unresolved holes and thin features between the survey directions can cause mistakes. Quantization reduces jitter but can still put a borderline result one step apart across devices. A fixed coarse grid still has limited spatial resolution. Use [the paired study and probe map](../../docs/RENDER_BENCHMARKS.md#probe-state-measurements) to locate differences.
+
+### Fast changes
+
+[DDGI step 6](../../docs/RENDERER_ROADMAP.md#ddgi-build-order) enables `ProbeUpdate::adaptive` by default. The renderer [compares scene inputs](vulkan/probe_changes.cpp) with the last successfully submitted update. Camera motion, exposure and a change in the random rotation alone leave the light history intact. Use stable object and light IDs so reordering is inexpensive. Anonymous entries use their position in the submission.
+
+The snapshot owns the lighting parameters, material values, mesh revisions, bounds, transforms and current joint matrices. A moved object affects both its old and new bounds. Skinning uses the union of the transformed bind boxes. The sun, sky and unbounded lights can affect the whole volume. Finite lights use their ranges. The detector also handles additions, removals, shadow visibility and changed alpha coverage.
+
+Each cell stores separate effective sample counts for reflected light, first-hit sky and emission, and distance moments. The observation weight for a count of `n` is `1/n`. Stable cells retain 97% of the previous value. The [per-cell limits](shaders/probe_history.glsl) shorten that window where needed.
+
+| Change | Maximum previous bounce weight | Maximum previous distance weight |
+| --- | ---: | ---: |
+| Moving light | 2/3 | 97% |
+| Moving geometry | 2/3 | 1/2 |
+| Material repaint or nearby indirect change | 1/2 | 97% |
+| Abrupt lighting change | 0 | 97% |
+| New, removed or replaced geometry | 0 | 0 |
+
+A zero light limit also suppresses the old diffuse feedback for rays from that cell. Moving a finite light leaves first-hit sky and emission stable. Edits to emissive surfaces can show up on the first update. After an edit the filter allows eight updates for reflected changes to propagate. During this time the reflected count grows by half a sample at a time after the first two observations. It then grows the effective count by one per update until reaching the steady weight. A state or placement change always takes precedence. Disabling `adaptive` uses the fixed 97% control and skips scene tracking.
+
+For changes the renderer cannot infer, pass a span of `ProbeChange` entries in `update.changes` for the affected submission. Each contains minimum and maximum world coordinates and a `Kind` of `moving_light`, `moving_geometry`, `shading`, `lighting` or `geometry`, in table order. The renderer pads each box by two spacings per level. Edits with a light limit of one sample or less also shorten the radiance history out to one more box diagonal. After 16 regions, additional boxes merge into nearby entries. These bounds approximate the reach of indirect light. A distant reflection can take longer to catch up. Use `reset_history` when replacing the whole scene.
+
+Inspect `stats().probe_rays` for `adaptive`, `global_change`, `change_regions` and `tracking_bytes` per scene snapshot. A shorter history can make early frames noisier. The [paired motion study](../../docs/RENDER_BENCHMARKS.md#probe-motion-measurements) measures settling, early variation and late flicker separately.
+
+### Nested grids
+
+[DDGI step 7](../../docs/RENDERER_ROADMAP.md#ddgi-build-order) uses one to six scrolling levels. Choose a world-space focus for each accepted frame. A first-person view can follow the eye. An orbit view can follow its subject. For example, reuse [`drawLive`](#requesting-a-live-update) with four levels and add a finer fifth level for close views.
+
+```cpp
+bool drawScrolling(engine::Engine& app, const engine::Camera& camera,
+                   std::span<const engine::Draw> draws, const engine::InstanceScene& actors,
+                   engine::Lighting light, uint32_t rotation, bool closeView, bool newScene) {
+    const auto grid = engine::ProbeGrid::around(camera.position, closeView ? .25f : .5f,
+                                                {12, 12, 12}, closeView ? 5u : 4u);
+    return drawLive(app, camera, draws, actors, light, grid, rotation, newScene,
+                    5u * grid.cells_per_level());
+}
+```
+
+- **Layout.** All levels have the same dimensions. Spacing doubles with each level. Storage starts at the finest level and keeps X fastest within each grid. Use `grid.level(i)` for a single level and `grid.center(index)` and `grid.spacing_at(index)` for a flat index. The example traces 6,912 cells normally and 8,640 up close. Each still gets 64 lighting rays per update. Retaining a cell saves its history, without skipping its rays.
+- **First zoom.** Set `update.reserve_probes` to the largest expected live cell count before warmup. Use it for at least two accepted updates so both history volumes and each frame slot have room. The example reserves 8,640 cells and traces 6,912 until zoomed. This moves allocation cost to startup. The default is zero, so storage grows on demand. The reservation does not change history, active byte counters, dispatch size or diagnostic readback sizes. It must fit device limits.
+- **Scrolling and zoom.** Centers snap to a common world lattice. Each absolute cell index is multiplied by the spacing once. This keeps a retained center in exactly the same position even with decimal spacing far from the origin. [ProbeOverlap](probe_volume.cpp) maps integer cell coordinates to the preceding level with equal spacing and dimensions. A zoom can change the level number while retaining the same positions. Newly exposed cells initialize from their own observations. Feedback skips missing corners and can use a coarser overlapping level. Check `levels`, `retained` and `exposed` in the submitted stats. The counts describe lattice overlap before placement and lighting checks.
+- **Lookup.** The [CPU](probe_volume.cpp) and [GPU](shaders/probes.glsl) normalize the visible corners independently at each level and blend across a band up to two cells wide. The unsnapped focus moves the blend continuously. Each level eases its interpolation weights away from a departing column before a scroll. At the crossing, both sides use the same world centers. Visibility still uses the original receiver. Blocked levels contribute black. Outside the coarsest level the regular sky fallback applies. Use `LightingView::probe_levels` to see the contributing levels in the realistic shader. The [camera study](../../docs/RENDER_BENCHMARKS.md#scrolling-and-zoom) includes the color key.
+- **Limits.** Spacing, bounds and the total storage range must be representable. Scrolling coordinates beyond 2²³ spacings from world zero are rejected. Feedback uses a fused multiply-add to subtract the exact lattice origin before adding the ray displacement. Scene vertices, visibility queries and contact offsets still use single precision. Use a consistent local origin when the scene needs finer precision. A CPU-filled volume is an immutable snapshot and only moves when replaced.
+
 ### Accumulation and lifetime
 
 [Blend probe volume](shaders/probe_blend.comp) stages the 64 observations in workgroup memory. One group writes each probe. The 6×6 map stores normalized cosine-weighted sky, reflected light and emission separately. The 12×12 map stores mean distance and mean squared distance with cosine-to-the-32nd weights. Misses and longer paths use twice the grid spacing for distance. The shader clamps the second moment to at least the squared mean to avoid negative variance from rounding.
 
-Each field starts at its first observation. Subsequent updates use `0.97 × previous + 0.03 × observation`. The [frame graph](vulkan/frame_graph.cpp) orders tracing, shading and blending before the [shared lookup](shaders/probes.glsl) in realistic, toon and zine materials. The graph orders the previous write before hit lighting with feedback enabled and before blending in both modes.
+Each field starts at its first observation. Steady updates use `0.97 × previous + 0.03 × observation`. The [frame graph](vulkan/frame_graph.cpp) orders optional placement, tracing, shading and blending before the [shared lookup](shaders/probes.glsl) in realistic, toon and zine materials. The graph orders the previous write before hit lighting with feedback enabled and before blending in both modes.
 
 - The renderer [alternates two volumes](vulkan/probe_update.cpp) even with one frame in flight. Queue acceptance advances history. A rejected submission leaves it intact. Slot ownership and compute barriers protect buffers still in use.
-- A different origin, spacing, dimensions, seed, mask, ray limit or feedback setting starts fresh. Switching feedback also resets temporal anti-aliasing. A successfully submitted frame without a live update breaks the sequence. Camera cuts affect screen history only. For a new scene on the same grid, set `update.reset_history` for its first accepted update.
-- `stats().probe_rays.history_submission` identifies the source submission, or zero on initialization. With a nonzero source, `feedback_enabled` distinguishes a previous-volume lookup from blending alone. Each active slot uses 64 × (48 hit + 12 direction + 32 radiance) bytes per probe. Each of the two volumes adds 2,880 bytes per probe. These figures exclude acceleration structures, material data, allocation overhead and optional diagnostics.
-- [CPU replay](path/probe_fill.cpp) can shade the captured directions independently with `PathTracer::light_probe_rays(settings, light, directions, primary, previous)`. Pass the preceding snapshot from the same grid for feedback, or `nullptr` for the first observation and the control. Passing the GPU observations to `trace::blend_probe_rays` instead isolates convolution and history errors from material and intersection differences. See the [CPU](../../tests/probe_update_reference.cpp) and [Vulkan](../../tests/probe_update_rendering.cpp) tests.
+- Changing the seed, mask, ray limit, dimensions, feedback, classification or adaptive mode starts fresh and resets temporal anti-aliasing. Moving a fixed grid does the same. Scrolling and zooming preserve history if at least one cell still matches at the same spacing. A successfully submitted frame without a live update breaks the sequence. Camera cuts affect screen history only. For a new scene on the same grid, set `update.reset_history` for its first accepted update.
+- `stats().probe_rays.history_submission` identifies the source submission, or zero on initialization. With a nonzero source, `feedback_enabled` distinguishes a previous-volume lookup from blending alone. Each active slot uses 64 × (48 hit + 12 direction + 32 radiance) bytes per probe. Each of the two volumes adds 2,912 bytes per probe. Classification adds a 16-byte header and 16 bytes per probe in each slot. These figures exclude acceleration structures, material data, allocation overhead and optional diagnostics.
+- [CPU replay](path/probe_fill.cpp) can shade the captured directions independently with `PathTracer::light_probe_rays(settings, light, directions, primary, previous, placements, capture.changes)`. Pass the preceding compatible snapshot for feedback, or `nullptr` for the first observation and the control. Pass the same `capture.changes` as the final argument to `blend_probe_rays` for adaptive replay. Omitting it selects the fixed history filter. Passing the GPU observations to `trace::blend_probe_rays` instead isolates convolution and history errors from material and intersection differences. See the [CPU](../../tests/probe_update_reference.cpp) and [Vulkan](../../tests/probe_update_rendering.cpp) tests.
 
 ## Directional shadows
 

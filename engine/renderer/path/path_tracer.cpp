@@ -220,17 +220,20 @@ std::shared_ptr<const ProbeVolume> PathTracer::fill_probes(const ProbeGrid& grid
                                                            const ProbeSettings& settings) const {
     return detail::fill(impl_->world, impl_->workers, grid, lighting, settings);
 }
-std::vector<ProbeRayHit> PathTracer::trace_probe_rays(const ProbeRaySettings& settings,
-                                                      std::span<const Vec3> directions) const {
-    return detail::traceProbes(impl_->world, impl_->workers, settings, directions);
+std::vector<ProbePlacement> PathTracer::place_probes(const ProbeRaySettings& settings) const {
+    return detail::placeProbes(impl_->world, impl_->workers, settings);
 }
-std::vector<ProbeRadiance> PathTracer::light_probe_rays(const ProbeRaySettings& settings,
-                                                        const Lighting& lighting,
-                                                        std::span<const Vec3> directions,
-                                                        PointLight primary,
-                                                        const ProbeVolume* previous) const {
+std::vector<ProbeRayHit> PathTracer::trace_probe_rays(
+    const ProbeRaySettings& settings, std::span<const Vec3> directions,
+    std::span<const ProbePlacement> placements) const {
+    return detail::traceProbes(impl_->world, impl_->workers, settings, directions, placements);
+}
+std::vector<ProbeRadiance> PathTracer::light_probe_rays(
+    const ProbeRaySettings& settings, const Lighting& lighting, std::span<const Vec3> directions,
+    PointLight primary, const ProbeVolume* previous, std::span<const ProbePlacement> placements,
+    const ProbeChanges& changes) const {
     return detail::lightProbes(impl_->world, impl_->workers, settings, lighting, directions,
-                               primary, previous);
+                               primary, previous, placements, changes);
 }
 Image PathTracer::image(Layer layer) const {
     const uint32_t n = stats().samples;

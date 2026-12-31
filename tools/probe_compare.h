@@ -31,7 +31,7 @@ struct ProbeCheckpoint {
 };
 
 struct LiveProbes {
-    std::shared_ptr<const engine::ProbeVolume> first, last, control;
+    std::shared_ptr<const engine::ProbeVolume> first, last, control, regularFirst;
     Image cold, accumulated, controlImage;
     std::vector<ProbeCheckpoint> checkpoints;
     uint32_t updates{};
@@ -107,12 +107,21 @@ struct ProbeComparison {
             throw std::runtime_error("Accumulated volume replay changed the live frame");
         if (!controlBeauty.pixels.empty()) {
             if (checkpoints.empty()) throw std::runtime_error("Missing feedback checkpoints");
+            Image regularCold;
+            if (live->regularFirst) {
+                light.probes = live->regularFirst;
+                regularCold  = renderer.sample(light, View::diffuse_bounce);
+                light.probes = live->last;
+            }
             for (const auto& term : terms) {
                 if (term.view != View::diffuse_bounce) {
-                    if (term.on.pixels != term.control.pixels)
+                    const bool fixed = !live->regularFirst || term.view == View::direct ||
+                                       term.view == View::reflected_specular;
+                    if (fixed && term.on.pixels != term.control.pixels)
                         throw std::runtime_error(
-                            "Probe feedback changed an unrelated light component");
-                } else if (checkpoints.front().control.pixels != term.cold.pixels ||
+                            "Live probes changed an unrelated light component");
+                } else if (checkpoints.front().control.pixels !=
+                               (live->regularFirst ? regularCold.pixels : term.cold.pixels) ||
                            checkpoints.front().feedback.pixels != term.cold.pixels ||
                            checkpoints.back().control.pixels != term.control.pixels ||
                            checkpoints.back().feedback.pixels != term.on.pixels)

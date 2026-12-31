@@ -12,8 +12,8 @@ from probe_review import inspect
 exe = Path(sys.argv[1]).resolve()
 
 
-def run(root, *args, success=True, feedback=False):
-    mode = "--probe-feedback" if feedback else "--live-probes"
+def run(root, *args, success=True, feedback=False, states=False):
+    mode = "--probe-states" if states else "--probe-feedback" if feedback else "--live-probes"
     result = subprocess.run([exe, "room", mode, "--size", "96x96", "--samples", "4",
                              "--grid", "2", "--seed", "156", "--threads", "2", "--probe-frames",
                              "3", "--probe-resolution", "7", *args], cwd=root, timeout=25,
@@ -25,6 +25,8 @@ def run(root, *args, success=True, feedback=False):
     assert not any(x in result.stderr for x in ("VUID-", "SYNC-HAZARD", "[vulkan error]")), result.stderr
     if success:
         marker = "Feedback off and on matched" if feedback else "Live HDR matched both captured volumes exactly"
+        if states:
+            marker = "Regular and classified HDR matched"
         assert marker in result.stdout
 
 
@@ -51,7 +53,7 @@ with tempfile.TemporaryDirectory() as temporary:
     assert live["filterMax"] < .0001 and live["disagreements"] == 0
     assert live["rays"]["reflected"] == [0., 0.]
     assert live["worstFile"] == "live%20frames/live-worst.csv"
-    assert live["bytes"] == 2 * 343 * (64 * (48 + 12 + 32) + 2880)
+    assert live["bytes"] == 2 * 343 * (64 * (48 + 12 + 32) + 2912)
     assert set(live["timing"]) == {"trace_ms", "light_ms", "blend_ms", "update_ms", "scene_ms",
                                    "frame_ms"}
     for layer in ("primary", "specular", "bounce", "sky"):
@@ -91,12 +93,53 @@ with tempfile.TemporaryDirectory() as temporary:
     for style in ("toon", "zine"):
         assert (paired / f"probe-{style}-control.png").read_bytes() != (
             paired / f"probe-{style}-on.png").read_bytes()
-    cmd = [sys.executable, "-B", tools / "probe_review.py", folder, paired, "--hdr", "--output", page]
+    classified = root / "states"
+    run(root, "--output", classified, states=True)
+    subject = inspect(classified, page, hdr=True)
+    states = subject["live"]
+    placements = states["placements"]
+    assert len(placements["cells"]) == 343 and sum(placements["counts"].values()) == 343
+    assert placements["size"] == [7, 7, 7] and placements["counts"]["relocated"] > 0
+    assert placements["file"] == "states/probe-placements.csv"
+    assert not placements["cpu"] and states["filterMax"] < .0001
+    assert "classify_ms" in states["timing"] and "classify_ms" not in states["control"]["timing"]
+    assert states["bytes"] == data["bytes"] + 2 * (16 + 343 * 16)
+    assert states["control"]["bytes"] == data["bytes"]
+    # Keep both trajectories on feedback. The regular control must reproduce
+    # the previous stage, including the layers that may change with placement.
+    for term in ("primary", "specular", "sky", "emitters", "bounce", "diffuse", "beauty"):
+        previous = comparison["images"][term + "_on"]["rgb"]
+        assert subject["images"][term + "_control"]["rgb"] == previous
+        if term in ("primary", "specular"):
+            assert subject["images"][term + "_on"]["rgb"] == previous
+    assert subject["images"]["diffuse_on"]["rgb"] != subject["images"]["diffuse_control"]["rgb"]
+    for name, key, value in (("probe-placements", "dx", "0.6"),
+                             ("probe-placements", "cpu_state", "missing"),
+                             ("probe-placements", "probe", "2"),
+                             ("live-memory", "placement_bytes", "0"),
+                             ("live-timing", "relocated", "343")):
+        path = classified / (name + ".csv")
+        original = path.read_bytes()
+        lines = original.decode().splitlines()
+        cells = lines[1].split(",")
+        cells[lines[0].split(",").index(key)] = value
+        lines[1] = ",".join(cells)
+        path.write_text("\n".join(lines))
+        try:
+            inspect(classified, page)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Invalid {key} accepted in {path}")
+        path.write_bytes(original)
+    cmd = [sys.executable, "-B", tools / "probe_review.py", folder, paired, classified,
+           "--hdr", "--output", page]
     subprocess.run(cmd, cwd=root, check=True)
     html = page.read_text(encoding="utf-8")
     assert "/*PROBE_DATA*/" not in html and "live%20frames/live-timing.csv" in html
     runs, _ = json.JSONDecoder().raw_decode(html.split("const runs=", 1)[1])
     assert "First hit" in runs[0]["label"] and "Feedback" in runs[1]["label"]
+    assert "Probe states" in runs[2]["label"] and runs[2]["live"]["placements"] == placements
     assert "live%20frames/probe-cold-diffuse.png" in html
     assert "feedback/feedback-convergence.csv" in html and "feedback/probe-control-bounce.png" in html
     assert subprocess.run(cmd, cwd=root, capture_output=True).returncode != 0

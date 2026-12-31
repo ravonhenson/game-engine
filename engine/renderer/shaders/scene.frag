@@ -6,7 +6,7 @@
 
 // Same order as LightingView in engine/scene.h.
 const uint beautyView=0u, directView=1u, diffuseSkyView=2u, diffuseBounceView=3u,
-           diffuseEmittersView=4u, specularView=5u, probeCoverageView=6u;
+           diffuseEmittersView=4u, specularView=5u, probeCoverageView=6u, probeLevelsView=7u;
 
 float smith(float nd,float a2) {
     return 2.*nd/(nd+sqrt(a2+(1.-a2)*nd*nd));
@@ -84,5 +84,6 @@ void main() {
     else if(view==specularView) lit=ao*spec;
     else if(view==probeCoverageView)
         lit=vec3(float(covered),float(probes.weight>0.),clamp(probes.weight,0.,1.));
+    else if(view==probeLevelsView) lit=probes.levelColor;
     pixel=vec4(lit,opacity);
 }

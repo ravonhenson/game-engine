@@ -20,6 +20,7 @@ bool loadFunction(VkDevice device, T& fn, const char* name) {
 RayPipeline::~RayPipeline() {
     if (blend) vkDestroyPipeline(device, blend, nullptr);
     if (light) vkDestroyPipeline(device, light, nullptr);
+    if (place) vkDestroyPipeline(device, place, nullptr);
     if (skin) vkDestroyPipeline(device, skin, nullptr);
     if (pipeline) vkDestroyPipeline(device, pipeline, nullptr);
     if (layout) vkDestroyPipelineLayout(device, layout, nullptr);
@@ -86,7 +87,7 @@ VkResult RayPipeline::init(VkDevice logical, VkPhysicalDevice physical,
     textureLimit = std::min(textureLimit, variable.maxVariableDescriptorCount);
     VK_TRY(vkCreateDescriptorSetLayout(device, &descriptors, nullptr, &setLayout));
     const VkDescriptorSetLayout sets[]{setLayout, frame};
-    const VkPushConstantRange push{compute, 0, 112};
+    const VkPushConstantRange push{compute, 0, 128};
     const VkPipelineLayoutCreateInfo spec{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
                                           .setLayoutCount         = uint32_t(std::size(sets)),
                                           .pSetLayouts            = sets,
@@ -107,6 +108,7 @@ VkResult RayPipeline::init(VkDevice logical, VkPhysicalDevice physical,
     };
     VK_TRY(createPass("probe_rays.comp.spv", pipeline));
     VK_TRY(createPass("probe_skin.comp.spv", skin));
+    VK_TRY(createPass("probe_place.comp.spv", place));
     VK_TRY(createPass("probe_light.comp.spv", light));
     return createPass("probe_blend.comp.spv", blend);
 }
@@ -207,29 +209,45 @@ void RayFrame::illuminate(VkCommandBuffer cmd, VkDescriptorSet frame, const Buff
     }
     dispatch(cmd, pipeline_.light, params, frame);
 }
-void RayFrame::blend(VkCommandBuffer cmd) const {
-    dispatch(cmd, pipeline_.blend, parameters_);
+void RayFrame::blend(VkCommandBuffer cmd, VkDescriptorSet frame) const {
+    dispatch(cmd, pipeline_.blend, parameters_, frame);
 }
 void RayFrame::dispatch(VkCommandBuffer cmd, VkPipeline pipeline, const Parameters& params,
                         VkDescriptorSet frame) const {
-    static_assert(sizeof(Parameters) == 112 && offsetof(Parameters, positions) == 56 &&
-                  offsetof(Parameters, directions) == 48 && offsetof(Parameters, counts) == 16 &&
-                  offsetof(Parameters, pass) == 32 && offsetof(Parameters, materials) == 64 &&
+    static_assert(sizeof(Parameters) == 128 && offsetof(Parameters, locations) == 112 &&
+                  offsetof(Parameters, flags) == 120 && offsetof(Parameters, level) == 124 &&
+                  offsetof(Parameters, positions) == 56 && offsetof(Parameters, directions) == 48 &&
+                  offsetof(Parameters, counts) == 16 && offsetof(Parameters, pass) == 32 &&
+                  offsetof(Parameters, materials) == 64 &&
                   offsetof(Parameters, observations) == 80 &&
                   offsetof(Parameters, historyWeight) == 104);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     const VkDescriptorSet sets[]{set_, frame};
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_.layout, 0,
                             frame ? 2u : 1u, sets, 0, nullptr);
-    vkCmdPushConstants(cmd, pipeline_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params),
-                       &params);
-    // Split large grids across two dimensions within Vulkan's guaranteed limits.
-    const auto rows = (stats.probes + 65534u) / 65535u;
-    vkCmdDispatch(cmd, (stats.probes + rows - 1) / rows, rows, 1);
+    // Levels write disjoint ranges. Keep one descriptor set and the 128-byte
+    // push constant layout, including for trace-only requests without a UBO.
+    const auto per  = settings_.grid.cells_per_level();
+    const auto rows = (per + 65534u) / 65535u;
+    auto block      = params;
+    if (settings_.grid.scrolling()) block.flags |= 4u;
+    for (uint32_t i = 0; i < settings_.grid.levels; ++i) {
+        const auto part = settings_.grid.level(i);
+        block.level     = i;
+        block.origin    = settings_.grid.scrolling() ? part.first_cell() : part.origin;
+        block.spacing   = part.spacing;
+        vkCmdPushConstants(cmd, pipeline_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(block),
+                           &block);
+        vkCmdDispatch(cmd, (per + rows - 1) / rows, rows, 1);
+    }
 }
 void RayFrame::copy(VkCommandBuffer cmd) const {
-    const VkBufferCopy region{0, 0, captureBytes()};
+    const VkBufferCopy region{0, 0, stats.hit_bytes + stats.direction_bytes};
     vkCmdCopyBuffer(cmd, hits.handle, readback.handle, 1, &region);
+    if (stats.classified) {
+        const VkBufferCopy states{countBytes, region.size, captureBytes() - region.size};
+        vkCmdCopyBuffer(cmd, locations.handle, readback.handle, 1, &states);
+    }
 }
 VkResult RayFrame::read(engine::ProbeRayCapture& output) const {
     using Hit = engine::ProbeRayHit;
@@ -239,11 +257,16 @@ VkResult RayFrame::read(engine::ProbeRayCapture& output) const {
     engine::ProbeRayCapture result;
     result.hits.resize(stats.hit_bytes / sizeof(Hit));
     result.directions.resize(result.hits.size());
+    if (stats.classified) result.placements.resize(stats.probes);
     void* data{};
     VK_TRY(vkMapMemory(pipeline_.device, readback.memory, 0, captureBytes(), 0, &data));
     std::memcpy(result.hits.data(), data, stats.hit_bytes);
     std::memcpy(result.directions.data(), static_cast<const std::byte*>(data) + stats.hit_bytes,
-                captureBytes() - stats.hit_bytes);
+                stats.direction_bytes);
+    if (stats.classified)
+        std::memcpy(result.placements.data(),
+                    static_cast<const std::byte*>(data) + stats.hit_bytes + stats.direction_bytes,
+                    result.placements.size() * sizeof(engine::ProbePlacement));
     vkUnmapMemory(pipeline_.device, readback.memory);
     output = std::move(result);
     return VK_SUCCESS;

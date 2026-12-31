@@ -1,6 +1,9 @@
 #ifndef FRAME_SET
 #define FRAME_SET 0
 #endif
+// XYZ is the first absolute cell for scrolling grids or the world origin for fixed grids.
+struct ProbeLevel { vec4 originSpacing; ivec4 shift; vec4 border; };
+struct ProbeRegion { vec4 lowLight; vec4 highDistance; };
 layout(set=FRAME_SET,binding=0) uniform Frame {
     mat4 viewProjection;
     vec4 eye, lightPosition, intensity;
@@ -18,6 +21,11 @@ layout(set=FRAME_SET,binding=0) uniform Frame {
     uvec4 temporalFrame; // output dimensions, debug view, flags
     vec4 probeOrigin; // first center in world space, spacing
     uvec4 probeGrid; // XYZ counts (zero disables the volume), LightingView
+    uvec4 probeInfo; // levels, cells per level, adaptive, change regions
+    vec4 probeCaps; // global caps on prior light and distance samples, steady limit, recovery frames
+    ProbeLevel probeLevels[6];
+    ProbeRegion probeRegions[16];
+    vec4 probeFocus; // Continuous center and enable bit for scroll blending.
 };
 
 // Shared with TemporalUniforms::Flag.

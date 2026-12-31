@@ -51,7 +51,9 @@ int revisions(Engine& app) {
     auto light                   = dark();
     light.shadows = light.antialiasing = false;
     ProbeRayCapture capture;
-    ProbeRayRequest request{raySettings(), nullptr};
+    ProbeUpdate update;
+    update.classify = false;
+    ProbeRayRequest request{raySettings(), nullptr, &update};
     light.probe_rays = &request;
     auto render      = [&] { return app.render({}, std::span(&surface, 1), {}, light); };
     CHECK(render() && app.stats().probe_rays.built_meshes == 1);
@@ -62,6 +64,8 @@ int revisions(Engine& app) {
     CHECK(app.set_mesh(surface.mesh, vertices, indices) && surface.mesh == original);
     request.readback = &capture;
     CHECK(render() && app.stats().probe_rays.built_meshes == 1 && app.stats().probe_rays.built_top);
+    CHECK(app.stats().probe_rays.change_regions == 2 && app.stats().probe_rays.history_submission);
+    request.update = nullptr;
     Scene scene;
     auto& expected                = add(scene, 1);
     expected.object_id            = surface.object_id;

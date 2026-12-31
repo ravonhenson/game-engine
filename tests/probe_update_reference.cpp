@@ -1,7 +1,7 @@
 #include <algorithm>
 #include <limits>
 
-#include "path_test.h"
+#include "probe_ray_scene.h"
 
 namespace {
 using namespace test;
@@ -142,6 +142,143 @@ int feedback() {
     return 0;
 }
 
+int placement() {
+    using enum ProbeState;
+    auto cfg   = placementGrid();
+    auto scene = placementScene();
+    const PathTracer tracer(scene, 3);
+    const auto cells = tracer.place_probes(cfg);
+    CHECK(cells.size() == 20);
+    auto volume = tracer.fill_probes(cfg.grid, dark(), {2, 156, 0, true});
+    CHECK(volume->counts() == ProbeCounts{8, 8, 4});
+    CHECK(wallTransfer(*volume) == 0);
+    for (size_t i = 0; i < cells.size(); i += 5) {
+        CHECK(cells[i].state == inactive && cells[i].offset == Vec3{});
+        CHECK(cells[i + 1] == ProbePlacement{} && cells[i + 3] == ProbePlacement{});
+        CHECK(cells[i + 2].state == relocated && close(cells[i + 2].offset, {-.145f, 0, 0}, .001f));
+        CHECK(cells[i + 4].state == relocated &&
+              close(cells[i + 4].offset, {-.0045f, 0, 0}, .0005f));
+        for (auto l : volume->data()[i].light)
+            CHECK(l.total() == Vec3{});
+        for (auto d : volume->data()[i].distance)
+            CHECK(d.mean == 0 && d.square == 0);
+    }
+    for (size_t i = 0; i < cells.size(); ++i)
+        CHECK(volume->data()[i].placement == cells[i] && cells[i].well_formed());
+    std::vector<Vec3> dirs(cells.size() * 64, {1, 0, 0});
+    CHECK(close(tracer.trace_probe_rays(cfg, dirs)[128].distance, .075f));
+    CHECK(close(tracer.trace_probe_rays(cfg, dirs, cells)[128].distance, .12f, .001f));
+    const auto lit = tracer.light_probe_rays(cfg, dark(), dirs, {}, nullptr, cells);
+    CHECK(lit[0].emission == Vec3{} && lit[128].emission == Vec3{0, 1, 0});
+    auto bad = cells;
+    bad.pop_back();
+    CHECK(rejects([&] { tracer.trace_probe_rays(cfg, dirs, bad); }));
+    CHECK(rejects([&] { tracer.light_probe_rays(cfg, dark(), dirs, {}, nullptr, bad); }));
+    CHECK(rejects([&] { blend_probe_rays(cfg, lit, {}, nullptr, 1, bad); }));
+    bad             = cells;
+    bad[0].offset.x = .25f;
+    CHECK(rejects([&] { blend_probe_rays(cfg, lit, {}, nullptr, 1, bad); }));
+    // A new lighting pattern or a short lighting range must not perturb placement.
+    ++cfg.pass;
+    ++cfg.seed;
+    cfg.max_distance = .01f;
+    CHECK(PathTracer(scene, 1).place_probes(cfg) == cells);
+    cfg.mask     = 2;
+    auto visible = tracer.place_probes(cfg);
+    for (size_t i = 0; i < cells.size(); ++i)
+        CHECK(visible[i] == (i % 5 == 2 ? cells[i] : ProbePlacement{}));
+    // The proposed exit clears another wall on its far side. A point test
+    // there alone would miss the crossing.
+    auto extra       = scene.draws[1];
+    extra.scale.x    = .005f;
+    extra.position.x = -.05f;
+    scene.draws.push_back(extra);
+    CHECK(PathTracer(scene, 1).place_probes(cfg)[2].state == inactive);
+    // The intervening surface can be closer to the exit than a single
+    // offset quantization step.
+    scene.draws.back().scale.x    = .0001f;
+    scene.draws.back().position.x = -.0257f;
+    CHECK(PathTracer(scene, 1).place_probes(cfg)[2].state == inactive);
+    scene.draws.back().material.alpha = {AlphaMode::blend, .8f, .5f};
+    CHECK(PathTracer(scene, 1).place_probes(cfg) == visible);
+    scene.draws.back().material.alpha = {AlphaMode::mask, .2f, .5f};
+    CHECK(PathTracer(scene, 1).place_probes(cfg) == visible);
+    // A clear sweep through the first exit is insufficient inside two solids.
+    const PathTracer nested(overlappingSolids(), 1);
+    cfg.mask = 6;
+    CHECK(nested.place_probes(cfg)[2].state == relocated);
+    cfg.mask = 7;
+    CHECK(nested.place_probes(cfg)[2].state == inactive);
+    // A lone open sheet can push away on either side. A narrow gap can't
+    // fit a probe without crossing one of the two sheets.
+    Scene sheet;
+    add(sheet, .02f, 8);
+    ProbeRaySettings settings;
+    auto first = [&] { return PathTracer(sheet, 1).place_probes(settings).front(); };
+    CHECK(first() == ProbePlacement{});  // Already in free space.
+    sheet.draws[0].position.z = .0005f;
+    CHECK(first().state == relocated && close(first().offset, {0, 0, -.0045f}, .0005f));
+    sheet.draws[0].position.z = -.0005f;
+    CHECK(first().state == relocated && close(first().offset, {0, 0, .0045f}, .0005f));
+    add(sheet, .0005f, 8);
+    CHECK(first().state == inactive);
+    return 0;
+}
+
+int response() {
+    using Kind = ProbeChange::Kind;
+    ProbeRaySettings s;
+    s.grid.counts    = {11, 2, 2};
+    const auto count = s.grid.size();
+    std::vector<ProbeRadiance> rays(count * 64, {{2, 0, 0}, -1});
+    const auto first = blend_probe_rays(s, rays);
+    std::ranges::fill(rays, ProbeRadiance{{0, 1, 0}, .5f});
+    ProbeChanges all;
+    all.everywhere(Kind::moving_light);
+    CHECK(all.global().sources == 2 && all.limits({}, 1).sources == 2);
+    all.everywhere(Kind::lighting);
+    CHECK(all.global().sources == 0 && all.limits({}, 1).sources == 0);
+    ProbeChanges changes;
+    changes.include({{0, 0, 0}, {0, 0, 0}, Kind::lighting});
+    changes.include({{5, 0, 0}, {5, 0, 0}, Kind::moving_light});
+    changes.include({{10, 0, 0}, {10, 0, 0}, Kind::geometry});
+    auto next       = blend_probe_rays(s, rays, {}, first.get(), 2, {}, changes);
+    const auto data = next->data();
+    CHECK(data[0].samples.light == 1 && data[0].samples.distance == ProbeHistoryLength::limit);
+    CHECK(close(data[0].distance[0].mean, 1.955f) && close(data[0].light[0].total(), {0, 1, 0}));
+    // Only reflected light follows the finite moving lamp. The old sky
+    // keeps 97% history even with this deliberately different observation.
+    CHECK(data[5].samples.light == 3 && data[5].samples.sources == ProbeHistoryLength::limit);
+    CHECK(close(data[5].light[0].total(), {1.94f, 1.f / 3, 0}));
+    CHECK(data[10].samples.distance == 1 && close(data[10].distance[0].mean, .5f));
+    ProbeChanges steady;
+    steady.adaptive = true;
+    for (unsigned i = 1; i <= 45; ++i) {
+        next                 = blend_probe_rays(s, rays, {}, next.get(), 2, {}, steady);
+        const float fast     = std::min(float(i), ProbeHistoryLength::recovery_frames);
+        const float expected = 2.f + (fast - 1) * .5f + (i - fast);
+        CHECK(close(next->data()[0].samples.light, std::min(expected, ProbeHistoryLength::limit)));
+        CHECK(close(next->data()[0].samples.sources, std::min(1.f + i, ProbeHistoryLength::limit)));
+        CHECK(close(next->data()[5].samples.light,
+                    std::min(3.f + .5f * fast + (i - fast), ProbeHistoryLength::limit)));
+        CHECK(close(next->data()[10].distance[0].mean, .5f));
+    }
+    s.grid            = ProbeGrid::around({}, 1, s.grid.counts, 1);
+    const auto single = blend_probe_rays(s, rays, {}, nullptr, 2, {}, steady);
+    CHECK(single->data()[0].samples.light == 1 && single->data()[0].samples.distance == 1 &&
+          single->data()[0].samples.sources == 1);
+    for (unsigned i = 0; i < 100; ++i) {
+        const Vec3 center{float(20 + i * 6), 0, 0};
+        changes.include({center, center, Kind::geometry});
+    }
+    CHECK(changes.regions().size() == ProbeChanges::capacity);
+    for (unsigned i = 0; i < 100; ++i)
+        CHECK(changes.limits({float(20 + i * 6), 0, 0}, 1).distance == 0);
+    CHECK(rejects([&] { changes.include({{3, 0, 0}, {}, Kind::geometry}); }));
+    CHECK(rejects([&] { changes.include({{}, {}, static_cast<Kind>(100)}); }));
+    return 0;
+}
+
 int blend() {
     ProbeRaySettings s;
     const size_t n = s.grid.size() * 64;
@@ -176,5 +313,5 @@ int blend() {
 }
 }  // namespace
 int main() {
-    return lit() || grazing() || feedback() || blend();
+    return lit() || grazing() || feedback() || response() || blend() || placement();
 }

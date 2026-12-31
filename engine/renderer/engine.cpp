@@ -166,7 +166,7 @@ bool Engine::render(const Camera& camera, std::span<const Draw> objects, PointLi
                     HdrImage* hdr, TemporalImage* temporal) {
     if (!impl) return false;
     if (lighting.probe_rays && !impl->state->stats.ray_queries) return false;
-    if (lighting.lighting_view > LightingView::probe_coverage ||
+    if (lighting.lighting_view > LightingView::probe_levels ||
         (lighting.probes &&
          lighting.probes->data().size_bytes() > impl->state->resources.maxStorageBytes))
         return false;

@@ -16,6 +16,7 @@
 #include "path_scenes.h"
 #ifdef PATH_VULKAN
 #include "probe_compare.h"
+#include "probe_motion.h"
 #include "probe_ray_compare.h"
 #include "probe_update_compare.h"
 #endif
@@ -33,7 +34,9 @@ constexpr auto usage =
     "[--size 320x180] [--view 1] [--samples 64] [--bounces 4] [--batch 16] [--seed 1] "
     "[--threads N] [--grid 1|2|4|8] [--exposure 1] [--studio] [--compare] [--no-validation] "
     "[--probes] [--probe-passes 1] [--probe-resolution 10] [--probe-frames N] [--checkpoints] "
-    "[--live-probes] [--probe-feedback] [--probe-rays] [--ray-pass 0] [--ray-decode-alpha] "
+    "[--probe-motion] [--live-probes] [--probe-feedback] [--probe-states] [--probe-rays] "
+    "[--ray-pass 0] "
+    "[--ray-decode-alpha] "
     "[--output NEW_DIR]";
 uint32_t number(std::string_view str, uint32_t min = 1, uint32_t max = UINT32_MAX) {
     uint32_t n{};
@@ -49,7 +52,7 @@ struct Options {
     unsigned workers = 0, samples = 64, batch = 16, view = 1;
     bool studio = false, compare = false, checkpoints = false, validation = true;
     bool probes = false, probeRays = false, decodeAlpha = false, liveProbes = false,
-         feedback        = false;
+         feedback = false, states = false, motion = false;
     uint32_t rayPass     = 0;
     uint32_t probePasses = 1, probeResolution = 10, probeFrames = 0;
     float exposure = 1;
@@ -67,6 +70,10 @@ struct Options {
                 compare = true;
             else if (flag == "--ray-decode-alpha")
                 decodeAlpha = true;
+            else if (flag == "--probe-motion")
+                motion = true;
+            else if (flag == "--probe-states")
+                states = feedback = liveProbes = true;
             else if (flag == "--probe-feedback")
                 feedback = liveProbes = true;
             else if (flag == "--live-probes")
@@ -128,16 +135,27 @@ struct Options {
             } else
                 throw std::invalid_argument(usage);
         }
+        if (motion) {
+            if (probeRays || liveProbes || probes || decodeAlpha || checkpoints)
+                throw std::invalid_argument(
+                    "Use --probe-motion independently from other probe modes and checkpoints");
+            if (!probeFrames) probeFrames = 120;
+            if (probeFrames < 8 || probeFrames > 4096 || probeResolution < 4)
+                throw std::invalid_argument(
+                    "Motion requires 8 to 4096 frames and resolution of at least 4");
+            compare = true;
+        }
         if (decodeAlpha && !liveProbes) probeRays = true;
         if (liveProbes) {
             if (probeRays || probes)
                 throw std::invalid_argument(
-                    "Use --live-probes or --probe-feedback separately from --probes, "
+                    "Use --live-probes, --probe-feedback or --probe-states separately from "
+                    "--probes, "
                     "--probe-passes and --probe-rays");
             if (probeFrames > UINT32_MAX - 27) throw std::invalid_argument("Too many probe frames");
             if (!probeFrames) probeFrames = 120;
             probes = compare = true;
-        } else if (!probeRays && (resolutionGiven || probeFrames))
+        } else if (!probeRays && !motion && (resolutionGiven || probeFrames))
             probes = compare = true;
         if (probeRays && (compare || checkpoints || settings.pixel_grid))
             throw std::invalid_argument(
@@ -148,7 +166,7 @@ struct Options {
         if (!compare && !probeRays && !validation)
             throw std::invalid_argument("--no-validation requires --compare or --probe-rays");
 #ifndef PATH_VULKAN
-        if (probeRays || liveProbes)
+        if (probeRays || liveProbes || motion)
             throw std::invalid_argument("GPU probe rays require a graphics build");
         if (compare) throw std::invalid_argument("--compare requires a graphics build");
 #endif
@@ -165,7 +183,9 @@ struct Options {
                 throw std::runtime_error("Output directory already exists");
             return output;
         }
-        const fs::path root = feedback     ? "build/benchmarks/probe-feedback"
+        const fs::path root = motion       ? "build/benchmarks/probe-motion"
+                              : states     ? "build/benchmarks/probe-states"
+                              : feedback   ? "build/benchmarks/probe-feedback"
                               : liveProbes ? "build/benchmarks/probe-lighting"
                               : probeRays  ? "build/benchmarks/probe-rays"
                                            : "build/benchmarks/path";
@@ -319,6 +339,39 @@ int run(const Options& o) {
               << std::flush;
     size_t decodedAlpha = 0;
 #ifdef PATH_VULKAN
+    if (o.motion) {
+        Raster raster(scene, panorama, camera, s, o.validation, {}, true, true);
+        if (!raster.stats().ray_queries) {
+            std::cerr << "Vulkan ray queries unavailable. Ordinary rendering and --probes remain "
+                         "available.\n";
+            return 77;
+        }
+        const auto root = o.directory();
+        auto log        = rays::file(root / "motion.txt");
+        std::ostringstream command;
+        command << std::setprecision(9) << "path_trace " << std::quoted(o.scene)
+                << " --probe-motion --view " << o.view << " --size " << s.width << 'x' << s.height
+                << " --samples " << o.samples << " --bounces " << s.bounces << " --seed " << s.seed
+                << " --batch " << o.batch << " --exposure " << o.exposure << " --grid "
+                << s.pixel_grid << " --probe-resolution " << o.probeResolution << " --probe-frames "
+                << o.probeFrames;
+        if (o.workers) command << " --threads " << o.workers;
+        if (o.studio) command << " --studio";
+        if (!o.validation) command << " --no-validation";
+        log << command.str() << '\n'
+            << "Frames in flight " << raster.stats().frames_in_flight << "\n";
+#ifdef PATH_ASSET_IO
+        log << "Preview stops 0 2 4\n";
+#endif
+        log << "Reserve zoom capacity during warmup\n";
+        std::cout << "Output " << root.string() << std::endl;
+        reference::motion::Study benchmark(raster, info, s, camera, lighting, o.probeResolution,
+                                           o.probeFrames, o.workers, o.samples, o.batch, root);
+        if (o.scene == "bounce") benchmark.edits(scene);
+        benchmark.scroll(std::move(scene));
+        log << "Completed in " << seconds(start) << " s\n";
+        return 0;
+    }
     if (o.decodeAlpha) decodedAlpha = rays::decodeAlpha(scene);
 #endif
     const auto loaded = seconds(start);
@@ -366,8 +419,10 @@ int run(const Options& o) {
     if (o.compare) command << " --compare";
     if (o.decodeAlpha) command << " --ray-decode-alpha";
     if (o.liveProbes)
-        command << (o.feedback ? " --probe-feedback" : " --live-probes") << " --probe-resolution "
-                << o.probeResolution;
+        command << (o.states     ? " --probe-states"
+                    : o.feedback ? " --probe-feedback"
+                                 : " --live-probes")
+                << " --probe-resolution " << o.probeResolution;
     else if (o.probes)
         command << " --probes --probe-passes " << o.probePasses << " --probe-resolution "
                 << o.probeResolution;
@@ -409,7 +464,10 @@ int run(const Options& o) {
         LiveProbes live;
         if (o.liveProbes)
             live = reference::live::compare(*renderer, lighting, tracer, grid, s.seed,
-                                            o.probeFrames, o.workers, root, o.feedback);
+                                            o.probeFrames, o.workers, root,
+                                            o.states     ? reference::live::Mode::states
+                                            : o.feedback ? reference::live::Mode::feedback
+                                                         : reference::live::Mode::firstHit);
         auto volume        = o.liveProbes ? live.last : tracer.fill_probes(grid, lighting, fill);
         const auto elapsed = seconds(begin);
         std::ostringstream summary;
@@ -424,7 +482,14 @@ int run(const Options& o) {
         measured.emplace().capture(*renderer, lighting, std::move(volume), root,
                                    o.liveProbes ? 0 : o.probeFrames,
                                    o.liveProbes ? &live : nullptr);
-        if (o.feedback)
+        if (o.states) {
+            const auto c = live.last->counts();
+            report("Probe states   valid " + std::to_string(c.valid) + "   relocated " +
+                   std::to_string(c.relocated) + "   inactive " + std::to_string(c.inactive));
+            report(
+                "Regular and classified HDR matched their captured volumes. Both used feedback. "
+                "Timings exclude convergence replay.");
+        } else if (o.feedback)
             report(
                 "Feedback off and on matched their captured volumes. The first update, sky, "
                 "emission and distance data agreed. Timings exclude convergence replay.");

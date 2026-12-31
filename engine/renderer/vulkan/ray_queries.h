@@ -14,7 +14,7 @@ struct RayPipeline {
     VkDevice device{};
     VkDescriptorSetLayout setLayout{};
     VkPipelineLayout layout{};
-    VkPipeline pipeline{}, skin{}, light{}, blend{};
+    VkPipeline pipeline{}, skin{}, place{}, light{}, blend{};
     uint32_t textureLimit{}, instanceLimit{}, primitiveLimit{}, scratchAlignment{};
     PFN_vkCreateAccelerationStructureKHR create{};
     PFN_vkDestroyAccelerationStructureKHR destroy{};
@@ -45,11 +45,13 @@ struct Acceleration {
 
 // Submission order, independent of frame slots. Writers never overwrite the
 // previous volume. Each active slot also retains any storage it still reads.
+struct ProbeScene;
 struct ProbeHistory {
     engine::ProbeRaySettings settings;
     std::shared_ptr<ProbeUpload> current, spare;
     uint64_t submission{};
-    bool feedback{};
+    bool feedback{}, classified{};
+    std::shared_ptr<ProbeScene> tracked;
 };
 
 // Scratch resources belong to a retired frame slot. Bottom levels are
@@ -62,24 +64,31 @@ public:
     RayFrame& operator=(const RayFrame&) = delete;
 
     VkResult prepare(Resources&, std::span<const engine::Draw>, const engine::InstanceScene&,
-                     const engine::ProbeRayRequest&, const ProbeHistory&);
+                     const engine::ProbeRayRequest&, const ProbeHistory&, engine::PointLight,
+                     const engine::Lighting&);
     void recordSkin(VkCommandBuffer, const Buffer& palette) const;
     void recordBuild(VkCommandBuffer) const;
+    VkResult profilePlacements(Resources&, FrameResources&);
+    bool counting() const { return (parameters_.flags & 2u) != 0; }
+    void placeProbes(VkCommandBuffer) const;
+    void copyCounts(VkCommandBuffer, const FrameResources&) const;
     void trace(VkCommandBuffer) const;
     void illuminate(VkCommandBuffer, VkDescriptorSet frame, const Buffer& palette) const;
-    void blend(VkCommandBuffer) const;
+    void blend(VkCommandBuffer, VkDescriptorSet frame) const;
     void copy(VkCommandBuffer) const;
     void copyUpdate(VkCommandBuffer) const;
     VkResult readUpdate(engine::ProbeUpdateCapture&) const;
-    void publish(ProbeHistory&, uint64_t submission) const;
+    void publish(ProbeHistory&, uint64_t submission);
     void releaseUpdate();
     void submitted();
     VkResult read(engine::ProbeRayCapture&) const;
     const Buffer& topBuffer() const { return *top_->storage; }
     Buffer placements, objects, hits, readback, positions;
-    Buffer materials, radiance, updateReadback;
+    Buffer materials, radiance, updateReadback, locations;
     std::shared_ptr<ProbeUpload> previous, volume;
     engine::profile::ProbeRayStats stats;
+    engine::ProbeOverlap overlap;
+    engine::ProbeChanges changes;
 
 private:
     struct RayObject {
@@ -141,13 +150,19 @@ private:
         VkDeviceAddress directions, positions, materials, palette, observations, previous, volume;
         float historyWeight;
         uint32_t analyticSky;
+        VkDeviceAddress locations;
+        uint32_t flags, level;
     };
+    static constexpr VkDeviceSize countBytes = 16;  // Three counters and std430 padding.
     VkDeviceSize captureBytes() const {
-        return stats.hit_bytes + VkDeviceSize(stats.probes) *
-                                     engine::ProbeRaySettings::rays_per_probe *
-                                     sizeof(engine::Vec3);
+        return stats.hit_bytes + stats.direction_bytes +
+               (stats.classified ? VkDeviceSize(stats.probes) * sizeof(engine::ProbePlacement) : 0);
     }
     engine::ProbeRaySettings settings_{};
+    std::shared_ptr<ProbeScene> tracked_;
+    VkResult detectChanges(Resources&, const engine::ProbeRayRequest&, const ProbeHistory&,
+                           engine::PointLight, const engine::Lighting&,
+                           std::span<const engine::Draw>, const engine::InstanceScene&);
     std::vector<HitMaterial> lightingTable_;
     VkResult prepareUpdate(Resources&, const engine::ProbeRayRequest&, const ProbeHistory&,
                            std::vector<HitMaterial>&&);

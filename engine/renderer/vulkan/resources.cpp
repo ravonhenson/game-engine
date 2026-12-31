@@ -13,8 +13,17 @@
 #include "engine/probe_rays.h"
 #include "vulkan/check.h"
 #include "vulkan/environment.h"
+#include "vulkan/ray_queries.h"
 
 namespace gpu {
+struct ProbeLevel {
+    engine::Vec3 origin;
+    float spacing;
+    engine::ProbeShift shift;
+    alignas(16) engine::Vec3 border;
+};
+static_assert(sizeof(ProbeLevel) == 48 && offsetof(ProbeLevel, shift) == 16 &&
+              offsetof(ProbeLevel, border) == 32 && sizeof(engine::ProbeChanges::Region) == 32);
 struct FrameUniforms {
     engine::Mat4 viewProjection;
     float eye[4], lightPosition[4], intensity[4], sun[4], radiance[4], options[4];
@@ -25,14 +34,19 @@ struct FrameUniforms {
     TemporalUniforms temporal;
     float probeOrigin[4];
     uint32_t probeGrid[4];
+    uint32_t probeInfo[4];
+    float probeCaps[4];
+    ProbeLevel probeLevels[engine::ProbeGrid::max_levels];
+    engine::ProbeChanges::Region probeRegions[engine::ProbeChanges::capacity];
+    float probeFocus[4];
 };
-static_assert(offsetof(FrameUniforms, parameters) == 160 &&
-              offsetof(FrameUniforms, shadowCenter) == 288 &&
-              offsetof(FrameUniforms, frameInfo) == 304 &&
-              offsetof(FrameUniforms, clusters) == 320 &&
-              offsetof(FrameUniforms, temporal) == 368 &&
-              offsetof(FrameUniforms, probeOrigin) == 464 &&
-              offsetof(FrameUniforms, probeGrid) == 480 && sizeof(FrameUniforms) == 496);
+static_assert(
+    offsetof(FrameUniforms, parameters) == 160 && offsetof(FrameUniforms, shadowCenter) == 288 &&
+    offsetof(FrameUniforms, frameInfo) == 304 && offsetof(FrameUniforms, clusters) == 320 &&
+    offsetof(FrameUniforms, temporal) == 368 && offsetof(FrameUniforms, probeOrigin) == 464 &&
+    offsetof(FrameUniforms, probeGrid) == 480 && offsetof(FrameUniforms, probeInfo) == 496 &&
+    offsetof(FrameUniforms, probeLevels) == 528 && offsetof(FrameUniforms, probeRegions) == 816 &&
+    offsetof(FrameUniforms, probeFocus) == 1328 && sizeof(FrameUniforms) == 1344);
 static_assert(sizeof(Object) == 128);
 
 void Allocation::release(VkDevice device) {
@@ -878,7 +892,7 @@ engine::Mat4 TemporalUniforms::projection(const engine::Camera& camera, float as
 VkResult Resources::updateCamera(Buffer& camera, const engine::Camera& eye, float aspect,
                                  engine::PointLight light, const engine::Lighting& lighting,
                                  bool historyValid, const ClusterUniforms& clusters,
-                                 const TemporalUniforms& temporal) {
+                                 const TemporalUniforms& temporal, const RayFrame* live) {
     FrameUniforms frame{
         temporal.projection(eye, aspect),
         {eye.position.x, eye.position.y, eye.position.z, 1},
@@ -908,6 +922,31 @@ VkResult Resources::updateCamera(Buffer& camera, const engine::Camera& eye, floa
         frame.probeOrigin[2] = grid.origin.z;
         frame.probeOrigin[3] = grid.spacing;
         std::copy(grid.counts.begin(), grid.counts.end(), frame.probeGrid);
+        if (grid.focus) {
+            frame.probeFocus[0] = grid.focus->x;
+            frame.probeFocus[1] = grid.focus->y;
+            frame.probeFocus[2] = grid.focus->z;
+            frame.probeFocus[3] = 1;
+        }
+        frame.probeInfo[0] = grid.levels;
+        frame.probeInfo[1] = grid.cells_per_level();
+        for (uint32_t i = 0; i < grid.levels; ++i) {
+            const auto part      = grid.level(i);
+            frame.probeLevels[i] = {
+                grid.scrolling() ? part.first_cell() : part.origin, part.spacing,
+                live ? live->overlap.shifts[i] : engine::ProbeShift{}, part.border_shift()};
+        }
+        if (live) {
+            const auto& changes = live->changes;
+            const auto regions  = changes.regions();
+            frame.probeInfo[2]  = uint32_t(changes.adaptive);
+            frame.probeInfo[3]  = uint32_t(regions.size());
+            frame.probeCaps[0]  = changes.global().light;
+            frame.probeCaps[1]  = changes.global().distance;
+            frame.probeCaps[2]  = engine::ProbeHistoryLength::limit;
+            frame.probeCaps[3]  = engine::ProbeHistoryLength::recovery_frames;
+            std::copy(regions.begin(), regions.end(), frame.probeRegions);
+        }
     }
     frame.probeGrid[3] = uint32_t(lighting.lighting_view);
     return camera.write(&frame, sizeof(frame));

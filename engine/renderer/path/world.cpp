@@ -45,6 +45,8 @@ bool World::intersect(const Ray& ray, float distance, Sampler& rng, Hit& hit, Qu
         for (uint32_t i = start; i < start + count; ++i) {
             const auto& obj = instances[i];
             if (probe && !(probe->mask & obj.ray_mask)) continue;
+            // A probabilistic alpha blend cannot define a stable solid boundary.
+            if (query == Query::placement && obj.material.alpha.mode == AlphaMode::blend) continue;
             if ((query == Query::deltaShadow || query == Query::fromLight) && !obj.casts) continue;
             // Leave the local direction unnormalized. t remains world distance
             // through nonuniform scale, reflection and shear.

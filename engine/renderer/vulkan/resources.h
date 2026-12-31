@@ -15,6 +15,7 @@
 #include "platform/platform.h"
 
 namespace gpu {
+class RayFrame;
 struct Allocation {
     VkDeviceMemory memory{};
     engine::profile::Allocations* counters{};
@@ -173,6 +174,11 @@ struct FrameResources {
     Buffer camera, staging;
     std::shared_ptr<ProbeUpload> probes;
     bool probeDescriptor{};
+    // Graph profiling owns a tiny readback until this slot's completed
+    // submission is collected, including across asset releases.
+    Buffer probeCounts;
+    bool hasProbeCounts{};
+    VkResult collectProbeCounts(engine::profile::Frame&) const;
     VkDeviceSize stagingCapacity{};
     bool transientStaging{};
     FrameTargets targets;
@@ -240,7 +246,7 @@ struct Resources {
     VkResult updateCamera(Buffer& camera, const engine::Camera& eye, float aspect,
                           engine::PointLight light, const engine::Lighting& lighting,
                           bool historyValid, const ClusterUniforms& clusters,
-                          const TemporalUniforms& temporal);
+                          const TemporalUniforms& temporal, const RayFrame* live);
     const Mesh& mesh(engine::Mesh handle) const { return *meshes[handle.id - 1]; }
     VkResult makeStream(Buffer& buffer, VkDeviceSize bytes, VkBufferUsageFlags extra) {
         return makeBuffer(buffer, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | extra, true);

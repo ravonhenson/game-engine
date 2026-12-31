@@ -83,7 +83,7 @@ def probes(root):
             "--probes", "--probe-resolution", "12", "--threads", "3", "--output", folder)
         data = inspect_probes(folder, target, hdr=True)
         assert data["volume"] == "12x12x12" and data["passes"] == 1
-        assert data["bytes"] == 12**3 * 2880
+        assert data["bytes"] == 12**3 * 2912
         assert data["coverage"]["inside_fraction"] == 1
         metrics = data["metrics"]
         assert metrics["diffuse_on"]["mae_rgb"] < metrics["diffuse_off"]["mae_rgb"] * .6

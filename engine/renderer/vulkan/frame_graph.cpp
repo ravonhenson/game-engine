@@ -190,10 +190,20 @@ FrameGraph::Program FrameGraph::compile(Key key, const Image& env) const {
                 pass(Operation::buildAcceleration, "Build probe hierarchy", std::move(build));
             }
             const auto materials = input(rayObjects, "Probe surfaces", computeRead);
-            const auto hits      = input(rayHits, "Probe hits", undefined);
+            const auto locations = key.classify
+                                       ? input(probeLocations, "Probe placements", undefined)
+                                       : ResourceId::invalid;
+            if (key.classify) {
+                std::vector<Use> survey{
+                    {top, rayQueryRead}, {materials, computeRead}, {locations, computeWrite}};
+                if (key.poses) survey.push_back({deformed, computeRead});
+                pass(Operation::placeProbes, "Classify probes", std::move(survey));
+            }
+            const auto hits = input(rayHits, "Probe hits", undefined);
             std::vector<Use> trace{
                 {top, rayQueryRead}, {materials, computeRead}, {hits, computeWrite}};
             if (key.poses) trace.push_back({deformed, computeRead});
+            if (key.classify) trace.push_back({locations, computeRead});
             pass(Operation::traceProbes, "Trace probe rays", std::move(trace),
                  !key.rayReadback && !key.update);
             if (key.update) {
@@ -204,6 +214,7 @@ FrameGraph::Program FrameGraph::compile(Key key, const Image& env) const {
                                        {frame, uniformRead},    {sky, computeSample},
                                        {radiance, computeWrite}};
                 if (key.lights) shade.push_back({table, computeRead});
+                if (key.classify) shade.push_back({locations, computeRead});
                 if (key.poses) {
                     shade.push_back({joints, computeRead});
                     shade.push_back({deformed, computeRead});
@@ -216,10 +227,19 @@ FrameGraph::Program FrameGraph::compile(Key key, const Image& env) const {
                                                     : ResourceId::invalid;
                 if (key.feedback) shade.push_back({prior, computeRead});
                 pass(Operation::lightProbes, "Light probe hits", std::move(shade));
-                std::vector<Use> blend{
-                    {hits, computeRead}, {radiance, computeRead}, {probes, computeWrite}};
+                std::vector<Use> blend{{frame, uniformRead},
+                                       {hits, computeRead},
+                                       {radiance, computeRead},
+                                       {probes, computeWrite}};
                 if (key.probeHistory) blend.push_back({prior, computeRead});
+                if (key.classify) blend.push_back({locations, computeRead});
                 pass(Operation::blendProbes, "Blend probe volume", std::move(blend));
+                if (key.probeCounts) {
+                    const auto out = input(probeCountReadback, "Probe state counts", undefined);
+                    pass(Operation::readProbeCounts, "Read probe counts",
+                         {{locations, transferRead}, {out, transferWrite}});
+                    finish.push_back({out, hostRead});
+                }
                 if (key.updateReadback) {
                     const auto out = input(volumeCapture, "Probe lighting diagnostics", undefined);
                     pass(Operation::readUpdate, "Read probe lighting",
@@ -229,8 +249,9 @@ FrameGraph::Program FrameGraph::compile(Key key, const Image& env) const {
             }
             if (key.rayReadback) {
                 const auto out = input(rayCapture, "Probe diagnostics", undefined);
-                pass(Operation::readRays, "Read probe hits",
-                     {{hits, transferRead}, {out, transferWrite}});
+                std::vector<Use> reads{{hits, transferRead}, {out, transferWrite}};
+                if (key.classify) reads.push_back({locations, transferRead});
+                pass(Operation::readRays, "Read probe hits", std::move(reads));
                 finish.push_back({out, hostRead});
             }
         }
@@ -552,6 +573,8 @@ VkResult FrameGraph::prepare(Resources& r, FrameResources& frame, const Instanci
                                 .acceleration = rays && rays->stats.built_top,
                                 .rayReadback  = rays && rays->stats.readback,
                                 .update       = rays && rays->stats.updated,
+                                .classify     = rays && rays->stats.classified,
+                                .probeCounts  = rays && rays->counting(),
                                 .probeHistory = rays && rays->stats.history_submission,
                                 .feedback     = rays && rays->stats.history_submission && rays->stats.feedback_enabled,
                                 .updateReadback   = rays && rays->stats.update_readback,
@@ -631,6 +654,8 @@ VkResult FrameGraph::prepare(Resources& r, FrameResources& frame, const Instanci
             case Source::rayInstances: stream = &rays->placements; break;
             case Source::rayObjects: stream = &rays->objects; break;
             case Source::rayHits: stream = &rays->hits; break;
+            case Source::probeLocations: stream = &rays->locations; break;
+            case Source::probeCountReadback: stream = &frame.probeCounts; break;
             case Source::rayCapture: stream = &rays->readback; break;
             case Source::rayMaterials: stream = &rays->materials; break;
             case Source::rayRadiance: stream = &rays->radiance; break;

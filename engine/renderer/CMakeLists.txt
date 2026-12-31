@@ -44,7 +44,8 @@ engine_compile_shaders(indexed_shaders "${shader_output}" INDEXED
     shaders/scene.vert shaders/scene.frag shaders/motion.vert shaders/motion.frag
     shaders/shadow_mask.vert shaders/shadow_mask.frag shaders/depth.vert shaders/transparency.frag)
 engine_compile_shaders(probe_ray_shaders "${shader_output}" RAY_QUERY
-    shaders/probe_rays.comp shaders/probe_skin.comp shaders/probe_light.comp shaders/probe_blend.comp)
+    shaders/probe_rays.comp shaders/probe_skin.comp shaders/probe_place.comp
+    shaders/probe_light.comp shaders/probe_blend.comp)
 add_dependencies(shaders indexed_shaders probe_ray_shaders)
 
 add_library(engine STATIC
@@ -62,6 +63,7 @@ add_library(engine STATIC
     vulkan/instancing.cpp
     vulkan/passes.cpp
     vulkan/pipelines.cpp
+    vulkan/probe_changes.cpp
     vulkan/probe_skin.cpp
     vulkan/probe_update.cpp
     vulkan/profiler.cpp

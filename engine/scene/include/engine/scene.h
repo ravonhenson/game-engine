@@ -93,7 +93,8 @@ enum class LightingView : uint32_t {
     diffuse_bounce,
     diffuse_emitters,
     reflected_specular,
-    probe_coverage
+    probe_coverage,
+    probe_levels  // Color-coded fine-to-coarse blend, black outside the volume.
 };
 
 struct Lighting {

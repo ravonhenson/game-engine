@@ -37,13 +37,18 @@ struct Bsdf {
     Vec3 sample(Sampler& rng) const;
 };
 
+ProbePlacement placeProbe(const World&, Vec3 center, float spacing, uint8_t mask);
+std::vector<ProbePlacement> placeProbes(const World&, unsigned workers, const ProbeRaySettings&);
 std::vector<ProbeRayHit> traceProbes(const World&, unsigned workers, const ProbeRaySettings&,
-                                     std::span<const Vec3>);
+                                     std::span<const Vec3>, std::span<const ProbePlacement>);
 std::vector<ProbeRadiance> lightProbes(const World&, unsigned workers, const ProbeRaySettings&,
                                        const Lighting&, std::span<const Vec3>, PointLight primary,
-                                       const ProbeVolume* previous);
+                                       const ProbeVolume* previous,
+                                       std::span<const ProbePlacement> placements,
+                                       const ProbeChanges& changes);
 ProbeRadiance lightProbeHit(const World&, const Frame&, const Ray&, float farT, ProbeQuery,
-                            const ProbeVolume* previous);
+                            const ProbeVolume* previous, std::span<const ProbePlacement> placements,
+                            const ProbeReprojection* remap);
 struct ProbeHit {
     ProbeQuery query{};
     float distance = infinity;

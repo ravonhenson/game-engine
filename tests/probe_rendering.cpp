@@ -20,6 +20,10 @@ std::shared_ptr<const ProbeVolume> fixture(bool blocked) {
     std::vector<Probe> data(grid.size());
     for (unsigned i = 0; i < grid.size(); ++i) {
         auto& p = data[i];
+        if (i == 4 || i == 11)
+            p.placement.state = ProbeState::inactive;
+        else if (i == 7 || i == 8)
+            p.placement = {{-.21f, .12f, -.25f}, ProbeState::relocated};
         for (unsigned j = 0; j < p.distance.size(); ++j) {
             const auto d      = ProbeVolume::direction(j, Probe::distance_side);
             const float range = blocked ? .01f : (i % 3 == 0 ? .28f : 1.4f + .6f * d.x);
@@ -28,6 +32,8 @@ std::shared_ptr<const ProbeVolume> fixture(bool blocked) {
         for (unsigned j = 0; j < p.light.size(); ++j) {
             const auto d = ProbeVolume::direction(j, Probe::light_side);
             p.light[j]   = {{.1f, 0, 0}, (white + d) * (.03f * (i + 1)), {0, 0, .25f}};
+            // Poison inactive neighbors to catch any filtering of stale light.
+            if (p.placement.state == ProbeState::inactive) p.light[j].sky = white * 10;
         }
     }
     return std::make_shared<const ProbeVolume>(grid, std::move(data));
@@ -55,7 +61,8 @@ int parity() {
     const auto baseline = color.rgba;
     const auto uploaded = app.stats().uploads.bytes;
     const auto first    = fixture(false);
-    l.probes            = first;
+    CHECK(first->counts() == ProbeCounts{8, 2, 2});
+    l.probes = first;
     CHECK(capture(LightingView::beauty) && inGraph(app));
     CHECK(app.stats().uploads.probe_volumes == 1);
     CHECK(app.stats().uploads.bytes - uploaded == first->data().size_bytes());
@@ -124,6 +131,88 @@ int parity() {
     CHECK(app.render(camera, draws, {}, l) && !app.inspect_graph().previous_temporal);
     const auto before = app.stats().submitted;
     CHECK(!capture(LightingView(999)) && app.stats().submitted == before);
+    // Three distinct, constant fields make a wrong level index, a hard
+    // transition or an invalid normalization visible in the linear image.
+    const auto grid = ProbeGrid::around({0, 0, -2}, .16f, {6, 6, 6}, 3);
+    std::vector<Probe> data(grid.size());
+    constexpr Vec3 channels[] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    for (uint32_t i = 0; i < grid.size(); ++i) {
+        data[i].distance.fill({4, 16});
+        for (auto& v : data[i].light)
+            v.bounce = channels[i / grid.cells_per_level()];
+    }
+    l              = dark();
+    l.antialiasing = false;
+    l.probes       = std::make_shared<const ProbeVolume>(grid, std::move(data));
+    CHECK(capture(LightingView::diffuse_bounce));
+    unsigned nearPixels = 0, farPixels = 0, transition = 0;
+    for (unsigned y = 0; y < color.height; ++y)
+        for (unsigned x = 0; x < color.width; ++x) {
+            const auto d = camera_direction(camera, color.width, color.height, x + .5f, y + .5f);
+            const Vec3 p = d * (-2 / d.z), n{0, 0, 1};
+            const auto expected = l.probes->lookup(p, n, n).light.bounce * .96f;
+            const auto actual   = rgb(color, y * color.width + x);
+            CHECK(close(expected, actual, .001f));
+            nearPixels += actual.x > .9f;
+            farPixels += actual.z > .9f;
+            transition += actual.y > .1f && (actual.x > .1f || actual.z > .1f);
+        }
+    CHECK(nearPixels && farPixels && transition > 500);
+    CHECK(capture(LightingView::probe_levels));
+    CHECK(close(rgb(color, middle), {.025f, .68f, .36f}, .001f));
+
+    // The arriving column is bright. It must ease into the fade instead
+    // of flashing across the receiver at the instant the lattice snaps.
+    const auto column = [&](float focus) {
+        const auto g = ProbeGrid::around({focus, 0, -2}, .125f, {8, 8, 8}, 2);
+        std::vector<Probe> field(g.size());
+        for (uint32_t i = 0; i < field.size(); ++i) {
+            field[i].distance.fill({4, 16});
+            if (i < g.cells_per_level() && g.center(i).x == .625f)
+                for (auto& p : field[i].light)
+                    p.bounce = white;
+        }
+        l.probes = std::make_shared<const ProbeVolume>(g, std::move(field));
+        return capture(LightingView::diffuse_bounce);
+    };
+    CHECK(column(.124999f));
+    const auto previous = color;
+    CHECK(column(.125001f));
+    for (size_t i = 0; i < color.rgba.size() / 4; ++i)
+        CHECK(close(rgb(previous, i), rgb(color, i), .0001f));
+    CHECK(column(.1875f));
+    unsigned bright = 0;
+    for (size_t i = 0; i < color.rgba.size() / 4; ++i)
+        bright += rgb(color, i).x > .02f;
+    CHECK(bright > 30);
+
+    // Hold the receiver, camera and world-space gradient still. Scrolling
+    // a fractional lattice at large X must leave the common region unchanged.
+    constexpr float large = 524288;
+    auto shifted          = draws;
+    shifted[0].position.x = camera.position.x = large;
+    auto gradient                             = [&](float delta, HdrImage& frame) {
+        const auto g = ProbeGrid::around({large + delta, 0, -2}, .1f, {12, 8, 6}, 1);
+        std::vector<Probe> values(g.size());
+        for (uint32_t i = 0; i < values.size(); ++i) {
+            values[i].distance.fill({1, 1});
+            for (auto& p : values[i].light)
+                p.bounce = {1 + (g.center(i).x - large), .5f, 0};
+        }
+        l.probes        = std::make_shared<const ProbeVolume>(g, std::move(values));
+        l.lighting_view = LightingView::diffuse_bounce;
+        return app.render(camera, shifted, {}, l, nullptr, {}, &frame);
+    };
+    HdrImage beforeScroll, afterScroll;
+    CHECK(gradient(0, beforeScroll) && gradient(.125f, afterScroll));
+    CHECK(rgb(beforeScroll, middle + 5).x > rgb(beforeScroll, middle - 5).x + .05f);
+    for (int row = -4; row <= 4; ++row) {
+        for (int column = -5; column <= 5; ++column) {
+            const auto i = size_t(int(middle) + row * int(color.width) + column);
+            CHECK(close(rgb(beforeScroll, i), rgb(afterScroll, i), .001f));
+        }
+    }
+
     CHECK(app.release_assets());
     return 0;
 }

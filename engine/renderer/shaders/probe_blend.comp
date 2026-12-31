@@ -2,6 +2,9 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_buffer_reference2 : require
 #include "probe_params.glsl"
+#define FRAME_SET 1
+#include "frame.glsl"
+#include "probe_history.glsl"
 
 // One group owns a complete octahedral probe. Stage the 64 observations once,
 // then give each texel a single writer. No atomics or ordering between probes.
@@ -48,30 +51,73 @@ vec2 integrateDistance(vec3 n) {
     return m/weight;
 }
 
+// Only one lane consults the change list. The rest share the selected
+// history index and the independent light and moment weights after barrier().
+shared uint priorIndex;
+shared vec3 blendWeight;
+void prepareHistory(uint probe,ProbePlacement location) {
+    uint j=priorProbe(params.level,probeCell(probe));
+    bool valid=params.historyWeight>0. && j!=missingProbe;
+    if(valid && !samePlacement(location,params.previous.data[j].placement)) valid=false;
+    vec3 age=probeCaps.zzz;
+    float recovery=0.;
+    if(probeInfo.z!=0u) {
+        if(valid) {
+            vec4 prior=params.previous.data[j].samples;
+            vec2 caps=historyCaps(probe);
+            // Local light motion leaves the sky and visible emitters in
+            // place. A new emitter contributes on its very first update.
+            float sources=caps.x<=1. ? 0. : min(probeCaps.x,caps.y);
+            if(caps.x<probeCaps.z) recovery=probeCaps.w;
+            else if(prior.z>0.) {
+                recovery=prior.z-1.;
+                caps.x=max(1.,prior.x-.5);
+            }
+            age=min(probeCaps.zzz,1.+min(prior.xyw,vec3(caps,sources)));
+        } else if(params.historyWeight>0. || probeInfo.x>1u || probeFocus.w>0.)
+            age=vec3(1.);
+    }
+    params.volume.data[probe].samples=vec4(age.xy,recovery,age.z);
+    priorIndex=j;
+    blendWeight=valid ? 1.-1./age : vec3(0.);
+}
+
 void main() {
     uint probe=gl_WorkGroupID.x+gl_NumWorkGroups.x*gl_WorkGroupID.y;
     if (probe>=params.counts.x*params.counts.y*params.counts.z) return;
+    probe+=levelBase();
     uint lane=gl_LocalInvocationIndex, index=64u*probe+lane;
+    ProbePlacement location=placementOf(probe);
+    if (lane==0u) params.volume.data[probe].placement=location;
+    if (location.state==PROBE_INACTIVE) {
+        if(lane==0u) params.volume.data[probe].samples=vec4(probeCaps.zz,0.,probeCaps.z);
+        if(lane<36u)
+            params.volume.data[probe].light[lane]=ProbeLight(vec4(0),vec4(0),vec4(0));
+        for(uint k=lane;k<144u;k+=64u)
+            params.volume.data[probe].distanceMoments[k]=vec2(0);
+        return;
+    }
+    if(lane==0u) prepareHistory(probe,location);
     Observation obs=params.observations.rays[index];
     directionDistance[lane]=vec4(rayDirection(index),obs.distance);
     reflected[lane]=vec4(obs.light,0.);
     emitted[lane]=vec4(obs.emission,0.);
     barrier();
 
-    float history=params.historyWeight;
     if (lane<36u) {
+        float history=blendWeight.x;
         ProbeLight l=integrateLight(texelDirection(lane,6u));
         if (history>0.) {
-            ProbeLight prior=params.previous.data[probe].light[lane];
-            l.sky=mix(l.sky,prior.sky,history);
+            ProbeLight prior=params.previous.data[priorIndex].light[lane];
+            l.sky=mix(l.sky,prior.sky,blendWeight.z);
             l.bounce=mix(l.bounce,prior.bounce,history);
-            l.emitters=mix(l.emitters,prior.emitters,history);
+            l.emitters=mix(l.emitters,prior.emitters,blendWeight.z);
         }
         params.volume.data[probe].light[lane]=l;
     }
     for (uint k=lane;k<144u;k+=64u) {
         vec2 m=integrateDistance(texelDirection(k,12u));
-        if (history>0.) m=mix(m,params.previous.data[probe].distanceMoments[k],history);
+        if (blendWeight.y>0.) m=mix(m,params.previous.data[priorIndex].distanceMoments[k],blendWeight.y);
         // Remove a possible negative variance from rounding at a flat blocker.
         m.y=max(m.y,m.x*m.x);
         params.volume.data[probe].distanceMoments[k]=m;

@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Indirect lighting in motion · Renderer</title>
+<style>
+:root{color-scheme:dark;--bg:#101316;--panel:#171c20;--high:#222a30;--border:#313b42;--dim:#a6b3bc;--paper:#f3f6f8;--mint:#7cdfbd;--amber:#ffbb78;--sky:#8fc4ee}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--paper);font:14px/1.45 "Segoe UI",system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{width:min(1460px,95%);margin:23px auto 50px}
+header,.line,nav,.controls,.bar,.keys,.legend,.links,.group{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header,.line,nav,.bar{justify-content:space-between}
+.group,.keys,.links{gap:7px}
+h1,h2,h3,p,figure{margin:0}
+h1{font-size:clamp(24px,2.2vw,33px);font-weight:620;letter-spacing:-.04em}
+h2{font-size:16px;font-weight:610}
+h3{font-size:13px;font-weight:560}
+.tag{display:flex;align-items:center;gap:9px;text-transform:uppercase;font-size:11px;letter-spacing:.17em;font-weight:640;color:var(--mint);margin-bottom:1px}
+.tag svg{width:19px;height:19px}
+button,select,a,input{font:inherit}
+button,select,a{border:1px solid var(--border);border-radius:7px;color:var(--paper);background:var(--panel);cursor:pointer;font-weight:550;padding:7px 11px;white-space:nowrap}
+button:hover,select:hover,a:hover{border-color:#62727e;background:var(--high)}
+button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible,figure:focus-visible{outline:2px solid var(--mint);outline-offset:3px}
+button:disabled{opacity:.4;cursor:default}
+#tabs{display:flex;gap:4px;border-radius:10px;padding:4px;background:var(--panel);border:1px solid var(--border)}
+#tabs button,#choices button{border-color:transparent;background:transparent;color:var(--dim)}
+#tabs button:hover,#choices button:hover{color:var(--paper)}
+#tabs button[aria-pressed=true],#choices button[aria-pressed=true]{background:var(--high);border-color:#42515b;color:var(--paper)}
+#tabs b{font:600 12px ui-monospace,Consolas,monospace;color:var(--mint);margin-right:7px}
+nav{margin:16px 0 13px;padding-top:13px;border-top:1px solid var(--border)}
+#choices{display:flex;gap:4px;flex-wrap:wrap}
+#choices button{padding:6px 11px}
+#choices button[aria-pressed=true]{background:#1c322e;border-color:#315247;color:var(--mint)}
+.muted,small,summary,#message{color:var(--dim);font-size:13px}
+.mono,output{font:13px/1.5 ui-monospace,Consolas,monospace}
+#sceneInfo{text-align:right}
+.gallery{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+figure,.card{background:var(--panel);border:1px solid var(--border);border-radius:10px;overflow:hidden;min-width:0}
+figure{position:relative}
+figcaption{height:45px;padding:0 13px;display:flex;align-items:center;justify-content:space-between;gap:6px;white-space:nowrap}
+figcaption span{font-size:14px;font-weight:610}
+figcaption small{font-size:12px;overflow:hidden;text-overflow:ellipsis}
+figure:first-child figcaption span,.a{color:var(--amber)}
+figure:nth-child(2) figcaption span,.b{color:var(--mint)}
+figcaption select{color:var(--sky);background:transparent;padding:3px 5px;margin-left:-5px;border-color:transparent;max-width:100%}
+option{background:var(--panel);color:var(--paper)}
+.frame{position:relative;overflow:hidden;cursor:zoom-in;touch-action:pan-y;background:#090c0d;aspect-ratio:var(--ratio);user-select:none}
+.frame img{position:absolute;width:100%;height:100%;inset:0;object-fit:contain;display:block;transform-origin:var(--cx,50%) var(--cy,50%);pointer-events:none}
+.zoom .frame{cursor:zoom-out}
+.zoom .frame img{transform:scale(2.6)}
+#clip{clip-path:inset(0 calc(100% - var(--split,50%)) 0 0);position:absolute;inset:0}
+#divider{position:absolute;left:var(--split,50%);top:0;bottom:0;width:1px;background:white;box-shadow:0 0 3px black}
+#wipeInput{width:100%;margin:0;position:absolute;top:0;left:0;height:100%;opacity:0;cursor:ew-resize}
+.split{grid-template-columns:repeat(2,minmax(0,1fr));max-width:1180px;margin:auto}
+.split #cardB{display:none}
+#aux{min-height:31px;gap:5px 18px;margin:6px 0 8px}
+#aux .legend{font-size:12px;color:var(--dim);gap:10px}
+.swatch{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:5px}
+.controls{gap:10px;padding:10px 14px;background:var(--panel);border:1px solid var(--border);border-radius:9px}
+.controls button{padding:0;display:grid;place-items:center;width:32px;height:32px;border-radius:7px}
+.controls button svg{width:16px;height:16px;stroke:currentColor;stroke-width:1.65;fill:none;stroke-linecap:round;stroke-linejoin:round}
+#play{color:#09211b;background:var(--mint);border-color:var(--mint)}
+#play svg{fill:currentColor}
+input[type=range]{accent-color:var(--mint);cursor:pointer}
+#slider{flex:1;min-width:110px;margin:0 8px;height:20px}
+#readout{min-width:114px;text-align:right}
+#jumps button{padding:4px 8px;font-size:12px;width:auto;height:29px}
+#jumps button[aria-pressed=true]{border-color:var(--mint);color:var(--mint)}
+.dash{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(0,1fr);gap:12px;margin:14px 0}
+.card{padding:15px 17px}
+#chart{width:100%;display:block;cursor:crosshair;margin-top:7px;overflow:visible;touch-action:pan-y}
+#chart text{fill:var(--dim);font:12px "Segoe UI",system-ui,sans-serif}
+#chart path,#chart line{vector-effect:non-scaling-stroke}
+.bar button{background:transparent;font-size:12px;color:var(--dim);padding:3px 7px}
+.bar button[aria-pressed=true]{color:var(--paper);border-color:var(--dim)}
+#plotReadout{display:flex;gap:15px;flex-wrap:wrap;font-size:12px}
+#chartName{flex:1;min-width:145px}
+#metrics .value{font-size:clamp(20px,1.6vw,25px)}#metrics>div:nth-child(-n+2) .value{font-size:clamp(24px,2vw,33px)}#metrics{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:12px 0}
+.value{font-size:clamp(24px,2.2vw,34px);letter-spacing:-.03em;font-weight:560}
+.label{font-size:12px;color:var(--dim);display:block}
+#note{max-width:74ch;color:var(--dim);font-size:13px}
+#tally{overflow-x:auto;margin-top:8px}
+table{width:100%;border-collapse:collapse;font-size:13px;white-space:nowrap}
+th,td{padding:8px 10px;text-align:right;border-top:1px solid var(--border)}
+th:first-child,td:first-child{text-align:left;padding-left:0}
+th{color:var(--dim);font-size:12px;font-weight:520;border:0}
+td:last-child,th:last-child{padding-right:0}
+#memory{margin-top:7px}
+.links a{text-decoration:none;font-size:12px;padding:4px 8px}
+details{margin-top:12px;padding:9px 2px;color:var(--dim);font-size:13px}
+summary{cursor:pointer;color:var(--paper)}
+details p{margin:10px 0;max-width:110ch}
+code{display:block;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--paper);padding:10px 14px;background:var(--panel);border-radius:6px}
+[hidden]{display:none!important}
+@media(min-width:1250px){main{width:min(1440px,94%)}}
+@media(max-width:980px){.dash{grid-template-columns:1fr}#sceneInfo{text-align:left}figcaption{padding:0 8px}.gallery{gap:8px}figcaption span,figcaption select{font-size:13px}#jumps{display:none}}
+@media(max-width:740px){main{width:94%;margin-top:12px}.gallery{grid-template-columns:1fr 1fr}.gallery:not(.split) #cardR{grid-column:1/-1;width:calc(50% - 4px);margin:auto}figcaption small{display:none}.group,.keys,#choices{gap:4px}button,#choices button{font-size:12px;padding:6px}.controls{gap:5px;padding:8px}#readout{font-size:11px;min-width:auto}#slider{margin:0;min-width:52px}#tabs{width:100%}#tabs button{flex:1}.card{padding:12px}.bar{gap:6px}#plotReadout{gap:8px}.split{grid-template-columns:1fr}#sceneInfo{font-size:12px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div>
+<div class="tag"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2 7 12 2l10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></svg>Renderer &nbsp; / &nbsp; DDGI</div>
+<h1>Indirect lighting in motion</h1>
+</div>
+<div id="tabs"><button id="changes"><b>06</b>Fast changes</button><button id="route"><b>07</b>Scrolling grids</button></div>
+</header>
+<nav><div id="choices"></div><div class="muted" id="sceneInfo"></div></nav>
+<div class="gallery" id="gallery">
+<figure id="cardA"><figcaption><span id="left"></span><small id="leftValue"></small></figcaption>
+<div class="frame" tabindex="0" role="button" aria-label="Magnify all comparisons"><img id="imgA" alt="Control image"><div id="clip" hidden><img id="wipe" alt=""></div><div id="divider" hidden></div><input type="range" id="wipeInput" aria-label="Drag to compare" value="50" hidden></div></figure>
+<figure id="cardB"><figcaption><span id="right"></span><small id="rightValue"></small></figcaption>
+<div class="frame" tabindex="0" role="button" aria-label="Magnify all comparisons"><img id="imgB" alt="Updated image"></div></figure>
+<figure id="cardR"><figcaption><select id="reference" aria-label="Reference image"></select><small id="refValue"></small></figcaption>
+<div class="frame" tabindex="0" role="button" aria-label="Magnify all comparisons"><img id="imgR" alt="Reference image"></div></figure>
+</div>
+<div id="aux" class="line"><div id="message"></div><div id="legend" class="legend"></div><div class="links"><select id="exposure" aria-label="Preview exposure">
+<option value="0">Exposure +0 EV</option><option value="2">Exposure +2 EV</option><option value="4">Exposure +4 EV</option></select><button id="split">Compare with wipe</button><button id="zoom">Magnify</button></div></div>
+<div class="controls">
+<div class="keys"><button id="prev" title="Previous capture" aria-label="Previous capture"><svg viewBox="0 0 16 16"><path d="m10 3-5 5 5 5"/></svg></button>
+<button id="play" title="Play captures" aria-label="Play captures"><svg viewBox="0 0 16 16"><path d="M4 3v10l9-5z"/></svg></button>
+<button id="next" title="Next capture" aria-label="Next capture"><svg viewBox="0 0 16 16"><path d="m6 3 5 5-5 5"/></svg></button></div>
+<input type="range" id="slider" aria-label="Captured update">
+<output id="readout"></output><div class="keys" id="jumps"></div>
+</div>
+<section class="dash">
+<div class="card"><div class="bar"><h2 id="chartName"></h2><div class="group" id="plots"></div></div>
+<svg id="chart" role="img" aria-label="Measurements by update"></svg>
+<div id="plotReadout"></div>
+</div>
+<div class="card"><h2 id="metricTitle"></h2><div id="metrics"></div><p id="note"></p></div>
+</section>
+<section class="card"><div class="bar"><h2>Frame cost</h2><div class="links" id="files"></div></div>
+<div id="tally"></div><p id="memory" class="muted"></p></section>
+<details><summary>Measurement details and reproduction command</summary><p id="method"></p>
+<p>GPU update times include classification, traversal, hit lighting and blending. Full GPU frame times include hierarchy builds and pipeline waits. CPU preparation includes motion tracking, probe and geometry preparation and delayed query collection. The camera timing runs before diagnostic images so it can include growth in allocated storage on the first zoom. The pre-pass interval can include waiting for an available image. It does not isolate a single cause. The timed replay makes no image or probe captures. It collects pass timestamps and delayed probe counts. Peaks may occur on different frames. The 95th percentile uses nearest rank. Playback steps through the captured images. The lighting changes have consecutive early captures and wider gaps later.</p>
+<p>Active probe memory counts the two volumes and each frame slot’s hit, direction, placement and radiance buffers. It excludes scene acceleration structures, shared resources, allocator slack and storage retained for a larger zoom. The exposure control applies the same gain to both renderings and the reference before display mapping. Grid colors and the original scene-linear RGB errors stay unchanged. Use the arrow keys to step through the saved images, or click the graph to select the closest capture.</p>
+<code id="command"></code></details>
+</main>
+<script type="application/json" id="data">MOTION_DATA</script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id),runs=JSON.parse($('data').textContent);
+const room=runs.findIndex(r=>Object.keys(r.changes).length);
+const labels={move:'Moving light',paint:'Wall material',stream:'Streamed blocker',off:'Light off'};
+const scenes={bounce:'Point room',room:'Panel room',bistro:'Bistro',interior:'Bistro interior',helmet:'Helmet',sponza:'Sponza'};
+const actions={start:'Start',pan:'Pan',scroll:'Cell crossing',cut:'Camera cut',zoom:'Zoom in',wide:'Zoom out'};
+const notes={move:'The point light moves left to right for the first 16 updates.',paint:'The back wall changes color and gains a blue glow.',stream:'A new mesh is uploaded between the lamp and the floor.',off:'The only light switches off. Any remaining glow comes from history.'};
+const palette=['#21dbbc','#21a5e6','#e6b72c','#d945c1','#bf8de2','#e6df76'];
+const number=n=>n.toLocaleString('en-US'),fmt=(n,d=3)=>n==null?'–':n.toFixed(d);
+const mib=x=>fmt(x/1048576,1);
+const pct=r=>fmt(100*r.retained/r.probes,1)+'%';
+const put=(id,s)=>$(id).textContent=s;
+function makeButton(node,title,fn,selected){
+ const el=document.createElement('button');el.textContent=title;el.onclick=fn;
+ if(selected!==undefined) el.setAttribute('aria-pressed',selected);
+ node.appendChild(el);return el;
+}
+let grid=room<0,scene=Math.max(room,0),caseName='move',run,pair,A,B,keys,index,frame,split=false,zoom=false,timer=null,plot=0;
+function closest(list,value){
+ return list.reduce((i,v,k)=>Math.abs(v-value)<Math.abs(list[i]-value)?k:i,0);
+}
+function setZoom(on){
+ zoom=on;$('gallery').classList.toggle('zoom',on);
+ put('zoom',on?'Fit images':'Magnify');
+ $('zoom').setAttribute('aria-pressed',on);
+}
+function center(x=.5,y=.5){
+ $('gallery').style.setProperty('--cx',100*x+'%');
+ $('gallery').style.setProperty('--cy',100*y+'%');
+}
+function setSplit(on){
+ split=on;$('gallery').classList.toggle('split',on);
+ for(const id of ['clip','divider','wipeInput']) $(id).hidden=!on;
+ $('split').setAttribute('aria-pressed',on);put('split',on?'Side by side':'Compare with wipe');
+ if(pair) show(index);
+}
+function loadImage(id,stem){
+ const ev=$('exposure').value;
+ const lift=run.exposure_previews && ev!=='0' && !stem.startsWith('route-levels-');
+ const src=run.base+stem+(lift?'-ev'+ev:'')+'.png';
+ if($(id).getAttribute('src')!==src) $(id).src=src;
+}
+function prepare(start){
+ stop();setZoom(false);center();
+ run=runs[grid?scene:room];pair=grid?run.route:run.changes[caseName];
+ A=grid?pair.uniform:pair.fixed;B=grid?pair.nested:pair.fast;
+ $('gallery').style.setProperty('--ratio',run.size[0]+'/'+run.size[1]);
+ $('changes').hidden=room<0;
+ $('exposure').hidden=!run.exposure_previews;
+ $('exposure').value='0';
+ $('changes').setAttribute('aria-pressed',!grid);$('route').setAttribute('aria-pressed',grid);
+ $('choices').replaceChildren();
+ if(grid) runs.forEach((r,i)=>makeButton($('choices'),scenes[r.scene]||r.scene,()=>{scene=i;prepare(0)},scene===i));
+ else Object.entries(labels).forEach(([key,title])=>makeButton($('choices'),title,()=>{caseName=key;prepare(runs[room].changes[key].arrival)},key===caseName));
+ const size=run.size.join(' × ');
+ put('sceneInfo',size+'   ·   '+(grid?'Matched camera path':number(pair.probes)+' probes')+'   ·   64 rays per probe');
+ const options=grid?['Grid levels','CPU path tracer']:['Settled DDGI','CPU path tracer'];
+ $('reference').replaceChildren(...options.map((text,i)=>new Option(text,String(i))));
+ $('plots').replaceChildren();plot=0;
+ const plots=[grid?'Overlap':'Error','Probe time','Full frame','CPU prep'];
+ plots.forEach((name,i)=>makeButton($('plots'),name,()=>{plot=i;chart()},i===plot));
+ $('files').replaceChildren();
+ for(const name of [grid?'route.csv':'changes.csv','timing.csv','motion.txt']){
+  const a=document.createElement('a');a.href=run.base+name;a.textContent=name;a.target='_blank';$('files').appendChild(a);
+ }
+ put('command',run.command.replace(/^path_trace /,'.\\build\\win\\path_trace.exe '));
+ const description=grid?'The uniform and nested passes share a moving camera and the same lighting. A zoom adds a finer level. The exterior axes of an inspection camera follow the subject center. The colored diagnostic shows how the levels blend. Black means no grid coverage or no shaded receiver. The CPU comparison is available at the start, after zooming and at the cut.':
+ 'The images isolate diffuse bounce light in the point room at twice the selected exposure. Direct and specular light are excluded, so the metallic sphere appears almost black. The fixed and adaptive passes share the same starting view and ray rotations. The settled DDGI target starts with the final scene, warms up for '+Math.min(240,Math.max(24,run.count*2))+' updates, then follows the same rotation sequence. The CPU path tracer independently renders the final state. MAE is the mean absolute error against the selected image. The graph always uses settled lighting for its error curve.';
+ put('method',description+' Each CPU reference uses '+run.samples+' samples per pixel.'+(grid?'':' Early variation sums absolute RGB differences after the change, subtracts the net difference per channel, then divides by the number of intervals. It measures reversals and overshoot. Late flicker is the mean absolute RGB difference between consecutive images in the final interval.')+' The run used '+run.slots+' frame slots with Vulkan validation '+(run.validation?'on.':'off.'));
+ performanceTable();chooseReference(start);
+}
+function chooseReference(f){
+ stop();
+ keys=grid && $('reference').value==='1'?pair.anchors:pair.keys;
+ $('slider').max=keys[keys.length-1];
+ $('jumps').replaceChildren();
+ const jumps=grid?[['Start',0],['Zoom',Math.floor(run.count/3)],['Cut',Math.floor(2*run.count/3)],['Wide',Math.floor(5*run.count/6)]]:
+ [['Before',0],[caseName==='move'?'Arrival':'Change',pair.arrival],['End',run.count]];
+ if(grid && keys===pair.anchors)jumps.splice(0,jumps.length,...keys.map((k,i)=>[['Start','Zoom','Cut'][i],k]));
+ for(const [label,f] of jumps) {
+   const b=makeButton($('jumps'),label,()=>{stop();show(closest(keys,f))});b.dataset.frame=f;
+ }
+ show(closest(keys,f));
+}
+function stat(title,value,c=''){
+ return '<div><span class="label">'+title+'</span><span class="value '+c+'">'+value+'</span></div>';
+}
+function show(i){
+ index=Math.max(0,Math.min(keys.length-1,i));frame=keys[index];
+ const cpu=$('reference').value==='1',f=frame;
+ $('slider').value=f;put('readout','Update '+f+' / '+run.count);
+ $('slider').setAttribute('aria-valuetext',$('readout').textContent);
+ $('prev').disabled=!index;$('next').disabled=index===keys.length-1;
+ for(const b of $('jumps').children)b.setAttribute('aria-pressed',Number(b.dataset.frame)===f);
+ const aName=grid?'Uniform':'Fixed 97%',bName=grid?'Nested':'Adaptive';
+ put('left',split?bName+'  /  '+aName:aName);put('right',bName);
+ const stemA=grid?'route-uniform-'+f:caseName+'-fixed-'+f;
+ const stemB=grid?'route-nested-'+f:caseName+'-fast-'+f;
+ loadImage('imgA',stemA);loadImage('imgB',stemB);loadImage('wipe',stemB);
+ const target=grid?(cpu?'route-path-':'route-levels-')+f:caseName+(cpu?'-path':'-settled-'+f);
+ loadImage('imgR',target);
+ if(grid){
+  const a=A.frames[f],b=B.frames[f];
+  put('leftValue',split?'Drag to compare':number(a.probes)+' probes');
+  put('rightValue',number(b.probes)+' probes');put('refValue',cpu?run.samples+' spp':b.levels+' levels');
+  put('message',actions[b.action]+'   ·   '+number(b.exposed)+' newly exposed   ·   '+pct(b)+' retained');
+  $('legend').innerHTML=cpu?'':Array.from({length:b.levels},(_,j)=>'<span><i class="swatch" style="background:'+palette[j]+'"></i>L'+j+' &nbsp;'+Number((b.spacing*2**j).toPrecision(3))+'</span>').join('');
+  put('metricTitle','History at update '+f);
+  $('metrics').innerHTML=stat('Retained cells',number(b.retained),'b')+stat('New cells',number(b.exposed))+
+    stat('Finest spacing',Number(b.spacing.toPrecision(4)))+stat('Coarsest spacing',Number((b.spacing*2**(b.levels-1)).toPrecision(4)));
+  const anchor=pair.anchors[closest(pair.anchors,f)];
+  const diff=A.frames[anchor].path_mae,updated=B.frames[anchor].path_mae;
+  put('note','At update '+anchor+' the mean absolute RGB error against the CPU path tracer was '+fmt(diff,5)+' for the uniform grid and '+fmt(updated,5)+' for the nested grids. Counts measure overlap before checking probe placement.');
+ }else{
+  const metric=cpu?'path':'error';
+  put('leftValue',split?'Drag to compare':'MAE '+fmt(A[metric][f],5));
+  put('rightValue','MAE '+fmt(B[metric][f],5));put('refValue',cpu?run.samples+' spp':'Final scene');
+  put('message',!f?'Before change':(f<pair.arrival?'Light moving':f===pair.arrival?'First update in final scene':('After change   ·   '+(f-pair.arrival+1)+' updates')));
+  put('legend',notes[caseName].replace('16 updates',pair.arrival+' updates'));
+  put('metricTitle','Updates to settle');
+  const settled=s=>s.settle==null?'&gt; '+(run.count-pair.arrival+1):s.settle;
+  $('metrics').innerHTML=stat('Fixed 97%',settled(A),'a')+stat('Adaptive',settled(B),'b')+
+      stat('Fixed early variation',fmt(A.early,6))+stat('Adaptive early variation',fmt(B.early,6))+
+      stat('Fixed late flicker',fmt(A.flicker,6))+stat('Adaptive late flicker',fmt(B.flicker,6));
+  put('note','Settled means the error stays at or below '+fmt(pair.threshold,5)+', 10% of the fixed error on the first update in the final scene. At least four consecutive updates must qualify. Variation uses the first '+A.window+' intervals. Flicker uses the last '+A.tail+' updates.');
+ }
+ chart();
+}
+function performanceTable(){
+ const title=grid?['Uniform','Nested']:['Fixed 97%','Adaptive'];
+ const heads=['Mode','Update p50','Update p95','Frame p50','Frame p95','Frame peak','CPU prep p50','Prep peak','Probe memory','CPU tracking'];
+ let html='<table><thead><tr>'+heads.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>';
+ [A,B].forEach((data,i)=>{
+   const p=data.timing;const row=[title[i],...[p.update_ms.median,p.update_ms.p95,p.frame_ms.median,p.frame_ms.p95,p.frame_ms.peak,p.prepare_ms.median,p.prepare_ms.peak].map(x=>fmt(x,3)+' ms'),
+       mib(p.probe_bytes.peak)+' MiB',fmt(p.tracking_bytes.peak/1024,1)+' KiB'];
+   html+='<tr class="'+(i?'b':'a')+'">'+row.map(x=>'<td>'+x+'</td>').join('')+'</tr>';
+ });
+ $('tally').innerHTML=html+'</tbody></table>';
+ const t=B.timing,q=t.peak;
+ const first=Math.floor(run.count/3)-1;
+ const reserve=grid && run.reserved?' The nested run reserved room for the fifth level during warmup.':'';
+ const growth=grid?reserve+' At zoom, total allocated device memory changed by '+mib(B.zoom_growth)+' MiB over '+run.slots+' frame slots. Peak CPU preparation in those updates was '+fmt(Math.max(...t.preparation.slice(first,first+run.slots)))+' ms.':'';
+ const peak=title[1]+' peaked at update '+q.frame+'. The upload took '+fmt(q.upload_ms)+' ms. The interval before the first pass took '+fmt(q.before_graph_ms)+' ms, hierarchy builds took '+fmt(q.build_ms)+' ms and probe updates took '+fmt(q.update_ms)+' ms.';
+ put('memory',run.count+' timed frames per mode. '+peak+growth+' Probe storage and CPU tracking per scene snapshot are peak values.');
+}
+function chart(){
+ const svg=$('chart'),w=Math.max(235,svg.clientWidth),h=154,x0=49,y0=11,wide=w-x0-16,tall=h-36;
+ svg.setAttribute('viewBox','0 0 '+w+' '+h);
+ Array.from($('plots').children).forEach((b,i)=>b.setAttribute('aria-pressed',Number(i)===plot));
+ put('chartName',plot===3?'CPU preparation (ms)':plot===2?'Full GPU frame (ms)':plot?'Probe update time (ms)':grid?'Retained cells (%)':'Error against settled lighting');
+ const array=data=>plot?[null,...(plot===3?data.timing.preparation:plot===2?data.timing.frames:data.timing.updates)]:(grid?data.frames.map(r=>100*r.retained/r.probes):data.error);
+ const aa=array(A),bb=array(B);
+ const top=!plot&&grid?100:Math.max(.00001,...aa,...bb)*1.04;
+ const caption=v=>v==null?'–':fmt(v,plot?3:grid?1:5)+(plot?' ms':grid?'%':'');
+ const x=i=>x0+i/run.count*wide,y=v=>y0+(1-v/top)*tall;
+ let s='';
+ for(let i=0;i<5;i++){
+   const value=top*i/4,yy=y(value);
+   s+='<line x1="'+x0+'" y1="'+yy+'" x2="'+(w-16)+'" y2="'+yy+'" stroke="#344047" stroke-width="0.7"/><text x="'+(x0-9)+'" text-anchor="end" y="'+(yy+4)+'">'+fmt(value,plot?2:grid?0:3)+'</text>';
+   const tick=Math.round(i*run.count/4);s+='<text x="'+x(tick)+'" y="'+(h-3)+'" text-anchor="middle">'+tick+'</text>';
+ }
+ if(!plot&&!grid)s+='<line x1="'+x0+'" x2="'+(w-16)+'" y1="'+y(pair.threshold)+'" y2="'+y(pair.threshold)+'" stroke="#99a6ae" stroke-dasharray="4,5"/>';
+ for(const f of grid?[Math.floor(run.count/3),Math.floor(2*run.count/3),Math.floor(5*run.count/6)]:[pair.arrival])
+   s+='<line x1="'+x(f)+'" x2="'+x(f)+'" y1="'+y0+'" y2="'+y(0)+'" stroke="#6f7880" stroke-dasharray="3,4"/>';
+ s+='<line x1="'+x(frame)+'" x2="'+x(frame)+'" y1="'+y0+'" y2="'+y(0)+'" stroke="#e1e8ed"/>';
+ [aa,bb].forEach((data,i)=>{
+   const color=i?'#7cdfbd':'#ffbb78';
+   const path=data.map((v,k)=>v===null?'':x(k)+','+y(v)).filter(Boolean).join(' ');
+   s+='<path d="M'+path+'" fill="none" stroke-width="1.9" stroke="'+color+'" stroke-linejoin="round"/>';
+   if(data[frame]!=null)s+='<circle cx="'+x(frame)+'" cy="'+y(data[frame])+'" r="3.8" stroke="#15211e" fill="'+color+'"/>';
+ });
+ svg.innerHTML=s;
+ function read(i){
+  $('plotReadout').innerHTML='<span class="muted">Update '+i+'</span><span class="a">'+(grid?'Uniform':'Fixed 97%')+' &nbsp;'+caption(aa[i])+'</span><span class="b">'+(grid?'Nested':'Adaptive')+' &nbsp;'+caption(bb[i])+'</span>';
+ }
+ const pick=e=>Math.max(0,Math.min(run.count,Math.round((e.clientX-svg.getBoundingClientRect().left-x0)*run.count/wide)));
+ svg.onpointermove=e=>read(pick(e));svg.onpointerleave=()=>read(frame);
+ svg.onclick=e=>{stop();show(closest(keys,pick(e)))};
+ read(frame);
+}
+function stop(){
+ if(timer)clearInterval(timer);timer=null;
+ $('play').setAttribute('aria-label','Play captures');$('play').title='Play captures';
+ $('play').querySelector('path').setAttribute('d','M4 3v10l9-5z');
+}
+$('play').onclick=()=>{
+ if(timer){stop();return}
+ if(index===keys.length-1)show(0);
+ $('play').setAttribute('aria-label','Pause captures');$('play').title='Pause captures';
+ $('play').querySelector('path').setAttribute('d','M4 3h2v10H4zM10 3h2v10h-2z');
+ timer=setInterval(()=>{if(index===keys.length-1)stop();else show(index+1)},grid?440:165);
+};
+$('slider').oninput=e=>{stop();show(closest(keys,Number(e.target.value)))};
+$('slider').onkeydown=e=>{
+ if(!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key))return;
+ e.preventDefault();stop();show(index+(['ArrowLeft','ArrowDown'].includes(e.key)?-1:1));
+};
+$('next').onclick=()=>{stop();show(index+1)};
+$('prev').onclick=()=>{stop();show(index-1)};
+$('reference').onchange=()=>chooseReference(frame);
+$('exposure').onchange=()=>{stop();show(index)};
+$('changes').onclick=()=>{grid=false;prepare(runs[room].changes[caseName].arrival)};
+$('route').onclick=()=>{grid=true;prepare(0)};
+$('split').onclick=()=>setSplit(!split);
+$('wipeInput').oninput=e=>$('gallery').style.setProperty('--split',e.target.value+'%');
+$('zoom').onclick=()=>{center();setZoom(!zoom)};
+for(const el of document.querySelectorAll('.frame')){
+ const track=e=>{const r=el.getBoundingClientRect();center((e.clientX-r.x)/r.width,(e.clientY-r.y)/r.height)};
+ el.onpointermove=e=>{if(zoom&&e.target!==$('wipeInput'))track(e)};
+ el.onclick=e=>{if(e.target!==$('wipeInput')){track(e);setZoom(!zoom)}};
+ el.onkeydown=e=>{if(e.target===el&&['Enter',' '].includes(e.key)){e.preventDefault();center();setZoom(!zoom)}};
+}
+for(const img of document.images)img.onerror=()=>{put('message','Capture missing. Keep the review beside its run directories.');$('message').classList.add('a')};
+document.addEventListener('keydown',e=>{
+ if(e.target.matches('input,select')||e.altKey||e.metaKey||e.ctrlKey)return;
+ if(e.key==='ArrowRight')$('next').click();
+ if(e.key==='ArrowLeft')$('prev').click();
+});
+window.addEventListener('resize',chart);
+prepare(grid?0:runs[room].changes.move.arrival);
+</script>
+</body>
+</html>

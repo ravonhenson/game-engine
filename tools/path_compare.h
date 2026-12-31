@@ -58,6 +58,9 @@ public:
         if (draws.empty()) throw std::runtime_error(app.asset_error());
     }
     engine::profile::RendererStats stats() const { return app.stats(); }
+    engine::Engine& device() { return app; }
+    std::vector<engine::Draw>& subjects() { return draws; }
+    void setCamera(const engine::Camera& eye) { camera = eye; }
     std::vector<engine::profile::Frame> drain() {
         std::vector<engine::profile::Frame> frames;
         if (!app.drain_profiles(frames)) throw std::runtime_error("GPU timing drain failed");

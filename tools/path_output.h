@@ -35,6 +35,21 @@ inline uint8_t display(float radiance, float exposure) {
     return uint8_t(
         std::lround(255 * (a <= .0031308 ? 12.92 * a : 1.055 * std::pow(a, 1 / 2.4) - .055)));
 }
+#ifdef PATH_ASSET_IO
+inline void savePreview(const fs::path& base, const Image& image, float exposure) {
+    std::vector<uint8_t> bgra;
+    bgra.reserve(image.pixels.size() * 4);
+    for (const auto& p : image.pixels) {
+        bgra.push_back(display(p.z, exposure));
+        bgra.push_back(display(p.y, exposure));
+        bgra.push_back(display(p.x, exposure));
+        bgra.push_back(255);
+    }
+    if (!platform::save_bgra((base.string() + ".png").c_str(), image.width, image.height,
+                             bgra.data()))
+        throw std::runtime_error("Failed to write preview " + base.string());
+}
+#endif
 inline void save(const fs::path& base, const Image& image, float exposure) {
     // PFM stores native floats, bottom row first. The scale sign marks byte order.
     static_assert(sizeof(Vec3) == 12 && std::numeric_limits<float>::is_iec559);
@@ -50,17 +65,7 @@ inline void save(const fs::path& base, const Image& image, float exposure) {
     }
     file.close();
 #ifdef PATH_ASSET_IO
-    std::vector<uint8_t> bgra;
-    bgra.reserve(image.pixels.size() * 4);
-    for (const auto& p : image.pixels) {
-        bgra.push_back(display(p.z, exposure));
-        bgra.push_back(display(p.y, exposure));
-        bgra.push_back(display(p.x, exposure));
-        bgra.push_back(255);
-    }
-    if (!platform::save_bgra((base.string() + ".png").c_str(), image.width, image.height,
-                             bgra.data()))
-        throw std::runtime_error("Failed to write preview " + base.string());
+    savePreview(base, image, exposure);
 #endif
 }
 

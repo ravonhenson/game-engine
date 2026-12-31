@@ -6,7 +6,9 @@
 #include "probe_trace.glsl"
 #define FRAME_SET 1
 #include "frame.glsl"
+#include "probe_history.glsl"
 #include "punctual.glsl"
+#define PROBE_HISTORY
 #define PROBE_SOURCE params.previous.data
 #include "probes.glsl"
 
@@ -184,10 +186,14 @@ vec3 illuminate(Surface s,vec3 wo,uint key) {
 // The volume already stores irradiance / pi. Reflect it once at this hit.
 // The dielectric F0 leaves at most 96% diffuse reflectance. Keep even HDR
 // material tints passive in the recurrence without clipping incoming radiance.
-vec3 reflectedProbeLight(Surface s) {
+vec3 reflectedProbeLight(Surface s,uint probe,vec3 travel) {
     vec3 receiver=clamp((1.-s.f0)*s.diffuse,vec3(0),vec3(.96));
     if (!any(greaterThan(receiver,vec3(0)))) return vec3(0);
-    ProbeResult previous=sampleProbes(s.point,s.normal,s.face);
+    // Keep the ray displacement separate from its large world origin
+    // until after subtracting each cascade's origin.
+    bool relative=probeInfo.x>1u || probeFocus.w>0.;
+    precise vec3 origin=nominalCenter(probe)+placementOf(probe).offset*params.spacing;
+    ProbeResult previous=sampleRelativeProbes(relative?origin:s.point,relative?travel:vec3(0),s.normal,s.face);
     // A miss already samples the sky. Outside the grid and behind blockers
     // the previous volume supplies no extra light.
     return receiver*probeTotal(previous);
@@ -224,10 +230,15 @@ vec3 incidentSky(vec3 d) {
 void main() {
     uint probe=gl_WorkGroupID.x+gl_NumWorkGroups.x*gl_WorkGroupID.y;
     if (probe>=params.counts.x*params.counts.y*params.counts.z) return;
+    probe+=levelBase();
     uint lane=gl_LocalInvocationIndex, i=probe*64u+lane;
     RayHit hit=hits[i];
     vec3 dir=rayDirection(i);
     Observation obs=Observation(vec3(0),hit.distance,vec3(0),0.);
+    if (placementOf(probe).state==PROBE_INACTIVE) {
+        params.observations.rays[i]=obs;
+        return;
+    }
     if (hit.distance<0.) {
         obs.light=incidentSky(dir);
     } else {
@@ -237,7 +248,7 @@ void main() {
             uint key=rayKey(scramble(probe^scramble(params.seed)),lane);
             Surface s=surfaceAt(hit,obj,-dir,obs.emission);
             obs.light=illuminate(s,-dir,scramble(key^0x5831d9a1u));
-            if (params.historyWeight>0.) obs.light+=reflectedProbeLight(s);
+            if (params.historyWeight>0. && historyCaps(probe).x>0.) obs.light+=reflectedProbeLight(s,probe,dir*hit.distance);
         }
     }
     params.observations.rays[i]=obs;

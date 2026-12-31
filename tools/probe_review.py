@@ -25,19 +25,60 @@ def values(row):
     return result
 
 
-def live_metrics(directory: Path, page: Path, passes: int, probes: int, control=False):
+def read_placements(directory: Path, page: Path, size, fields):
+    path = directory / "probe-placements.csv"
+    rows = read_csv(path)
+    nx, ny, nz = size
+    if len(rows) != nx*ny*nz:
+        raise ValueError(f"Incomplete probe locations in {directory}")
+    names = ("valid", "relocated", "inactive")
+
+    def unpack(row, prefix=""):
+        state = names.index(row[prefix + "state"])
+        offset = [float(row[prefix + key]) for key in ("dx", "dy", "dz")]
+        if not all(math.isfinite(v) and abs(v) <= .45 for v in offset):
+            raise ValueError(f"Invalid offset in {path}")
+        ticks = [round(v*1024) for v in offset]
+        if (any(abs(v - t/1024) > 1e-7 for v, t in zip(offset, ticks))
+                or math.hypot(*offset) > .45 or any(ticks) != (state == 1)):
+            raise ValueError(f"Invalid relocation in {path}")
+        return [state, *ticks]
+
+    cells, mismatches = [], {}
+    counts = dict.fromkeys(names, 0)
+    for i, row in enumerate(rows):
+        if [int(row[k]) for k in ("probe", "x", "y", "z")] != [i, i % nx, i//nx % ny, i//nx//ny]:
+            raise ValueError(f"Misordered cell in {path}")
+        gpu, cpu = unpack(row), unpack(row, "cpu_")
+        cells.append(gpu)
+        counts[names[gpu[0]]] += 1
+        if gpu != cpu:
+            mismatches[i] = cpu
+    start = fields.index("origin") + 1
+    origin = list(map(float, fields[start:start+3]))
+    if len(origin) != 3 or not all(math.isfinite(v) for v in origin):
+        raise ValueError(f"Invalid grid origin in {directory}")
+    return {"size": size, "origin": origin, "counts": counts, "cells": cells, "cpu": mismatches,
+            "file": quote(Path(os.path.relpath(path, page.parent)).as_posix())}
+
+
+def live_metrics(directory: Path, page: Path, passes: int, probes: int, control=False, placements=None):
     # Timings are delayed by frame slots. Check the submitted sequence before
     # calculating percentiles, excluding every capture and warm-up.
     rows = read_csv(directory / "live-timing.csv")
     if len(rows) != passes or passes < 28:
         raise ValueError(f"Incomplete probe timing sequence in {directory}")
     fields = ("trace_ms", "light_ms", "blend_ms", "update_ms", "scene_ms", "frame_ms")
+    if placements:
+        fields = ("classify_ms", *fields)
     times = {k: [] for k in fields}
     start = int(rows[0]["submission"])
     for i, row in enumerate(rows):
         phase = "capture" if i < 2 or i == passes-1 else "warmup" if i < 26 else "steady"
         if row["phase"] != phase or int(row["submission"]) != start+i or int(row["rotation"]) != i:
             raise ValueError(f"Invalid live update {i} in {directory}")
+        if placements and any(int(row[k]) != count for k, count in placements["counts"].items()):
+            raise ValueError(f"Probe state counters changed on update {i} in {directory}")
         if phase != "steady":
             continue
         if int(row["upload_bytes"]) or float(row["build_ms"]):
@@ -47,21 +88,28 @@ def live_metrics(directory: Path, page: Path, passes: int, probes: int, control=
             if not math.isfinite(t) or t < 0:
                 raise ValueError(f"Invalid {k} in {directory}")
             times[k].append(t)
-        if not math.isclose(sum(times[k][-1] for k in fields[:3]), times["update_ms"][-1],
+        if not math.isclose(sum(times[k][-1] for k in fields[:-3]), times["update_ms"][-1],
                             rel_tol=1e-6, abs_tol=1e-6):
             raise ValueError(f"Mismatched probe pass timings in {directory}")
     stats = {k: {"median": median(x), "p95": sorted(x)[math.ceil(.95*len(x))-1]}
              for k, x in times.items()}
     memory, = read_csv(directory / "live-memory.csv")
     for name, stride in (("probes", 1), ("hit_bytes", 64*48), ("direction_bytes", 64*12),
-                         ("radiance_bytes", 64*32), ("volume_bytes", 2880)):
+                         ("radiance_bytes", 64*32)):
         if int(memory[name]) != probes*stride:
             raise ValueError(f"Incorrect {name} in {directory}")
+    # Captures before placement and adaptive history remain readable.
+    strides = (2896, 2912) if "placement_bytes" in memory else (2880,)
+    if int(memory["volume_bytes"]) not in {probes * n for n in strides}:
+        raise ValueError(f"Incorrect probe volume size in {directory}")
+    placement_bytes = (16 + probes*16) if placements else 0
+    if int(memory.get("placement_bytes", 0)) != placement_bytes:
+        raise ValueError(f"Incorrect placement storage in {directory}")
     slots = int(memory["slots"])
     if slots not in (1, 2):
         raise ValueError("Unexpected number of frame slots")
     storage = slots*sum(int(memory[k]) for k in ("hit_bytes", "direction_bytes", "radiance_bytes"))
-    storage += 2*int(memory["volume_bytes"])
+    storage += 2*int(memory["volume_bytes"]) + slots*placement_bytes
     replay = read_csv(directory / "live-replay.csv")
     layers = ("hit_sky", "ray_sky", "ray_reflected", "ray_emission",
               "filter_light", "filter_distance", "filter_square")
@@ -102,6 +150,7 @@ def live_metrics(directory: Path, page: Path, passes: int, probes: int, control=
 
 
     return {"timing": stats, "updates": times["update_ms"], "bytes": storage, "probes": probes,
+            "placements": placements, "placementBytes": slots*placement_bytes,
             "disagreements": sum(int(x["above"]) for x in replay if x["field"] == "hit_sky"),
             "filterMax": max(float(x["max_scaled"]) for x in replay if x["field"].startswith("filter_")),
             "rays": {name: radiance("ray_" + name) for name in ("sky", "reflected", "emission")},
@@ -112,9 +161,11 @@ def live_metrics(directory: Path, page: Path, passes: int, probes: int, control=
 
 def feedback_metrics(directory, output, passes, probes, metrics, details):
     control = live_metrics(directory / "control", output, passes, probes, control=True)
-    if control["bytes"] != details["bytes"]:
+    states = details["placements"] is not None
+    if control["bytes"] + details["placementBytes"] != details["bytes"]:
         raise ValueError(f"Different feedback storage in {directory}")
-    for term in ("primary", "sky", "emitters", "specular"):
+    fixed = ("primary", "specular") if states else ("primary", "sky", "emitters", "specular")
+    for term in fixed:
         if metrics[term + "_control"] != metrics[term + "_on"]:
             raise ValueError(f"Feedback changed {term} in {directory}")
 
@@ -132,6 +183,9 @@ def feedback_metrics(directory, output, passes, probes, metrics, details):
         for source, side in (("control", "control"), ("feedback", "on")):
             for field, metric in (("luminance", "vulkan_luminance"), ("mae", "mae_rgb")):
                 value = row[f"{source}_{field}"]
+                # Only the feedback comparison shares both cold origins.
+                if row["update"] == 1 and states and side == "control":
+                    continue
                 if row["update"] in (1, passes):
                     target = cold if row["update"] == 1 else metrics[f"bounce_{side}"]
                     if not math.isclose(value, target[metric], rel_tol=1e-7):
@@ -146,14 +200,15 @@ def inspect(directory: Path, output: Path, hdr=False):
     summary = next((line for line in info if line.startswith("Probes ")), "")
     fields = summary.split()
     if not fields:
-        raise ValueError(f"Run path_trace with --probes, --live-probes or --probe-feedback first for {directory}")
+        raise ValueError(f"Run path_trace with --probes, --live-probes, --probe-feedback or --probe-states first for {directory}")
     w, h = map(int, re.search(r" --size (\d+)x(\d+)", info[1]).groups())
     grid = int(re.search(r" --grid (\d+)", info[1])[1])
     exposure = float(re.search(r" --exposure (\S+)", info[1])[1])
     rows = read_csv(directory / "probe-comparison.csv")
     metrics = {row["layer"]: values(row) for row in rows}
     options = info[1].rsplit('" --view ', 1)[1].split()
-    feedback = "--probe-feedback" in options
+    states = "--probe-states" in options
+    feedback = states or "--probe-feedback" in options
     live = feedback or "--live-probes" in options
     sides = (("off", "cold", "control", "on") if feedback else
              ("off", "cold", "on") if live else ("off", "on"))
@@ -192,8 +247,13 @@ def inspect(directory: Path, output: Path, hdr=False):
             image(f"{style}_{side}", f"probe-{style}-{side}", display=True)
     image("coverage", "probe-coverage")
     passes = int(fields[fields.index("passes")+1])
-    probes = math.prod(map(int, fields[1].split("x")))
-    details = live_metrics(directory, output, passes, probes) if live else None
+    size = list(map(int, fields[1].split("x")))
+    probes = math.prod(size)
+    volume_bytes = int(fields[fields.index("bytes")+1])
+    if volume_bytes not in {probes * n for n in (2880, 2896, 2912)} or (states and volume_bytes == probes*2880):
+        raise ValueError(f"Unexpected volume layout in {directory}")
+    placements = read_placements(directory, output, size, fields) if states else None
+    details = live_metrics(directory, output, passes, probes, placements=placements) if live else None
     if feedback:
         feedback_metrics(directory, output, passes, probes, metrics, details)
     label = LABELS.get(scene, scene)
@@ -202,7 +262,7 @@ def inspect(directory: Path, output: Path, hdr=False):
     return {"label": label, "scene": scene, "live": details, "width": w, "height": h, "grid": grid,
             "spp": int(final["spp"]), "exposure": exposure, "metrics": metrics, "coverage": coverage,
             "volume": fields[1], "spacing": float(fields[fields.index("spacing")+1]),
-            "passes": passes, "bytes": int(fields[fields.index("bytes")+1]),
+            "passes": passes, "bytes": volume_bytes,
             "seconds": float(fields[fields.index("study" if live else "fill")+1]), "images": images}
 
 
@@ -227,7 +287,8 @@ def main():
                 run["label"] += " · " + run["volume"].replace("x", "×")
             elif run["live"]:
                 if any(r["live"] and "control" in r["live"] for r in same_scene):
-                    run["label"] += " · " + ("Feedback" if "control" in run["live"] else "First hit")
+                    mode = "Feedback" if "control" in run["live"] else "First hit"
+                    run["label"] += " · " + ("Probe states" if run["live"]["placements"] else mode)
                 run["label"] += f" · {run['passes']:,} updates"
             else:
                 run["label"] += f" · {run['passes'] * 64:,} rays"

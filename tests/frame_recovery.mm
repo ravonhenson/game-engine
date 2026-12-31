@@ -99,14 +99,16 @@ int rejectedRays(VulkanState& state, const engine::Draw& draw) {
     CHECK(!mesh.acceleration);
     state.context.submit = reject;
     CHECK(frame() == VK_ERROR_OUT_OF_HOST_MEMORY);
-    CHECK(output.hits.empty() && output.directions.empty() && stats.submitted == before);
+    CHECK(output.hits.empty() && output.directions.empty() && output.placements.empty() &&
+          stats.submitted == before);
     CHECK(!stats.probe_rays.probes && (!mesh.acceleration || !mesh.acceleration->ready));
     CHECK(!volume.volume && !state.probeHistory.current);
     state.context.submit = submit;
     CHECK(frame() == VK_SUCCESS && stats.submitted == before + 1);
     CHECK(stats.probe_rays.built_meshes == 1 && stats.probe_rays.built_top);
     CHECK(volume.volume && !stats.probe_rays.history_submission);
-    CHECK(mesh.acceleration && mesh.acceleration->ready && output.hits.size() == 8 * 64);
+    CHECK(mesh.acceleration && mesh.acceleration->ready && output.hits.size() == 8 * 64 &&
+          output.placements.size() == 8);
     CHECK(frame() == VK_SUCCESS && !stats.probe_rays.built_meshes);
     if (stats.frames_in_flight == 2) {
         CHECK(stats.probe_rays.built_top);
@@ -114,14 +116,14 @@ int rejectedRays(VulkanState& state, const engine::Draw& draw) {
         const auto& b = *state.frames[1].rays;
         CHECK(a.topBuffer().handle != b.topBuffer().handle && a.hits.handle != b.hits.handle &&
               a.placements.handle != b.placements.handle && a.objects.handle != b.objects.handle &&
-              a.readback.handle != b.readback.handle);
+              a.readback.handle != b.readback.handle && a.locations.handle != b.locations.handle);
     }
     CHECK(frame() == VK_SUCCESS && !stats.probe_rays.built_top);
     const auto saved=volume.volume;
     const auto accepted=stats.submitted;
     const auto current=state.probeHistory.current;
     CHECK(stats.probe_rays.history_submission==accepted-1 && state.probeHistory.feedback);
-    update.feedback=false;
+    update.feedback = update.classify = false;
     ++request.settings.grid.counts[0];
     state.context.submit=reject;
     CHECK(frame()==VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -129,10 +131,27 @@ int rejectedRays(VulkanState& state, const engine::Draw& draw) {
           volume.volume==saved && state.probeHistory.submission==accepted);
     state.context.submit=submit;
     CHECK(state.probeHistory.feedback && stats.probe_rays.feedback_enabled);
-    update.feedback=true;
+    CHECK(state.probeHistory.classified && stats.probe_rays.classified &&
+          output.placements.size() == 8);
+    update.feedback = update.classify = true;
     --request.settings.grid.counts[0];
     CHECK(frame()==VK_SUCCESS && stats.probe_rays.history_submission==accepted);
     CHECK(state.probeHistory.current!=current && state.probeHistory.spare==current);
+    request.settings.grid = ProbeGrid::around({}, 1, {3, 3, 3}, 3);
+    CHECK(frame() == VK_SUCCESS);
+    const auto anchor   = stats.submitted;
+    const auto snapshot = state.probeHistory.tracked;
+    const auto source   = volume.volume;
+    request.settings.grid = ProbeGrid::around({1, 0, 0}, 1, {3, 3, 3}, 3);
+    light.environment = 0;
+    state.context.submit = reject;
+    CHECK(frame() == VK_ERROR_OUT_OF_HOST_MEMORY);
+    CHECK(stats.submitted == anchor && state.probeHistory.tracked == snapshot &&
+          state.probeHistory.settings.grid == source->grid() && volume.volume == source);
+    state.context.submit = submit;
+    CHECK(frame() == VK_SUCCESS && stats.probe_rays.history_submission == anchor &&
+          stats.probe_rays.exposed == 9 && stats.probe_rays.global_change);
+    CHECK(frame() == VK_SUCCESS && !stats.probe_rays.exposed && !stats.probe_rays.global_change);
     return 0;
 }
 

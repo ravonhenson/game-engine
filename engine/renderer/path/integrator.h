@@ -37,7 +37,10 @@ struct Bsdf {
     Vec3 sample(Sampler& rng) const;
 };
 
+std::vector<ProbeRayHit> traceProbes(const World&, unsigned workers, const ProbeRaySettings&,
+                                     std::span<const Vec3>);
 struct ProbeHit {
+    ProbeQuery query{};
     float distance = infinity;
     Vec3 emission{};  // Along the uniform probe ray.
     Vec3 localDirection{}, localConnection{};

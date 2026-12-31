@@ -43,6 +43,8 @@ struct RendererOptions {
     uint32_t frames_in_flight = 2;
     // Keep the per-material descriptor path available for compatibility checks.
     bool indexed_textures = true;
+    // Try Vulkan ray queries. Check stats().ray_queries after opening for availability.
+    bool probe_rays = false;
 };
 
 // Owns the window and its GPU resources. Handles are local to this instance.

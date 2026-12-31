@@ -12,8 +12,10 @@ VkResult Instancing::reserve(Resources& r, Slot slot, size_t bytes) {
     if (capacity_[slot] >= bytes) return VK_SUCCESS;
     // Preserve the bound descriptor if growing its replacement fails.
     Buffer next;
-    const auto size = std::bit_ceil(bytes);
-    VK_TRY(r.makeStream(next, size, slot == arguments ? VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT : 0));
+    const auto size          = std::bit_ceil(bytes);
+    VkBufferUsageFlags usage = slot == arguments ? VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT : 0;
+    if (slot == poses && r.rayQueries) usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    VK_TRY(r.makeStream(next, size, usage));
     auto& b = buffers_[slot];
     b.swap(next);
     capacity_[slot] = size;

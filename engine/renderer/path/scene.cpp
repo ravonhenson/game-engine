@@ -77,7 +77,9 @@ World::World(Scene&& scene, Stats& stats) : environment(scene.panorama) {
              "can differ.");
     std::vector<Bounds> boxes;
     std::vector<Instance> placements;
-    for (const Draw& d : scene.draws) {
+    require(scene.draws.size() < UINT32_MAX, "Too many source draws");
+    for (uint32_t index = 0; index < scene.draws.size(); ++index) {
+        const auto& d = scene.draws[index];
         require(!d.lod, "Select an explicit static mesh before tracing a draw with LOD");
         const auto& mat = d.material;
         validate(mat);
@@ -94,8 +96,8 @@ World::World(Scene&& scene, Stats& stats) : environment(scene.panorama) {
         const float det =
             dot(affine::column(m, 0), cross(affine::column(m, 1), affine::column(m, 2)));
         boxes.push_back(transformed(mesh.hierarchy.nodes[0].box, m));
-        placements.push_back(
-            {&mesh, m, *inv, mat, sets[mat.texture.id], d.cast_shadows, det < 0 ? -1.f : 1.f});
+        placements.push_back({&mesh, m, *inv, mat, sets[mat.texture.id], d.cast_shadows,
+                              det < 0 ? -1.f : 1.f, index, d.object_id, d.ray_mask});
         stats.triangles += mesh.triangles.size();
         if (mat.alpha.mode == AlphaMode::blend)
             note(stats,

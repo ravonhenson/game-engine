@@ -1,10 +1,13 @@
 # Applications use the same GLSL interfaces and compiler as the built-in passes.
 function(engine_compile_shaders target output_dir)
     set(outputs)
-    cmake_parse_arguments(SHADER "INDEXED" "" "" ${ARGN})
+    cmake_parse_arguments(SHADER "INDEXED;RAY_QUERY" "" "" ${ARGN})
     set(defines)
     if(SHADER_INDEXED)
         set(defines -DINDEXED_TEXTURES=1)
+    endif()
+    if(SHADER_RAY_QUERY)
+        list(APPEND defines --target-env=vulkan1.2)
     endif()
     foreach(source IN LISTS SHADER_UNPARSED_ARGUMENTS)
         cmake_path(ABSOLUTE_PATH source NORMALIZE)
@@ -40,11 +43,13 @@ engine_compile_shaders(shaders "${shader_output}"
 engine_compile_shaders(indexed_shaders "${shader_output}" INDEXED
     shaders/scene.vert shaders/scene.frag shaders/motion.vert shaders/motion.frag
     shaders/shadow_mask.vert shaders/shadow_mask.frag shaders/depth.vert shaders/transparency.frag)
-add_dependencies(shaders indexed_shaders)
+engine_compile_shaders(probe_ray_shaders "${shader_output}" RAY_QUERY shaders/probe_rays.comp shaders/probe_skin.comp)
+add_dependencies(shaders indexed_shaders probe_ray_shaders)
 
 add_library(engine STATIC
     engine.cpp
     package.cpp
+    vulkan/acceleration.cpp
     vulkan/asset_cache.cpp
     vulkan/clusters.cpp
     vulkan/context.cpp
@@ -56,7 +61,9 @@ add_library(engine STATIC
     vulkan/instancing.cpp
     vulkan/passes.cpp
     vulkan/pipelines.cpp
+    vulkan/probe_skin.cpp
     vulkan/profiler.cpp
+    vulkan/ray_queries.cpp
     vulkan/resources.cpp
     vulkan/swapchain.cpp
     vulkan/temporal.cpp

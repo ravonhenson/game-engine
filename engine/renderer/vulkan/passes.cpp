@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "engine/affine.h"
+#include "vulkan/ray_queries.h"
 #include "vulkan/shadow_tile.h"
 
 namespace gpu {
@@ -362,6 +363,10 @@ void Passes::record(const FrameGraph& graph, uint32_t imageIndex,
         graph.barriers(commandBuffer, i);
         using Op = FrameGraph::Operation;
         switch (graph.operation(step.id)) {
+            case Op::skinProbes: rays->recordSkin(commandBuffer, instances.palette()); break;
+            case Op::buildAcceleration: rays->recordBuild(commandBuffer); break;
+            case Op::traceProbes: rays->trace(commandBuffer); break;
+            case Op::readRays: rays->copy(commandBuffer); break;
             case Op::cull: instances.dispatch(commandBuffer); break;
             case Op::visibility: geometry.cull(commandBuffer, false); break;
             case Op::buildDraws: geometry.pack(commandBuffer, false); break;

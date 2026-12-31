@@ -83,13 +83,48 @@ int textureBoundary(VulkanState& state) {
     return 0;
 }
 
+int rejectedRays(VulkanState& state, const engine::Draw& draw) {
+    using namespace engine;
+    const auto submit = state.context.submit;
+    const auto& stats = state.stats;
+    const auto before = stats.submitted;
+    ProbeRayCapture output;
+    ProbeRayRequest request{{}, &output};
+    Lighting light;
+    light.probe_rays = &request;
+    auto frame = [&] { return state.drawFrame({}, {&draw, 1}, {}, light); };
+    const auto& mesh = state.resources.mesh(draw.mesh);
+    CHECK(!mesh.acceleration);
+    state.context.submit = reject;
+    CHECK(frame() == VK_ERROR_OUT_OF_HOST_MEMORY);
+    CHECK(output.hits.empty() && output.directions.empty() && stats.submitted == before);
+    CHECK(!stats.probe_rays.probes && (!mesh.acceleration || !mesh.acceleration->ready));
+    state.context.submit = submit;
+    CHECK(frame() == VK_SUCCESS && stats.submitted == before + 1);
+    CHECK(stats.probe_rays.built_meshes == 1 && stats.probe_rays.built_top);
+    CHECK(mesh.acceleration && mesh.acceleration->ready && output.hits.size() == 8 * 64);
+    CHECK(frame() == VK_SUCCESS && !stats.probe_rays.built_meshes);
+    if (stats.frames_in_flight == 2) {
+        CHECK(stats.probe_rays.built_top);
+        const auto& a = *state.frames[0].rays;
+        const auto& b = *state.frames[1].rays;
+        CHECK(a.topBuffer().handle != b.topBuffer().handle && a.hits.handle != b.hits.handle &&
+              a.placements.handle != b.placements.handle && a.objects.handle != b.objects.handle &&
+              a.readback.handle != b.readback.handle);
+    }
+    CHECK(frame() == VK_SUCCESS && !stats.probe_rays.built_top);
+    return 0;
+}
+
 int test(engine::profile::Detail detail, uint32_t slots) {
     using namespace engine;
     std::unique_ptr<platform::Window, decltype(&platform::destroy_window)> window(
         platform::create_window(320, 200, "Submission recovery"), platform::destroy_window);
     CHECK(window);
     VulkanState state;
-    CHECK(state.init(window.get(), true, nullptr, true, slots) == VK_SUCCESS);
+    const bool rays = detail == profile::Detail::cpu;
+    CHECK(state.init(window.get(), true, nullptr, true, slots, true, rays) == VK_SUCCESS);
+    CHECK(rays || !state.stats.ray_queries);
     CHECK(state.profiler.enable(state.context.device, detail) == VK_SUCCESS);
     // Repeating the same request is safe. A mode change needs a different query pool.
     CHECK(state.profiler.enable(state.context.device, detail) == VK_SUCCESS);
@@ -274,6 +309,7 @@ int test(engine::profile::Detail detail, uint32_t slots) {
     }
     if (stats.indexed_textures && slots == 2 && detail == profile::Detail::shadows)
         CHECK(textureBoundary(state) == 0);
+    if (stats.ray_queries) CHECK(rejectedRays(state, draws.front()) == 0);
     const auto last = stats.submitted;
     state.context.submit = loseDevice;
     CHECK(draw() == VK_ERROR_DEVICE_LOST);

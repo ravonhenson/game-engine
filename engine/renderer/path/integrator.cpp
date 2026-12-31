@@ -231,7 +231,8 @@ Sample integrate(const World& world, const Frame& frame, const Ray& camera, floa
         const uint32_t scattering = depth + uint32_t(probe != nullptr);
         Hit hit;
         ++counts.rays;
-        if (!world.intersect(ray, depth ? infinity : farT, rng, hit)) {
+        if (!world.intersect(ray, depth ? infinity : farT, rng, hit, Query::closest, nullptr,
+                             !depth && probe ? &probe->query : nullptr)) {
             if (frame.sky > 0) {
                 const float weight = depth ? power(pdf, world.environment.pdf(ray.direction)) : 1;
                 const auto value =

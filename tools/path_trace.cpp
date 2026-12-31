@@ -16,6 +16,7 @@
 #include "path_scenes.h"
 #ifdef PATH_VULKAN
 #include "probe_compare.h"
+#include "probe_ray_compare.h"
 #endif
 
 namespace {
@@ -31,7 +32,7 @@ constexpr auto usage =
     "[--size 320x180] [--view 1] [--samples 64] [--bounces 4] [--batch 16] [--seed 1] "
     "[--threads N] [--grid 1|2|4|8] [--exposure 1] [--studio] [--compare] [--no-validation] "
     "[--probes] [--probe-passes 1] [--probe-resolution 10] [--probe-frames N] [--checkpoints] "
-    "[--output NEW_DIR]";
+    "[--probe-rays] [--ray-pass 0] [--ray-decode-alpha] [--output NEW_DIR]";
 uint32_t number(std::string_view str, uint32_t min = 1, uint32_t max = UINT32_MAX) {
     uint32_t n{};
     const auto end    = str.data() + str.size();
@@ -45,13 +46,15 @@ struct Options {
     Settings settings;
     unsigned workers = 0, samples = 64, batch = 16, view = 1;
     bool studio = false, compare = false, checkpoints = false, validation = true;
-    bool probes          = false;
+    bool probes = false, probeRays = false, decodeAlpha = false;
+    uint32_t rayPass     = 0;
     uint32_t probePasses = 1, probeResolution = 10, probeFrames = 0;
     float exposure = 1;
     fs::path output;
     Options(int argc, char** argv) {
         if (argc < 2) throw std::invalid_argument(usage);
-        scene = argv[1];
+        bool resolutionGiven = false;
+        scene                = argv[1];
         if (scene == "room" || scene == "bounce") settings.width = settings.height = 256;
         for (int i = 2; i < argc; ++i) {
             const std::string_view flag = argv[i];
@@ -59,6 +62,10 @@ struct Options {
                 studio = true;
             else if (flag == "--compare")
                 compare = true;
+            else if (flag == "--ray-decode-alpha")
+                decodeAlpha = probeRays = true;
+            else if (flag == "--probe-rays")
+                probeRays = true;
             else if (flag == "--probes")
                 probes = compare = true;
             else if (flag == "--no-validation")
@@ -86,10 +93,12 @@ struct Options {
                 probes = compare = true;
             } else if (flag == "--probe-frames") {
                 probeFrames = number(argv[i]);
-                probes = compare = true;
+            } else if (flag == "--ray-pass") {
+                rayPass   = number(argv[i], 0);
+                probeRays = true;
             } else if (flag == "--probe-resolution") {
                 probeResolution = number(argv[i], 2, 64);
-                probes = compare = true;
+                resolutionGiven = true;
             } else if (flag == "--samples")
                 samples = number(argv[i]);
             else if (flag == "--batch")
@@ -112,11 +121,17 @@ struct Options {
             } else
                 throw std::invalid_argument(usage);
         }
+        if (!probeRays && (resolutionGiven || probeFrames)) probes = compare = true;
+        if (probeRays && (compare || checkpoints || settings.pixel_grid))
+            throw std::invalid_argument(
+                "--probe-rays compares intersections. Run --probes or camera comparisons "
+                "separately.");
         if (studio && (scene == "room" || scene == "bounce"))
             throw std::invalid_argument("--studio only applies to imported scenes");
-        if (!compare && !validation)
-            throw std::invalid_argument("--no-validation requires --compare");
+        if (!compare && !probeRays && !validation)
+            throw std::invalid_argument("--no-validation requires --compare or --probe-rays");
 #ifndef PATH_VULKAN
+        if (probeRays) throw std::invalid_argument("--probe-rays requires a graphics build");
         if (compare) throw std::invalid_argument("--compare requires a graphics build");
 #endif
         if (compare && !settings.pixel_grid) settings.pixel_grid = 1;
@@ -132,7 +147,7 @@ struct Options {
                 throw std::runtime_error("Output directory already exists");
             return output;
         }
-        const fs::path root = "build/benchmarks/path";
+        const fs::path root = probeRays ? "build/benchmarks/probe-rays" : "build/benchmarks/path";
         fs::create_directories(root);
         for (unsigned i = 1; i < 100000; ++i) {
             const auto next = root / ("run-" + std::to_string(i));
@@ -213,6 +228,54 @@ void compareImages(const fs::path& root, const Capture& rt, const PathTracer& tr
               << bounced / full.count << "\n";
 }
 
+#ifdef PATH_VULKAN
+int probeRayStudy(const Options& o, Scene scene, const ModelInfo& info, Lighting light,
+                  const char* panorama) {
+    const auto& s = o.settings;
+    Engine app;
+    RendererOptions options;
+    options.validation = o.validation;
+    options.probe_rays = true;
+    if (!app.open(int(s.width), int(s.height), "Probe traversal comparison", {}, nullptr, panorama,
+                  options))
+        throw std::runtime_error("Could not open the ray comparison renderer");
+    if (!app.stats().ray_queries) {
+        std::cerr << "Vulkan ray queries unavailable. Ordinary rendering and --probes remain "
+                     "available.\n";
+        return 77;
+    }
+    // Fixtures can have anonymous materials. Give each one an explicit ID in
+    // the shared snapshot before either backend builds its hierarchy.
+    for (auto& d : scene.draws) {
+        if (!d.object_id) d.object_id = ObjectId::create();
+        if (!d.material.material_id) d.material.material_id = MaterialId::create();
+    }
+    const auto decoded = o.decodeAlpha ? rays::decodeAlpha(scene) : 0;
+    const auto draws   = app.upload_scene(scene);
+    if (draws.empty()) throw std::runtime_error(app.asset_error());
+    const ProbeRaySettings settings{fitProbes(info, o.probeResolution), s.seed, o.rayPass};
+    const auto root  = o.directory();
+    auto gpu         = rays::capture(app, draws, info.views[o.view - 1].camera, light, settings,
+                                     o.probeFrames, root);
+    gpu.decodedAlpha = decoded;
+    rays::validate(root, scene, settings, gpu);
+    PathTracer tracer(std::move(scene), o.workers);
+    if (rays::report(root, o.scene, settings, tracer, gpu).directionErrors)
+        throw std::runtime_error("GPU ray directions differ from the CPU sampling pattern");
+    std::ofstream command(root / "run.txt", std::ios::app);
+    command << "path_trace " << std::quoted(o.scene) << " --probe-rays --probe-resolution "
+            << o.probeResolution << " --seed " << s.seed << " --ray-pass " << o.rayPass
+            << " --view " << o.view << " --size " << s.width << "x" << s.height;
+    if (o.workers) command << " --threads " << o.workers;
+    if (o.probeFrames) command << " --probe-frames " << o.probeFrames;
+    if (o.decodeAlpha) command << " --ray-decode-alpha";
+    if (o.studio) command << " --studio";
+    if (!o.validation) command << " --no-validation";
+    command << "\n";
+    return 0;
+}
+#endif
+
 int run(const Options& o) {
     const auto start = Clock::now();
     ModelInfo info;
@@ -221,6 +284,9 @@ int run(const Options& o) {
     auto scene           = load(o, info, lighting, panorama);
     lighting.exposure    = o.exposure;
     if (o.view > info.views.size()) throw std::invalid_argument("View out of range");
+#ifdef PATH_VULKAN
+    if (o.probeRays) return probeRayStudy(o, std::move(scene), info, lighting, panorama);
+#endif
     const auto& camera = info.views[o.view - 1].camera;
     const auto& s      = o.settings;
     std::cout << "Scene " << o.scene << "   view " << o.view << "   " << s.width << "x" << s.height

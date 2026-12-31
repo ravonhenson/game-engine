@@ -1,0 +1,590 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Probe ray inspector · Renderer</title>
+<style>
+:root{color-scheme:dark;--bg:#0d1216;--panel:#141c22;--edge:#2b3942;--dim:#a2b3bf;--ink:#eff6fa;--mint:#84e5c3;--blue:#8fbcff;--gold:#ffcd78;--flag:#ff8e86}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.42 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1610px;width:95%;margin:22px auto}
+h1,h2,p{margin:0}h1{font-size:clamp(28px,3vw,37px);font-weight:620;letter-spacing:-.04em}h2{font-size:16px;font-weight:600}
+small,.sub{font-size:13px;color:var(--dim)}
+header,nav,.bar,.line,.row,.key,.group,.meta{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+header,.bar,.line,.meta{justify-content:space-between}
+.eyebrow{color:var(--mint);text-transform:uppercase;letter-spacing:.14em;font-size:11px;font-weight:650}
+button,input,select{font:inherit;color:inherit;cursor:pointer;accent-color:var(--mint)}
+button,select{padding:7px 12px;background:#1b2730;border:1px solid #354651;border-radius:6px;font-size:13px}
+button:hover,select:hover{border-color:var(--mint)}
+button:disabled{cursor:default;opacity:.45}button[aria-pressed=true]{color:#0b2821;background:var(--mint);border-color:var(--mint);font-weight:630}
+:focus-visible{outline:2px solid white;outline-offset:3px}
+nav{gap:6px}
+a{color:var(--mint);text-underline-offset:3px}
+.stats{display:grid;grid-template-columns:repeat(5,1fr);margin:17px 0 14px;padding:15px 0;gap:4px;background:var(--panel);border:1px solid var(--edge);border-radius:10px}
+.stat{border-left:1px solid var(--edge);padding:0 18px}
+.stat:first-child{border:none}
+#largest{padding:0;border:none;background:none;text-decoration:underline;text-underline-offset:3px;color:var(--mint)}
+#gap{color:var(--gold);font-size:12px;min-height:17px}
+.stat strong{display:block;font-size:23px;font-weight:575;letter-spacing:-.025em;margin:2px 0}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) 364px;gap:14px}
+.panel{border-radius:10px;border:1px solid var(--edge);background:var(--panel);overflow:hidden;min-width:0}
+.viewport{display:flex;flex-direction:column}
+.bar{padding:12px 15px}
+.bar label{display:flex;align-items:center;gap:7px;font-size:13px;color:var(--dim)}
+.group{gap:6px}
+#stage{position:relative;background:radial-gradient(ellipse at 48% 40%,#192732,#0b1118);min-height:450px;flex:1;border-block:1px solid var(--edge);isolation:isolate}
+canvas{position:absolute;width:100%;height:100%;inset:0;touch-action:none;cursor:grab}
+canvas:active{cursor:grabbing}
+#status{position:absolute;inset:0;display:grid;place-items:center;background:#0d151eef;z-index:1;font-size:15px;text-align:center;padding:20px}
+#status[hidden]{display:none}
+.key{gap:15px;font-size:12px;color:var(--dim)}
+.key i{display:inline-block;height:8px;width:8px;border-radius:50%;background:var(--mint);margin-right:5px}
+.key .sky{border:1px solid var(--blue);background:none}.key .flag{background:var(--flag)}.key .active{background:var(--gold)}
+aside section{padding:13px 16px}aside section+section{border-top:1px solid var(--edge)}
+aside button{padding:4px 9px}
+.axes{margin:10px 0 4px;display:grid;grid-template-columns:14px minmax(0,1fr) 44px;align-items:center;gap:6px 10px;font-size:13px}
+.axes input{min-width:0;width:100%;margin:2px 0}.axes output{text-align:right;color:var(--dim)}
+#lanes{display:grid;grid-template-columns:repeat(8,1fr);gap:5px;margin:11px 0 3px}
+#lanes button{font:12px/1.1 ui-monospace,monospace;padding:5px 0;border-color:#2f655d;background:#21473f;color:#a8f0d3;border-radius:4px}
+#lanes button.sky{border-color:#364e68;background:#172637;color:#9fc7ff}
+#lanes button.flag{border-color:#a75c5d;background:#592e32;color:#ffbcad}
+#lanes button[aria-pressed=true]{background:var(--gold);color:#372714;border-color:var(--gold);font-weight:bold}
+#lanes button:hover{border-color:white}
+table{width:100%;border-spacing:0;margin-top:7px;font-size:12px}
+th,td{padding:3px 0;text-align:right;font-weight:450}
+th:first-child{text-align:left;color:var(--dim)}
+thead th{font-weight:630}
+td{font-family:ui-monospace,Consolas,monospace}
+tr.bad td,.bad{color:var(--flag)}
+#agreement{font-size:12px}#world,#direction{font-family:ui-monospace,Consolas,monospace;font-size:12px}
+#legend{color:var(--dim)}
+.audit{margin-top:14px;padding:15px 18px}.audit p{margin-top:8px;max-width:1180px}
+.meta{margin-top:14px;color:var(--dim);font-size:13px;gap:8px 16px}.meta a{margin-left:8px}
+#filters{max-width:195px}
+#readout{min-height:135px}
+@media(min-width:881px) and (max-height:1020px){
+main{margin-top:12px}h1{font-size:29px}.stats{margin:10px 0;padding:9px 0}.stat strong{font-size:20px;margin:0}
+aside section{padding:9px 14px}#lanes{gap:3px;margin-top:6px}#lanes button{padding:3px 0}
+.axes{gap:3px 9px;margin-top:6px}table{margin-top:3px}th,td{padding:2px 0}.bar{padding:9px 13px}
+}
+@media(max-width:1100px){.layout{grid-template-columns:minmax(0,1fr) 322px}.stat{padding:0 11px}.stat strong{font-size:20px}.bar{gap:8px;padding:10px}aside section{padding:11px 13px}.bar button,.bar select{padding:6px 9px}}
+@media(max-width:880px){.layout{grid-template-columns:1fr}#stage{min-height:clamp(325px,60vw,520px)}.stats{grid-template-columns:repeat(3,1fr);row-gap:11px}.stat:nth-child(4){border:none}aside{display:grid;grid-template-columns:1fr 1fr}aside section+section{border:0}aside section:nth-child(2){grid-row:span 2}}
+@media(max-width:620px){main{margin:15px auto}aside{display:block}.stats{grid-template-columns:1fr 1fr}.stat:nth-child(odd){border:none}.stat:nth-child(even){border-left:1px solid var(--edge)}.stat:last-child{grid-column:span 2}.stat strong{font-size:18px}button,select{padding:6px 9px}.sub,small{font-size:12px}.key{gap:9px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div><div class="eyebrow">Renderer &nbsp; / &nbsp; DDGI &nbsp; / &nbsp; 02</div>
+<h1>Probe ray inspector</h1><p class="sub">Each point marks a first hit. Select a probe to follow its 64 rays.</p></div>
+<nav id="scenes" aria-label="Scene"></nav>
+</header>
+<div class="stats" id="stats"></div>
+<div class="layout">
+<div class="panel viewport">
+<div class="bar">
+<div class="group"><button id="gpu" aria-pressed="true">GPU</button><button id="cpu" aria-pressed="false">CPU replay</button></div>
+<label>Color by <select id="color"><option value="surface">Object</option><option value="normal">Normal</option><option value="distance">Ray length</option><option value="errors">Differences</option></select></label>
+<div class="group"><label><input id="all" type="checkbox" checked>64 rays</label><label><input id="front" type="checkbox" checked>Front faces</label><button id="focus">Focus probe</button><button id="reset">Reset view</button></div>
+</div>
+<div id="stage">
+<canvas id="cloud" tabindex="0" aria-label="3D ray hits. Drag to orbit. Scroll to zoom. Click an endpoint to select its ray."></canvas>
+<div id="status" role="status">Opening capture…</div>
+</div>
+<div class="bar"><div class="key"><span><i></i>Hit</span><span><i class="sky"></i>Sky</span><span><i class="flag"></i>Difference</span><span><i class="active"></i>Selected</span></div>
+<small>Drag to orbit · Scroll to zoom · Shift + drag to pan</small></div>
+</div>
+<aside class="panel">
+<section>
+<div class="line"><h2 id="probe">Probe</h2><button id="center">Center</button></div>
+<div class="axes">
+<label for="x">X</label><input id="x" type="range" min="0"><output id="ix" for="x"></output>
+<label for="y">Y</label><input id="y" type="range" min="0"><output id="iy" for="y"></output>
+<label for="z">Z</label><input id="z" type="range" min="0"><output id="iz" for="z"></output>
+</div>
+<small id="world"></small>
+</section>
+<section>
+<div class="line"><h2>Rays</h2><small id="local"></small></div>
+<div id="lanes" aria-label="Rays"></div>
+</section>
+<section>
+<div class="line"><h2 id="lane">Ray</h2><span id="agreement"></span></div>
+<table><thead><tr><th>First surface</th><th>GPU</th><th>CPU</th></tr></thead><tbody id="readout"></tbody></table>
+<small id="direction"></small><div id="gap"></div>
+</section>
+</aside>
+</div>
+<section class="panel audit">
+<div class="line"><div class="group"><h2>Inspect differences</h2><small id="count"></small></div>
+<div class="group"><select id="filters" aria-label="Type of difference"></select>
+<button id="prev">← Previous</button><button id="next">Next →</button></div></div>
+<p id="legend"></p>
+<p class="sub" id="details"></p>
+<div class="meta"><span id="data"></span><span><a id="metrics">Metrics</a><a id="errors">Flagged rays</a><a id="timing">Timings</a><a id="command">Run log</a></span></div>
+</section>
+</main>
+<script>
+"use strict";
+const runs=/*RAY_RUNS*/[];
+</script>
+<!--RAY_PAYLOADS-->
+<script>
+const $=id=>document.getElementById(id);
+const names=['Hit or sky','Distance','Object','Primitive','Material','Mask','Normal or face','Barycentric'];
+const axes=['x','y','z'].map($), canvas=$('cloud'), ctx=canvas.getContext('2d');
+const num=n=>n.toLocaleString('en-US'), ms=n=>n===null?'—':n.toFixed(3)+' ms';
+const rgb=(r,g,b)=>0xff000000|(b<<16)|(g<<8)|r;
+const palette=[[125,157,191],[162,194,211],[139,158,184],[242,137,114],[93,204,175],
+               [224,194,149],[174,171,241],[244,173,101],[107,196,227],[254,229,168]];
+const mix=(a,b,t)=>a+(b-a)*t;
+const asText=(tag,value,klass='')=>{const e=document.createElement(tag);e.className=klass;e.textContent=value;return e};
+const pressed=(e,b)=>e.setAttribute('aria-pressed',b);
+const filters=$('filters'), lanes=$('lanes');
+let pending=0,run,m,G,C,dirs,flags,points,filtered=[],which=0,selected=0,lane=0;
+let yaw=0,pitch=0,zoom=1,focus=false,panX=0,panY=0,drag=null;
+let home=[1,0,0];
+let frame=0,dirty=true,projection,buffer,depth,ids,ends=[],marks=[];
+const current=()=>which?C:G;
+const cell=i=>[i%m.width,Math.floor(i/m.width)%m.height,Math.floor(i/(m.width*m.height))];
+const center=()=>[(m.width-1)/2,(m.height-1)/2,(m.depth-1)/2];
+const local=i=>{const c=center();return cell(i).map((x,j)=>x-c[j])};
+const size=()=>Math.max(m.width,m.height,m.depth);
+function loadStats(){
+    const s=$('stats');
+    s.replaceChildren();
+    function stat(label,value,detail){
+        const e=document.createElement('div');
+        e.className='stat';
+        e.append(asText('small',label),asText('strong',value),asText('small',detail));
+        s.append(e);
+    }
+    stat('Probe grid',[m.width,m.height,m.depth].join(' × '),num(m.probes)+' probes');
+    stat('Rays traced',num(m.rays),num(m.gpu_hits)+' GPU hits');
+    stat('Hit or sky agreement',m.hit_miss?((m.rays-m.hit_miss)/m.rays*100).toFixed(4)+'%':'100%',num(m.hit_miss)+' disagreements');
+    stat('Distance differences',num(m.distance),'Above tolerance');
+    if(m.distance){
+        const worst=asText('button','Largest gap ↗');worst.id='largest';
+        worst.onclick=()=>{
+            let id=-1,delta=-1;
+            for(let i=0;i<m.rays;i++)if(flags[i]&2){
+                const gap=Math.abs(G.a[i*12+3]-C.a[i*12+3]);
+                if(gap>delta){id=i;delta=gap}
+            }
+            if(id<0)return;
+            filters.value='2';filterRays();
+            reset(id>>6);choose(id>>6,id%64);
+            $('all').checked=false;draw();
+        };
+        s.lastChild.lastChild.replaceWith(worst);
+    }
+    stat('GPU trace median',ms(run.median),run.frames?num(run.frames)+' frames · p95 '+ms(run.p95):'No steady timing');
+    $('data').textContent=num(m.meshes)+' meshes · '+num(m.instances)+' placements · '+num(m.triangles)+' triangles · '+
+        (m.hit_bytes/1048576).toFixed(1)+' MiB of hits · First build '+ms(run.build);
+    for(const [id,name] of Object.entries({metrics:'ray-comparison.csv',errors:'ray-errors.csv',timing:'ray-timing.csv',command:'run.txt'}))
+        $(id).href=run.folder+'/'+name;
+    const tol=Number(m.tolerance.toPrecision(3));
+    $('details').textContent='The CPU replays the GPU directions. Compare distance within '+tol+
+        ' × max(1, CPU distance) and normal and barycentric components within '+tol+
+        '. The largest GPU hit reconstruction error is '+m.reconstruction_max.toExponential(2)+
+        ' world units. Pass '+m.pass+' · Seed '+m.seed+'.';
+    $('legend').textContent=num(m.different)+' rays flagged. '+num(m.same_distance_different_id)+
+        ' hit a different object or triangle at the same depth within tolerance. '+
+        num(m.barycentric)+' differ in coordinates on the same triangle. Categories can overlap.';
+    filters.replaceChildren();
+    const all=[['Any difference',255,m.different],...names.map((s,i)=>[s,1<<i,
+        m[['hit_miss','distance','object','primitive','material','mask','normal','barycentric'][i]]])];
+    for(const [label,bit,n] of all) {
+        const option=new Option(label+' · '+num(n),bit);
+        option.disabled=!n;
+        filters.add(option);
+    }
+    filters.value='255';
+    filterRays();
+}
+function filterRays(){
+    filtered=[];
+    const bits=Number(filters.value);
+    for(let i=0;i<m.rays;i++)if(flags[i]&bits)filtered.push(i);
+    $('prev').disabled=$('next').disabled=!filtered.length;
+}
+function jump(dir){
+    if(!filtered.length)return;
+    const id=selected*64+lane;
+    const i=dir>0?filtered.find(n=>n>id):filtered.findLast(n=>n<id);
+    const next=i===undefined?filtered[dir>0?0:filtered.length-1]:i;
+    choose(next>>6,next%64);
+}
+function compare(){
+    const n=selected*64+lane,f=flags[n],i=n*12;
+    $('lane').textContent='Ray '+lane;
+    const tags=names.filter((_,j)=>f&(1<<j));
+    $('agreement').textContent=tags.length?tags.join(' · '):'Within tolerance';
+    $('agreement').className=f?'bad':'sub';
+    const body=$('readout');
+    body.replaceChildren();
+    function row(title,bits,format){
+        const tr=document.createElement('tr');
+        if(f&bits)tr.className='bad';
+        tr.append(asText('th',title));
+        for(const {u,a} of [G,C])tr.append(asText('td',a[i+3]<0?(title==='Distance'?'Sky':'—'):format(a,u)));
+        body.append(tr);
+    }
+    row('Distance',3,a=>a[i+3].toPrecision(8));
+    row('Draw / triangle',12,(a,u)=>u[i+4]+' / '+u[i+5]);
+    row('Object',G.u[i+6]===C.u[i+6]?0:4,(a,u)=>u[i+6]);
+    row('Material',16,(a,u)=>u[i+7]);
+    row('Alpha · mask',32,(a,u)=>run.alpha[u[i+4]]+' · '+u[i+11].toString(16).toUpperCase());
+    row('Face',G.u[i+10]===C.u[i+10]?0:64,(a,u)=>u[i+10]?'Front':'Back');
+    row('Normal',64,a=>[0,1,2].map(j=>a[i+j].toFixed(2)).join(' '));
+    for(let k=0;k<2;k++)body.lastChild.children[k+1].title=[0,1,2].map(j=>[G,C][k].a[i+j].toPrecision(8)).join('  ');
+    row('Barycentric U',128,a=>a[i+8].toFixed(7));
+    row('Barycentric V',128,a=>a[i+9].toFixed(7));
+    $('direction').textContent='Dir  '+[0,1,2].map(k=>dirs[3*n+k].toFixed(4)).join('  ');
+    const gap=Math.abs(G.a[i+3]-C.a[i+3]);
+    $('gap').textContent=f&1?'One ray reached the sky.':f&2?'Distance gap '+gap.toPrecision(5)+' · Coral ring marks other hit':f&64?
+        'Largest normal component gap '+Math.max(...[0,1,2].map(j=>Math.abs(G.a[i+j]-C.a[i+j]))).toPrecision(4):'';
+    const idx=filtered.indexOf(n);
+    $('count').textContent=idx<0?num(filtered.length)+' selected by filter':num(idx+1)+' of '+num(filtered.length);
+}
+function choose(i,k){
+    if(!m)return;
+    selected=i;
+    const coords=cell(i),shape=[m.width,m.height,m.depth],record=current();
+    const origin=coords.map((x,j)=>Math.fround([m.origin_x,m.origin_y,m.origin_z][j]+Math.fround(x*m.spacing)));
+    $('world').textContent='Origin  '+origin.map(x=>x.toFixed(3)).join('  ');
+    $('probe').textContent='Probe '+num(i);
+    axes.forEach((el,j)=>{
+        el.max=shape[j]-1;el.value=coords[j];
+        $('i'+el.id).textContent=coords[j]+' / '+el.max;
+    });
+    if(k===undefined) {
+        k=0;
+        let best=-Infinity;
+        for(let j=0;j<64;j++){
+            const n=i*64+j;
+            const t=record.a[12*n+3];
+            const room=run.scene==='room'||run.scene==='bounce';
+            const score=t<0?-2:room?dirs[3*n+1]:t*(.8+.2*dirs[3*n+1]);
+            if(score>best){best=score;k=j}
+        }
+    }
+    lane=k;
+    let hits=0;
+    for(let j=0;j<64;j++){
+        const b=lanes.children[j],n=64*i+j,hit=record.a[n*12+3]>=0;
+        b.className=flags[n]?'flag':hit?'':'sky';
+        pressed(b,lane===j);
+        if(hit)hits++;
+        b.title='Ray '+j+' · '+(hit?'Hit':'Sky')+(flags[n]?' · Flagged':'');
+        b.setAttribute('aria-label',b.title);
+    }
+    $('local').textContent=hits+' hits · '+(64-hits)+' sky';
+    compare();draw(focus);
+}
+function reset(originIndex){
+    zoom=1;yaw=run.scene==='room'||run.scene==='bounce'?-.31:.56;
+    pitch=run.scene==='room'||run.scene==='bounce'?.24:.42;
+    focus=false;panX=panY=0;
+    pressed($('focus'),false);
+    // Use the measured hit bounds. Wide exterior grids can be mostly sky.
+    const {cy,sy,cp,sp,s}=camera(),{a}=current();
+    let l=Infinity,r=-Infinity,t=Infinity,b=-Infinity;
+    for(let n=0;n<m.rays;n++){
+        if(a[12*n+3]<0)continue;
+        const x=points[3*n],y=points[3*n+1],z=points[3*n+2];
+        const u=s*(cy*x-sy*z),v=s*(sp*(sy*x+cy*z)-cp*y);
+        l=Math.min(l,u);r=Math.max(r,u);t=Math.min(t,v);b=Math.max(b,v);
+    }
+    if(originIndex!==undefined){
+        const [x,y,z]=local(originIndex);
+        const u=s*(cy*x-sy*z),v=s*(sp*(sy*x+cy*z)-cp*y);
+        l=Math.min(l,u);r=Math.max(r,u);t=Math.min(t,v);b=Math.max(b,v);
+    }
+    if(r>l&&b>t){
+        zoom=Math.min(3,.87*canvas.width/(r-l),.88*canvas.height/(b-t));
+        panX=-(r+l)*.5*zoom/canvas.width;panY=-(b+t)*.5*zoom/canvas.height;
+    }
+    home=[zoom,panX,panY];
+    draw();
+}
+function pickCenter(){
+    const i=Math.floor(m.width/2)+m.width*(Math.floor(m.height/2)+m.height*Math.floor(m.depth/2));
+    choose(i);
+}
+// Positions relative to the grid center, measured in probe spacings. Use the
+// captured directions, including when viewing the CPU replay.
+function endpoints(){
+    const a=current().a, c=center();
+    points=new Float32Array(m.rays*3);
+    for(let p=0;p<m.probes;p++){
+        const [x,y,z]=cell(p);
+        for(let n=64*p;n<64*(p+1);n++){
+            const t=a[n*12+3]/m.spacing;
+            if(t<0)continue;
+            points[n*3]=x-c[0]+dirs[n*3]*t;
+            points[n*3+1]=y-c[1]+dirs[n*3+1]*t;
+            points[n*3+2]=z-c[2]+dirs[n*3+2]*t;
+        }
+    }
+}
+function camera(){
+    const w=canvas.width,h=canvas.height;
+    const [x,y,z]=focus?local(selected):[0,0,0];
+    const cy=Math.cos(yaw),sy=Math.sin(yaw),cp=Math.cos(pitch),sp=Math.sin(pitch);
+    const s=Math.min(w,h)*.77*zoom/size();
+    const dx=w*(.5+panX)-s*(cy*x-sy*z);
+    const dy=h*(.5+panY)-s*(sp*sy*x-cp*y+sp*cy*z);
+    return {cy,sy,cp,sp,s,dx,dy,project:([a,b,c])=>[dx+s*(cy*a-sy*c),dy+s*(sp*sy*a-cp*b+sp*cy*c)]};
+}
+function raster(){
+    const w=canvas.width,h=canvas.height,N=w*h;
+    if(!buffer||buffer.width!==w||buffer.height!==h){
+        buffer=ctx.createImageData(w,h);
+        depth=new Float32Array(N);
+        ids=new Int32Array(N);
+    }
+    const pix=new Uint32Array(buffer.data.buffer);
+    depth.fill(-Infinity);pix.fill(0);ids.fill(-1);marks=[];
+    const {cy,sy,cp,sp,s,dx,dy}=projection=camera();
+    const {a,u}=current(),front=$('front').checked;
+    const mode=$('color').value,rough=drag&&drag.moved,step=rough?5:1;
+    const span=size(),bits=Number(filters.value);
+    const r=rough?1:Math.max(1,Math.min(3,Math.round(h/540)));
+    for(let n=0;n<m.rays;n+=step){
+        const j=n*12,t=a[j+3];
+        if(t<0)continue;
+        const x=points[3*n],y=points[3*n+1],z=points[3*n+2];
+        const vz=sy*x+cy*z;
+        const px=Math.round(dx+s*(cy*x-sy*z)),py=Math.round(dy+s*(sp*vz-cp*y));
+        if(px<r||py<r||px>=w-r||py>=h-r)continue;
+        if(mode==='errors'&&(flags[n]&bits))marks.push([px,py,n]);
+        const sign=u[j+10]?1:-1,nx=sign*a[j],ny=sign*a[j+1],nz=sign*a[j+2];
+        if(front&&cp*(sy*nx+cy*nz)+sp*ny<=0)continue;
+        const d=cp*vz+sp*y,base=py*w+px;
+        let col;
+        if(mode==='normal')col=rgb((1+a[j])*127,(1+a[j+1])*127,(1+a[j+2])*127);
+        else if(mode==='distance'){
+            const q=Math.min(1,t/(span*m.spacing));
+            col=rgb(mix(85,255,q),mix(218,149,q),mix(209,93,q));
+        }else if(mode==='errors'){
+            const lum=Math.max(27,Math.min(92,58+45*d/span));
+            col=rgb(lum*.71,lum*.93,lum*1.16);
+        }else{
+            const c=palette[u[j+4]%palette.length];
+            const v=Math.max(.27,Math.min(1,.56+.36*Math.max(0,-nx*.42+ny*.78+nz*.45)+.29*d/span));
+            col=rgb(c[0]*v,c[1]*v,c[2]*v);
+        }
+        for(let oy=-r;oy<=r;oy++)for(let ox=-r;ox<=r;ox++){
+            if(ox*ox+oy*oy>r*r+.5)continue;
+            const index=base+oy*w+ox;
+            if(depth[index]<d){depth[index]=d;pix[index]=col;ids[index]=n}
+        }
+    }
+    for(const [px,py,n] of marks){
+        for(let v=-2;v<=2;v++)for(let u=-2;u<=2;u++){
+            const k=(py+v)*w+px+u;
+            if(k<0||k>=N||u*u+v*v>4)continue;
+            pix[k]=rgb(255,104,93);ids[k]=n;
+        }
+    }
+}
+function line(a,b,color,width){
+    ctx.beginPath();ctx.moveTo(...a);ctx.lineTo(...b);
+    ctx.lineWidth=width;ctx.strokeStyle=color;ctx.stroke();
+}
+function dot(p,r,color,hollow=false){
+    ctx.beginPath();ctx.arc(...p,r,0,Math.PI*2);
+    if(!hollow){ctx.fillStyle=color;ctx.fill()}
+    ctx.lineWidth=1.3;ctx.strokeStyle=hollow?color:'#101822';ctx.stroke();
+}
+function overlay(){
+    const {project}=projection;
+    const origin=local(selected),base=project(origin),c=center();
+    const scale=canvas.width/canvas.clientWidth;
+    const corners=Array.from({length:8},(_,k)=>project(c.map((v,j)=>k&(1<<j)?v:-v)));
+    for(let k=0;k<8;k++)for(let j=0;j<3;j++)if(!(k&(1<<j)))
+        line(corners[k],corners[k|(1<<j)],'#acccf533',scale*.8);
+    ends=[];
+    const a=current().a;
+    for(let k=0;k<64;k++){
+        const n=selected*64+k,hit=a[n*12+3]>=0;
+        const end=hit?project(points.subarray(n*3,n*3+3)):
+            project(origin.map((q,j)=>q+size()*.38*dirs[3*n+j]));
+        ends[k]=end;
+    }
+    function ray(k){
+        const n=selected*64+k,hit=a[n*12+3]>=0,end=ends[k],chosen=k===lane;
+        const col=chosen?'#ffcd78':flags[n]?'#ff8278':hit?'#80f0c3':'#8fbcff';
+        ctx.setLineDash(hit?[]:[5*scale,5*scale]);
+        if(chosen)line(base,end,'#11161fca',4.8*scale);
+        line(base,end,col+(chosen?'ff':'a8'),(chosen?2.5:1.15)*scale);
+        ctx.setLineDash([]);
+        dot(end,(chosen?5:3)*scale,col,!hit);
+        if(chosen&&flags[n]){
+            const other=which?G:C, d=other.a[n*12+3]/m.spacing;
+            if(d>=0){
+                const alt=project(origin.map((q,j)=>q+dirs[n*3+j]*d));
+                line(end,alt,'#12171e',scale*5);
+                line(end,alt,'#ff9586',scale*2);
+                dot(alt,7*scale,'#101822',true);dot(alt,9*scale,'#101822',true);
+                dot(alt,8*scale,'#ff9586',true);
+            }
+        }
+    }
+    if($('all').checked)for(let i=0;i<64;i++)if(i!==lane)ray(i);
+    ray(lane);dot(base,6*scale,'#ffffff');dot(base,10*scale,'#ffffffb8',true);
+    ctx.save();ctx.scale(scale,scale);
+    ctx.fillStyle='#c9d6e0';ctx.font='12px system-ui';
+    ctx.fillText((which?'CPU':'GPU')+'  /  '+num(which?m.cpu_hits:m.gpu_hits)+' hits',14,23);
+    ctx.fillStyle='#97afc3';
+    ctx.fillText('Dashed sky rays shortened for display',14,canvas.clientHeight-15);
+    ctx.restore();
+}
+function draw(rebuild=true){
+    if(!m||!points)return;
+    dirty=dirty||rebuild;
+    if(frame)return;
+    frame=requestAnimationFrame(paint);
+}
+function sizeCanvas(){
+    const scale=Math.min(devicePixelRatio||1,1.6);
+    const w=Math.max(1,Math.round(canvas.clientWidth*scale));
+    const h=Math.max(1,Math.round(canvas.clientHeight*scale));
+    if(canvas.width!==w||canvas.height!==h){
+        canvas.width=w;canvas.height=h;dirty=true;
+    }
+}
+function paint(){
+    frame=0;
+    if(!points)return;
+    // Changing the intrinsic size clears the backing store. Resize and
+    // repopulate together so a new layout never displays an empty frame.
+    sizeCanvas();
+    if(dirty)raster();
+    dirty=false;
+    ctx.putImageData(buffer,0,0);
+    overlay();
+}
+function pick(e){
+    if(!ids)return;
+    const rect=canvas.getBoundingClientRect(),scale=canvas.width/rect.width;
+    const x=Math.round((e.clientX-rect.left)*scale),y=Math.round((e.clientY-rect.top)*scale);
+    let nearest=9*scale,ray=-1;
+    ends.forEach(([a,b],i)=>{if(!$('all').checked&&i!==lane)return;const d=Math.hypot(a-x,b-y);if(d<nearest){nearest=d;ray=i}});
+    if(ray>=0){choose(selected,ray);return}
+    let best=-1;
+    for(let j=-5;j<=5;j++)for(let i=-5;i<=5;i++){
+        const n=ids[(y+j)*canvas.width+x+i],d=Math.hypot(i,j);
+        if(n>=0&&d<nearest){best=n;nearest=d}
+    }
+    if(best>=0)choose(best>>6,best%64);
+}
+async function openScene(index){
+    const token=++pending;
+    const status=$('status');
+    status.hidden=false;
+    status.textContent='Opening '+runs[index].label+'…';
+    [...$('scenes').children].forEach((e,i)=>pressed(e,i===index));
+    try{
+        if(!window.DecompressionStream)throw Error('Open this page in a recent browser with gzip support.');
+        const text=$('capture'+index).textContent;
+        const bytes=Uint8Array.fromBase64?Uint8Array.fromBase64(text):Uint8Array.from(atob(text),c=>c.charCodeAt(0));
+        const stream=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+        const data=await new Response(stream).arrayBuffer();
+        if(token!==pending)return;
+        const old=m;
+        run=runs[index];m=run.m;
+        const sameGrid=old&&['width','height','depth','spacing','origin_x','origin_y','origin_z','pass','seed']
+            .every(field=>old[field]===m[field]);
+        const n=m.rays;
+        if(data.byteLength!==109*n)throw Error('Incomplete capture.');
+        G={a:new Float32Array(data,0,12*n),u:new Uint32Array(data,0,12*n)};
+        C={a:new Float32Array(data,48*n,12*n),u:new Uint32Array(data,48*n,12*n)};
+        for(let j=0;j<C.u.length;j++)C.u[j]^=G.u[j];
+        dirs=new Float32Array(data,96*n,n*3);
+        flags=new Uint8Array(data,108*n,n);
+        endpoints();
+        loadStats();sizeCanvas();
+        if(sameGrid){
+            choose(selected,lane);
+            draw();
+        }else{
+            $('all').checked=true;
+            reset();pickCenter();
+        }
+        cancelAnimationFrame(frame);paint();
+        status.hidden=true;
+        document.title=run.label+' · Probe ray inspector';
+    }catch(error){
+        if(token===pending){status.hidden=false;status.textContent='Cannot open capture. '+error.message}
+    }
+}
+function display(i){
+    if(!m)return;
+    which=i;
+    pressed($('gpu'),!i);pressed($('cpu'),i);
+    endpoints();choose(selected,lane);draw();
+}
+function orbit(x,y){
+    yaw+=x;pitch=Math.min(1.56,Math.max(-1.56,pitch+y));draw();
+}
+canvas.onpointerdown=e=>{
+    if(!m||drag)return;
+    canvas.setPointerCapture(e.pointerId);
+    drag={id:e.pointerId,x:e.clientX,y:e.clientY,pan:e.shiftKey||e.button===1,moved:false};
+};
+canvas.onpointermove=e=>{
+    if(!drag||e.pointerId!==drag.id)return;
+    const x=e.clientX-drag.x,y=e.clientY-drag.y;
+    if(!drag.moved&&Math.abs(x)+Math.abs(y)<3)return;
+    drag.x=e.clientX;drag.y=e.clientY;drag.moved=true;
+    if(drag.pan){panX+=x/canvas.clientWidth;panY+=y/canvas.clientHeight;draw()}
+    else orbit(-x*.009,y*.009);
+};
+canvas.onpointerup=e=>{
+    if(!drag||e.pointerId!==drag.id)return;
+    if(!drag.moved)pick(e);
+    drag=null;draw();
+};
+canvas.onpointercancel=()=>{drag=null;draw()};
+function zoomBy(factor){zoom=Math.max(.38,Math.min(18,zoom*factor));draw()}
+canvas.addEventListener('wheel',e=>{
+    e.preventDefault();
+    zoomBy(Math.exp(Math.max(-.32,Math.min(.32,-e.deltaY*.0018))));
+},{passive:false});
+canvas.onkeydown=e=>{
+    const keys={ArrowLeft:()=>orbit(-.1,0),ArrowRight:()=>orbit(.1,0),
+        ArrowUp:()=>orbit(0,.1),ArrowDown:()=>orbit(0,-.1),
+        '+':()=>zoomBy(1.15),'-':()=>zoomBy(1/1.15),Home:()=>reset()};
+    if(keys[e.key]&&m){e.preventDefault();keys[e.key]()}
+};
+runs.forEach((r,i)=>{
+    const btn=asText('button',r.label);
+    btn.onclick=()=>openScene(i);$('scenes').append(btn);
+});
+for(let k=0;k<64;k++){
+    const btn=asText('button',k);
+    btn.onclick=()=>choose(selected,k);lanes.append(btn);
+}
+axes.forEach(e=>e.oninput=()=>{
+    if(m)choose(+axes[0].value+m.width*(+axes[1].value+m.height*+axes[2].value),lane);
+});
+$('gpu').onclick=()=>display(0);$('cpu').onclick=()=>display(1);
+$('color').onchange=$('front').onchange=()=>draw();
+$('all').onchange=()=>draw(false);
+$('reset').onclick=()=>{if(m)reset()};
+$('center').onclick=()=>{if(m)pickCenter()};
+$('focus').onclick=()=>{
+    if(!m)return;
+    focus=!focus;pressed($('focus'),focus);
+    [zoom,panX,panY]=focus?[home[0]*2.2,0,0]:home;draw();
+};
+filters.onchange=()=>{filterRays();jump(1);draw()};
+$('prev').onclick=()=>jump(-1);$('next').onclick=()=>jump(1);
+new ResizeObserver(()=>draw()).observe(canvas);
+openScene(0);
+</script>
+</body>
+</html>

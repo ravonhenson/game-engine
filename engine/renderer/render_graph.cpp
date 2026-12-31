@@ -8,7 +8,8 @@ namespace {
 using enum Access;
 
 bool writes(Access a) {
-    return a == colorWrite || a == depthWrite || a == computeWrite || a == transferWrite;
+    return a == colorWrite || a == depthWrite || a == computeWrite || a == accelerationWrite ||
+           a == transferWrite;
 }
 
 bool supports(const Resource& r, Access a) {
@@ -30,6 +31,9 @@ bool supports(const Resource& r, Access a) {
         case vertexRead:
         case indirectRead:
         case transferWrite:
+        case accelerationInput:
+        case accelerationWrite:
+        case rayQueryRead:
         case hostRead: return f == Format::buffer;
         default: return false;
     }

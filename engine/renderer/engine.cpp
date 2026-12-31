@@ -52,7 +52,7 @@ bool Engine::open(int width, int height, const char* title, std::span<const Effe
         next->state->pipelines.effects.push_back({program});
     const auto result =
         next->state->init(next->window, true, environment ? &sky : nullptr, options.validation,
-                          options.frames_in_flight, options.indexed_textures);
+                          options.frames_in_flight, options.indexed_textures, options.probe_rays);
     if (result != VK_SUCCESS) {
         std::cerr << "Renderer initialization failed (" << result << ")\n";
         return false;
@@ -165,6 +165,7 @@ bool Engine::render(const Camera& camera, std::span<const Draw> objects, PointLi
                     Lighting lighting, const char* capture, const InstanceScene& instances,
                     HdrImage* hdr, TemporalImage* temporal) {
     if (!impl) return false;
+    if (lighting.probe_rays && !impl->state->stats.ray_queries) return false;
     if (lighting.lighting_view > LightingView::probe_coverage ||
         (lighting.probes &&
          lighting.probes->data().size_bytes() > impl->state->resources.maxStorageBytes))

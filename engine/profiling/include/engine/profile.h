@@ -135,7 +135,19 @@ struct TextureMemory {
 struct Uploads {
     uint64_t batches = 0, meshes = 0, images = 0, bytes = 0, probe_volumes = 0;
 };
+// The last accepted dispatch. Count a mesh once per distinct pose, including off-camera geometry.
+struct ProbeRayStats {
+    uint32_t probes{}, meshes{}, instances{}, built_meshes{};
+    uint32_t posed_meshes{},
+        skinned_vertices{};  // Active variants and vertices updated this submit.
+    bool built_top{}, readback{}, descriptors_updated{};
+    uint64_t
+        surface_bytes_written{};  // Host writes to the probe direction basis and surface table.
+    uint64_t bottom_bytes{}, top_bytes{}, scratch_bytes{}, hit_bytes{};
+};
 struct RendererStats {
+    bool ray_queries = false;
+    ProbeRayStats probe_rays{};
     bool indexed_textures      = false;  // Nonuniform sampled image arrays for built-in materials.
     bool gpu_geometry          = false;  // Multi-draw, GPU counts and nonzero firstInstance.
     uint32_t frames_in_flight  = 0;

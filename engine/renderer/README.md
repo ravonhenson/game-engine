@@ -265,7 +265,7 @@ The tracer casts local light shadows and lets emissive geometry light other surf
 
 ## Diffuse probe lighting
 
-The first [DDGI step](../../docs/RENDERER_ROADMAP.md#ddgi-build-order) is an optional static volume and a world-space lookup. The CPU fill is for validation and offline use. Gameplay can leave `Lighting::probes` empty. The Vulkan device requires no ray tracing extensions for either path. The planned live update pass will require hardware ray tracing.
+The first [DDGI step](../../docs/RENDERER_ROADMAP.md#ddgi-build-order) is an optional static volume and a world-space lookup. The CPU fill is for validation and offline use. Gameplay can leave `Lighting::probes` empty. The Vulkan device requires no ray tracing extensions for either path. The optional [GPU ray pass](#gpu-probe-rays) requires ray queries.
 
 ### Supplying a volume
 
@@ -314,6 +314,50 @@ Use [the six-scene comparison](../../docs/RENDER_BENCHMARKS.md#diffuse-probe-mea
 | `reflected_specular` | `reflected_specular` | Remaining reflected specular, including the environment |
 
 `LightingView::probe_coverage` returns coverage in red, presence of a visible neighbor in green and clamped weight in blue. Read views from `HdrImage` before exposure and display mapping. Toon and zine previews use their actual resolves. The [CPU tests](../../tests/probe_volume_test.cpp) include independent emitter and reflection integrals, a thin partition, seams, deterministic workers and film independence. [GPU tests](../../tests/probe_rendering.cpp) check pixel parity, slot reuse, replacement, blocked sky, clustered versus all lights and both geometry paths.
+
+## GPU probe rays
+
+[DDGI step 2](../../docs/RENDERER_ROADMAP.md#ddgi-build-order) traces first intersections. It leaves the lit frame and any supplied `ProbeVolume` unchanged. Hit lighting, the 0.97 history blend and feedback are subsequent steps. The [ray inspector](../../docs/RENDER_BENCHMARKS.md#probe-ray-measurements) compares the actual query records with the CPU tracer.
+
+### Opting in
+
+The ordinary renderer and CPU-filled probes work without ray tracing. Set `RendererOptions::probe_rays` **before** opening to request Vulkan [ray queries](https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_ray_query.html). The [device selection](vulkan/context.cpp) checks acceleration structures, ray queries, deferred host operations, buffer addresses, descriptor indexing and the vertex format. A device without these features can open the ordinary renderer. Check `stats().ray_queries` before attaching a request. An explicit request on an unsupported renderer fails without submitting a frame.
+
+```cpp
+#include "engine/engine.h"
+#include "engine/probe_rays.h"
+
+bool start(engine::Engine& app) {
+    engine::RendererOptions options;
+    options.probe_rays = true;
+    return app.open(1280, 720, "Renderer", {}, nullptr, nullptr, options);
+}
+
+bool draw(engine::Engine& app, const engine::Camera& camera,
+          std::span<const engine::Draw> draws, const engine::InstanceScene& actors,
+          engine::Lighting light, engine::ProbeGrid grid, uint32_t rotation) {
+    engine::ProbeRayRequest query{{grid, 156, rotation}};
+    light.probe_rays = app.stats().ray_queries ? &query : nullptr;
+    return app.render(camera, draws, {}, light, nullptr, actors);
+}
+```
+
+Supply a valid [grid](include/engine/probe_volume.h) in the same world space as the draws. The request is borrowed through `render()`. The caller controls the seed and pass. Increment the pass on accepted updates for a new rotation. With `readback == nullptr`, records stay in a frame-local storage buffer. For synchronous diagnostics, point `query.readback` at an `engine::ProbeRayCapture` before rendering. Only a capture waits for the ray results and returns both hits and exact directions.
+
+### Geometry and synchronization
+
+- The [hierarchy builder](vulkan/acceleration.cpp) reads original indexed mesh pages. Each immutable mesh revision caches a bottom-level acceleration structure (BLAS). Repeated placements share it. Edits to generated geometry invalidate the affected BLAS. The top-level structure (TLAS) contains all submitted placements, even outside the camera or shadow range. Ordinary draws use their original mesh and populations use the near mesh, independent of visible LOD.
+- [Skinning](shaders/probe_skin.comp) reads the same joint palette as rasterization. A frame slot owns positions and a BLAS per active mesh and pose. A changed palette updates the affected positions and geometry before rebuilding the TLAS. Rigid motion alone changes placement data. A change to the set or order of poses can also invalidate cached variants.
+- Each retired slot owns its writable buffers, descriptors and TLAS. Static slots reuse the hierarchy, surface table and image bindings. Material changes update the table or descriptors. Opacity mode changes that affect forced opacity, visibility masks and transforms can also require a TLAS build. The engine publishes a newly built hierarchy only after queue submission succeeds.
+- The [graph](vulkan/frame_graph.cpp) orders optional skinning, hierarchy construction, tracing and optional diagnostic copies. The builder packs BLAS storage into pages and batches [builds](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdBuildAccelerationStructuresKHR.html) into disjoint scratch ranges with barriers between batches and before the TLAS. The 32 MiB batch budget expands for an individual larger build. Asset transfers remain in the upload command buffer.
+
+### Interpreting the records
+
+The [compute shader](shaders/probe_rays.comp) runs one group of 64 lanes for every probe. It rotates a shared Fibonacci sphere using the seed, grid index and pass. The closest eligible triangle wins in either winding. A draw participates when `settings.mask & draw.ray_mask` is nonzero. Masked surfaces use the alpha cutoff. Blended surfaces use a reproducible random threshold keyed by the ray, draw and source primitive. Both use bilinear repeat at mip zero and include material and enabled vertex opacity.
+
+[ProbeRayHit](include/engine/probe_rays.h) is 48 bytes. Index `probe * 64 + lane` uses the grid's X-fastest order. A negative distance is a miss within the requested range. A hit contains world distance, the world geometric normal facing the probe, original winding, ray mask, draw and source triangle indices, object and material IDs and weights for vertices 1 and 2. The remaining weight is `1 - u - v`. Population entries follow ordinary draws. Repeated placements retain their own object IDs. Assign stable IDs in application data when identity must survive submission reordering.
+
+The hit buffer costs 3,072 bytes per probe per active slot and must fit the device's storage buffer range. Capture adds 12 bytes per ray for directions plus staging and CPU copies. Inspect `stats().probe_rays` for the last submitted counts, builds, buffer sizes, skinned vertices, surface writes and descriptor updates. `PathTracer::trace_probe_rays` accepts the same settings and optional captured directions. It leaves the camera film unchanged. For animated comparisons, freeze the CPU snapshot to the submitted pose as in the [GPU tests](../../tests/probe_ray_rendering.cpp).
 
 ## Directional shadows
 

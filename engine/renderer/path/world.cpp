@@ -39,11 +39,12 @@ MeshData::MeshData(assets::Geometry&& data, Stats& stats) : geometry(std::move(d
 }
 
 bool World::intersect(const Ray& ray, float distance, Sampler& rng, Hit& hit, Query query,
-                      const Hit* target) const {
+                      const Hit* target, const ProbeQuery* probe) const {
     hit = {};
     top.traverse(ray, distance, [&](uint32_t start, uint32_t count) {
         for (uint32_t i = start; i < start + count; ++i) {
             const auto& obj = instances[i];
+            if (probe && !(probe->mask & obj.ray_mask)) continue;
             if ((query == Query::deltaShadow || query == Query::fromLight) && !obj.casts) continue;
             // Leave the local direction unnormalized. t remains world distance
             // through nonuniform scale, reflection and shear.
@@ -59,7 +60,15 @@ bool World::intersect(const Ray& ray, float distance, Sampler& rng, Hit& hit, Qu
                     const Hit candidate{&obj, j, bary};
                     if (obj.material.alpha.mode != AlphaMode::opaque) {
                         const float a = coverage(candidate);
-                        if (a <= 0 || (a < 1 && rng.next() >= a)) continue;
+                        if (a <= 0) continue;
+                        if (a < 1) {
+                            const float xi =
+                                probe
+                                    ? uniform(scramble(probe->key ^ scramble(obj.draw_index) ^
+                                                       (mesh.triangles[j].first / 3 * 0x85ebca6bu)))
+                                    : rng.next();
+                            if (xi >= a) continue;
+                        }
                     }
                     hit      = candidate;
                     distance = bary.t;

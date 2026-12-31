@@ -11,7 +11,7 @@ Run these from the repository root in PowerShell. The three scenes and six mater
 
 Right-drag to look around, use WASD to move and Q/E to go down or up. Hold Shift for speed. C cycles the asset's cameras, R resets the current view, L compares clustered and all-lights shading, T switches between spatial and temporal AA, V cycles the [temporal diagnostics](#temporal-rendering-measurements) and Esc exits. Sponza has six cameras. The Bistro scenes each have one.
 
-See [reference path tracing measurements](#reference-path-tracing-measurements) for a fixed-camera HDR lighting comparison. See [GPU-driven geometry measurements](#gpu-driven-geometry-measurements) for camera and shadow comparisons against the unculled renderer.
+See [reference path tracing measurements](#reference-path-tracing-measurements) for a fixed-camera HDR lighting comparison. See [GPU-driven geometry measurements](#gpu-driven-geometry-measurements) for camera and shadow comparisons against the unculled renderer. The [probe ray inspector](#probe-ray-measurements) compares intersections across the full scene without depending on camera visibility.
 
 ## Compare builds
 
@@ -144,7 +144,7 @@ The [renderer guide](../engine/renderer/README.md#scope-of-the-reference) lists 
 
 ## Diffuse probe measurements
 
-[DDGI step 1](../engine/renderer/README.md#diffuse-probe-lighting) uses the existing CPU path tracer to fill a static volume. Vulkan evaluates the eight-corner lookup in the scene pass. The comparison and the ordinary game path both work without hardware ray tracing. Live GPU updates start in the [next steps](RENDERER_ROADMAP.md#ddgi-build-order).
+[DDGI step 1](../engine/renderer/README.md#diffuse-probe-lighting) uses the existing CPU path tracer to fill a static volume. Vulkan evaluates the eight-corner lookup in the scene pass. The comparison and the ordinary game path both work without hardware ray tracing. [GPU probe tracing](#probe-ray-measurements) is available separately. Live lighting and blending follow in the [DDGI build order](RENDERER_ROADMAP.md#ddgi-build-order).
 
 ### Quick comparison
 
@@ -177,7 +177,7 @@ Start-Process "$study/review.html"
 
 ### Checking the optional hardware requirement
 
-On the test machine, the Khronos Profiles layer hid all 12 advertised ray-tracing, ray-query, acceleration-structure and related micromap extensions from Vulkan. `vulkaninfo` still listed `VK_KHR_swapchain`. The clustered light, frame slot, probe rendering and probe comparison tests passed in that environment. All 35 engine and sandbox shader modules passed `spirv-val` for Vulkan 1.3. None declared a ray tracing or ray query capability. The physical device was an RTX 4070 SUPER. A GPU without RT hardware remains untested.
+On the test machine, the Khronos Profiles layer hid all 12 advertised ray-tracing, ray-query, acceleration-structure and related micromap extensions from Vulkan. `vulkaninfo` still listed `VK_KHR_swapchain`. The clustered light, frame slot, probe rendering and probe comparison tests passed in that environment. At the step 1 checkpoint all 35 engine and sandbox shader modules passed `spirv-val` for Vulkan 1.3. None declared a ray tracing or ray query capability. The physical device was an RTX 4070 SUPER. A GPU without RT hardware remains untested.
 
 ### One pass with 64 rays per probe
 
@@ -248,6 +248,74 @@ $timing = "build/benchmarks/probes/timing-$(Get-Date -Format yyyyMMdd-HHmmss)"
 .\build\win\path_trace.exe bounce --probes --size 640x360 --grid 2 --samples 4 --seed 156 --bounces 8 --probe-resolution 20 --probe-frames 240 --no-validation --output "$timing/bounce"
 .\build\win\path_trace.exe bistro --probes --size 320x180 --grid 4 --samples 16 --seed 156 --bounces 6 --probe-resolution 32 --probe-frames 240 --no-validation --output "$timing/bistro"
 ```
+
+## Probe ray measurements
+
+[DDGI step 2](../engine/renderer/README.md#gpu-probe-rays) tests first intersections. The GPU traces 64 rays from every probe, including probes outside or inside geometry. The CPU tracer replays the exact captured directions. The point cloud in the [offline inspector](../tools/probe_ray_review.py) comes from those hit distances. Lighting still uses the existing raster path and any fixed probe snapshot.
+
+### Reproduce a comparison
+
+Run from the repository root with a graphics build. The rooms require no downloads. A renderer without ray queries exits this benchmark with code 77 before creating a run directory. The [static probe comparison](#diffuse-probe-measurements) still works on that path.
+
+```powershell
+cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" && cmake --build build\win --parallel --target path_trace'
+$study = "build/benchmarks/probe-rays/check-$(Get-Date -Format yyyyMMdd-HHmmss)"
+foreach ($scene in "room","bounce") {
+    .\build\win\path_trace.exe $scene --size 416x416 --probe-rays --probe-resolution 20 --threads 12 --seed 156 --probe-frames 240 --no-validation --output "$study/$scene"
+    if ($LASTEXITCODE -ne 0) { throw "Probe comparison exited with $LASTEXITCODE" }
+}
+python -B tools/probe_ray_review.py "$study/room" "$study/bounce" --output "$study/review.html"
+Start-Process "$study/review.html"
+```
+
+For the imported assets use `--size 320x180` and the longest axis from the table below as `--probe-resolution`. Supply each new run directory to the Python tool before `--output`. Review files embed the measurements and use the browser's gzip decoder. The supplementary CSV links point to the original directories. Both commands refuse to overwrite a previous result.
+
+- Drag to orbit, scroll to zoom, Shift-drag to pan. Use the sliders or pick an endpoint. Choose **GPU** or **CPU replay**. **Front faces** filters out surfaces facing away from the viewer in the point cloud. All 64 selected rays remain available. Dashed sky segments are shortened for display.
+- At the initial panel-room view (probe 4,210, ray 18), switch to **Point light room**. The same ray hits the ceiling. Matching grids, seeds and passes retain the selection. In **Bistro** choose **Largest gap** to see the two endpoints of the masked-surface outlier. **Differences** colors the flagged points. Use the filter and **Next** to isolate a specific field.
+- The first frame returns hits and directions. `--ray-pass N` selects the rotation, starting at zero. `--probe-frames N` adds 24 warm-up frames and N timed frames, each with a new rotation and no readback. Omit `--no-validation` for correctness testing. Use a separate run for `--probes`, which measures lookup and lighting.
+- `ray-comparison.csv`, `ray-errors.csv`, `ray-draws.csv` and `ray-timing.csv` contain metrics, per-ray flags, source identities and submission timings. `run.txt` includes the command. The little-endian files `gpu-rays.bin` and `cpu-rays.bin` use the [48-byte record](../engine/renderer/include/engine/probe_rays.h) (`<ffffIIIIffII` in Python). `directions.bin` uses three floats per ray. Index by `64 * probe + lane`.
+
+### Traversal results
+
+Windows Release, Ryzen 7 3700X, GeForce RTX 4070 SUPER, driver 596.49. Seed 156, pass 0, 12 CPU workers, view 1. Imported scenes retain their usual texture encoding. Across **3,302,656 rays** there were **zero hit versus sky disagreements** and zero visibility mask mismatches. The CPU and GPU agreed on 1,760,359 hits and 1,542,297 sky misses. All 64 directions at each probe were also checked against the independent CPU rotation. The maximum vector difference was 1.19e-6. Reconstructing GPU hits from their source vertices and barycentric weights agreed with the ray endpoints to within 3.46e-5 world units.
+
+The [report](../tools/probe_ray_compare.h) flags distance discrepancies above `0.00002 × max(1, CPU distance)`, normal or barycentric component differences above 0.00002, and any differences in identities, face orientation or masks. Coordinates are comparable only on the same draw and triangle. **Ties** count differing draw or triangle IDs within the depth tolerance. **Flagged** counts each ray once. The categories can overlap. Max Δ includes different surfaces.
+
+| Scene | Grid | Rays | Hits | Flagged | Ties | Distance | Barycentric | Max Δ distance |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Panel room | 20×20×20 | 512,000 | 381,983 | 2,560 | 2,534 | 0 | 26 | 4.47e-6 |
+| Point room | 20×20×20 | 512,000 | 381,983 | 2,560 | 2,534 | 0 | 26 | 4.47e-6 |
+| Flight Helmet | 18×32×18 | 663,552 | 277,056 | 71 | 0 | 0 | 71 | 2.82e-6 |
+| Sponza | 28×17×19 | 578,816 | 399,503 | 1,343 | 1 | 4 | 1,338 | 8.24e-2 |
+| Bistro | 31×11×32 | 698,368 | 196,818 | 1,469 | 90 | 48 | 1,323 | 6.12e+0 |
+| Bistro interior | 20×11×24 | 337,920 | 123,016 | 471 | 233 | 46 | 196 | 2.58e-4 |
+
+An independent pass over the binaries reproduced all 8,474 flagged records. Of the 98 distance discrepancies, five exceeded 0.1% of grid spacing. The validation captures and the timing captures had byte-identical directions, hits and error rows.
+
+- In each room all 2,534 ties came from coincident box bottoms and floor surfaces. Both tracers returned the same depth within tolerance, but they can choose different IDs and normals there. The panel adds one placement and two triangles. Exactly 7,837 of the 512,000 rays changed in each backend. All changed from the ceiling to the panel in front of it. A point light has no mesh.
+- In Bistro, probe 6,105 lane 49 reached draw 77 at 56.3623 on the GPU and 50.2458 on the CPU. The nearer triangle uses an opacity mask. The four Sponza outliers crossed stochastic blend thresholds. At the reported GPU triangle coordinates, CPU opacity was within 0.0007 of each decision threshold.
+- Repeat with `--ray-decode-alpha` to expand BC3 base maps for masked and blended draws using the CPU decoder before upload. The CPU hit files and directions stayed identical. This removed the Bistro outlier and all four original Sponza depth flags. One different Sponza ray crossed its threshold. Max Δ fell to 0.0016251 in Bistro and 0.015377 in Sponza. The interior retained 46 distance flags. This control changes the texture path and uses more memory. The main table retains the original compressed assets.
+
+### Probe ray timings
+
+GPU timestamps in ms. The first build includes BLAS and TLAS construction. Copy is the first diagnostic GPU transfer, excluding CPU waits, replay and file output. The trace columns cover the 240 warmed passes only. Both frame slots reused the hierarchy and surface data without asset uploads, descriptor updates or readbacks. BLAS size sums the individual storage requirements. Hit memory is per slot and excludes captured directions, hierarchy storage and scratch.
+
+| Scene | Meshes / objects | Placed triangles | BLAS MiB | Hits MiB | First build | Copy | Trace median | Trace p95 | Trace max |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Panel room | 3 / 10 | 7,972 | 0.28 | 23.44 | 0.258 | 2.321 | 0.052 | 1.065 | 1.304 |
+| Point room | 3 / 9 | 7,970 | 0.28 | 23.44 | 0.261 | 2.499 | 0.052 | 1.027 | 1.199 |
+| Flight Helmet | 6 / 6 | 94,722 | 6.34 | 30.38 | 0.564 | 3.007 | 0.104 | 1.158 | 1.398 |
+| Sponza | 405 / 405 | 3,746,988 | 251.09 | 26.50 | 9.243 | 2.798 | 0.250 | 0.267 | 0.304 |
+| Bistro | 1,591 / 1,591 | 2,829,207 | 191.86 | 31.97 | 9.215 | 3.165 | 0.340 | 0.407 | 0.757 |
+| Bistro interior | 2,062 / 2,062 | 1,043,075 | 71.49 | 15.47 | 3.928 | 1.532 | 0.135 | 0.215 | 0.800 |
+
+The light scenes showed substantial timing variation. In 360-frame repeats the panel room measured 0.139 / 1.796 ms at 416×416 and 0.137 / 1.678 ms at 960×960 (median / p95). Flight Helmet measured 0.216 / 2.165 ms at 320×180 and 0.246 / 2.136 ms at 1280×720. The room's first 60 steady frames had a median near 0.053 ms. Later groups were slower. Graphics clocks sampled during these processes varied from 210 to 2,565 MHz. Sampling included asset loading and CPU replay, so it cannot establish the cause of a particular spike. At 1280×720 the Sponza, Bistro and interior trace medians were 0.264, 0.358 and 0.158 ms. Every repeat retained the same binary records. These timings cover traversal alone. Future lighting and blending have separate costs.
+
+### Additional checks
+
+- A 41×41×41 room grid with `--ray-pass 71` traced 4,410,944 rays across 68,921 groups. The split dispatch had zero hit/sky and distance flags.
+- [CPU checks](../tests/probe_ray_reference.cpp) cover analytic distances, masks, worker determinism and replay input validation. [GPU checks](../tests/probe_ray_rendering.cpp) cover alpha, mirrored and sheared transforms, rigid and skinned placements, edits during flight, handle reuse and identical raster HDR with tracing toggled. [Recovery](../tests/frame_recovery.mm) rejects a real recording and verifies the retry in both slot configurations. The [export test](../tests/probe_ray_tool.py) unpacks the inspector data and checks both binary records byte for byte.
+- With all 12 advertised RT-related extensions hidden by Vulkan Profiles, a requested ray renderer opened on the ordinary path. It rejected an explicit trace and successfully drew without one. The command-line tool returned 77. Fixed probes, clustered lights, slot and recovery tests passed. All 37 shader modules passed `spirv-val`. Only the optional probe shaders use physical buffer addresses, and only the ray shader declares ray queries. Physical non-RT hardware, macOS and Linux remain untested.
 
 ## GPU-driven geometry measurements
 

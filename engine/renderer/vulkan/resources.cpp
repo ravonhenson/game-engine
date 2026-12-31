@@ -44,6 +44,11 @@ void Allocation::release(VkDevice device) {
 Buffer::~Buffer() {
     reset();
 }
+VkDeviceAddress Buffer::address() const {
+    const VkBufferDeviceAddressInfo info{.sType  = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+                                         .buffer = handle};
+    return vkGetBufferDeviceAddress(device, &info);
+}
 void Buffer::swap(Buffer& other) noexcept {
     std::swap(static_cast<Allocation&>(*this), static_cast<Allocation&>(other));
     std::swap(device, other.device);
@@ -75,13 +80,17 @@ void Image::reset() {
 }
 
 VkResult Resources::allocate(Allocation& allocation, VkMemoryRequirements req,
-                             VkMemoryPropertyFlags flags) {
+                             VkMemoryPropertyFlags flags, bool addressable) {
     VkPhysicalDeviceMemoryProperties props;
     vkGetPhysicalDeviceMemoryProperties(physical, &props);
     for (uint32_t i = 0; i < props.memoryTypeCount; i++) {
         if ((req.memoryTypeBits & (1u << i)) &&
             (props.memoryTypes[i].propertyFlags & flags) == flags) {
+            const VkMemoryAllocateFlagsInfo address{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+                .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
             const VkMemoryAllocateInfo info{.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                            .pNext = addressable ? &address : nullptr,
                                             .allocationSize  = req.size,
                                             .memoryTypeIndex = i};
             VkDeviceMemory memory{};
@@ -103,19 +112,21 @@ VkResult Resources::makeBuffer(Buffer& buffer, VkDeviceSize size, VkBufferUsageF
     VK_TRY(vkCreateBuffer(device, &info, nullptr, &buffer.handle));
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(device, buffer.handle, &req);
+    const bool addressable = (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0;
     constexpr auto mapped =
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     // Staging writes and CPU reads of GPU counters suffer on uncached host memory.
     // Prefer cached coherent pages when available, keeping the portable fallback.
     if (host && (usage & (VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT))) {
-        const auto result = allocate(buffer, req, mapped | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        const auto result =
+            allocate(buffer, req, mapped | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, addressable);
         if (result == VK_SUCCESS)
             return vkBindBufferMemory(device, buffer.handle, buffer.memory, 0);
         if (result != VK_ERROR_FEATURE_NOT_PRESENT && result != VK_ERROR_OUT_OF_DEVICE_MEMORY &&
             result != VK_ERROR_OUT_OF_HOST_MEMORY)
             return result;
     }
-    VK_TRY(allocate(buffer, req, host ? mapped : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+    VK_TRY(allocate(buffer, req, host ? mapped : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, addressable));
     return vkBindBufferMemory(device, buffer.handle, buffer.memory, 0);
 }
 VkResult Resources::makeImage(Image& image, VkExtent2D extent, VkFormat format,
@@ -439,10 +450,18 @@ VkResult Resources::place(Mesh& mesh, VkDeviceSize bytes) {
     const auto target   = std::min(maxSize, (1u << 20) << std::min<size_t>(arena.size(), 5));
     auto page           = std::make_shared<MeshPage>();
     const auto capacity = std::max<VkDeviceSize>(bytes, target);
+    VkBufferUsageFlags rays =
+        rayQueries ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                         VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR
+                   : 0;
     VK_TRY(makeBuffer(page->buffer, capacity,
                       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-                          VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                          VK_BUFFER_USAGE_TRANSFER_DST_BIT | rays,
                       false));
+    if (rayQueries) {
+        page->rayAddress = page->buffer.address();
+        if (!page->rayAddress) return VK_ERROR_INITIALIZATION_FAILED;
+    }
     page->memory = &meshMemory;
     ++meshMemory.pages;
     meshMemory.capacity += capacity;
@@ -497,7 +516,7 @@ VkResult Resources::upload(const assets::Geometry& geometry, bool generated, uin
 }
 
 static void copyImage(VkCommandBuffer cmd, const Buffer& staging, const Image& image,
-                      VkDeviceSize offset, std::span<const assets::Mip> levels) {
+                      VkDeviceSize offset, std::span<const assets::Mip> levels, bool rays) {
     const auto count = uint32_t(levels.size());
     VkImageMemoryBarrier barrier{.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                                  .dstAccessMask       = VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -522,8 +541,11 @@ static void copyImage(VkCommandBuffer cmd, const Buffer& staging, const Image& i
     barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
     barrier.oldLayout     = barrier.newLayout;
     barrier.newLayout     = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                         0, 0, nullptr, 0, nullptr, 1, &barrier);
+    vkCmdPipelineBarrier(
+        cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+            (rays ? VkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) : 0u),
+        0, 0, nullptr, 0, nullptr, 1, &barrier);
 }
 
 // Only the renderer's two built-in images are submitted during initialization.
@@ -534,7 +556,7 @@ VkResult Resources::stageImage(VkCommandBuffer cmd, Buffer& source, Image& image
     VK_TRY(makeBuffer(source, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true));
     VK_TRY(source.write(bytes, size));
     const assets::Mip mip{extent.width, extent.height, 0, size};
-    copyImage(cmd, source, image, 0, {&mip, 1});
+    copyImage(cmd, source, image, 0, {&mip, 1}, rayQueries);
     return VK_SUCCESS;
 }
 
@@ -707,8 +729,12 @@ VkResult Resources::recordUploads(VkCommandBuffer cmd, FrameResources& frame) {
     VK_TRY(vkMapMemory(device, staging.memory, 0, bytes, 0, &mapped));
     // An indexed draw can address the entire bound page. Order later writes to
     // free ranges after vertex fetches from earlier submissions on this queue.
+    const VkPipelineStageFlags rayConsumers =
+        rayQueries ? VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                   : 0;
     if (lastSubmission)
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | rayConsumers,
                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 0, nullptr);
     VkDeviceSize offset = 0;
     for (const auto& mesh : meshes) {
@@ -724,7 +750,7 @@ VkResult Resources::recordUploads(VkCommandBuffer cmd, FrameResources& frame) {
         offset = imageOffset(offset);
         std::memcpy(static_cast<std::byte*>(mapped) + offset, image->pending->bytes.data(),
                     image->payload);
-        copyImage(cmd, staging, *image, offset, image->mips);
+        copyImage(cmd, staging, *image, offset, image->mips, rayQueries);
         offset += image->payload;
     }
     if (probeUpload) {
@@ -738,10 +764,11 @@ VkResult Resources::recordUploads(VkCommandBuffer cmd, FrameResources& frame) {
     const VkMemoryBarrier barrier{
         .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
-                         (probeUpload ? VkAccessFlags(VK_ACCESS_SHADER_READ_BIT) : 0u)};
+        .dstAccessMask =
+            VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
+            (probeUpload || rayQueries ? VkAccessFlags(VK_ACCESS_SHADER_READ_BIT) : 0u)};
     const auto consumers =
-        VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
+        VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | rayConsumers |
         (probeUpload ? VkPipelineStageFlags(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT) : 0u);
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, consumers, 0, 1, &barrier, 0, nullptr,
                          0, nullptr);

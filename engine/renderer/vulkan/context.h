@@ -17,7 +17,7 @@ struct Context {
     Context(const Context&)            = delete;
     Context& operator=(const Context&) = delete;
     VkResult init(platform::Window* owner, bool scene, engine::profile::RendererStats& stats,
-                  bool validation);
+                  bool validation, bool probeRays = false);
     platform::Window* window{};
     VkPhysicalDevice physicalDevice{};
     VkDevice device{};
@@ -37,7 +37,7 @@ private:
     uint32_t queueFamily{};
     VkCommandPool commandPool{};
     VkResult createInstance(bool validation);
-    VkResult pickPhysicalDevice(bool scene, engine::profile::RendererStats& stats);
+    VkResult pickPhysicalDevice(bool scene, engine::profile::RendererStats& stats, bool rays);
     VkResult createLogicalDevice(engine::profile::RendererStats& stats);
 };
 

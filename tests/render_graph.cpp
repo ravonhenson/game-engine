@@ -18,6 +18,23 @@ constexpr Description back{Format::surface, 64, 32};
 constexpr Description buffer{Format::buffer};
 
 int main() {
+    // A diagnostic copy roots both upstream passes even if declared first.
+    Graph probes;
+    auto placements = probes.resource("placements", external, buffer, accelerationInput);
+    auto tlas       = probes.resource("top", external, buffer);
+    auto hits       = probes.resource("hits", external, buffer);
+    auto query      = probes.pass("query", {{tlas, rayQueryRead}, {hits, computeWrite}});
+    auto build = probes.pass("build", {{placements, accelerationInput}, {tlas, accelerationWrite}});
+    auto unusedProbes = probes.compile();
+    CHECK(unusedProbes && unusedProbes.steps.empty() && unusedProbes.removed.size() == 2);
+    probes.pass("copy", {{hits, transferRead}}, true);
+    auto rays = probes.compile();
+    CHECK(rays && rays.steps.size() == 3 && rays.steps[0].id == build && rays.steps[1].id == query);
+    CHECK(rays.steps[1].barriers.size() == 1 && rays.steps[1].barriers[0].resource == tlas &&
+          rays.steps[1].barriers[0].before == accelerationWrite &&
+          rays.steps[1].barriers[0].after == rayQueryRead);
+    CHECK(rays.steps[2].barriers.size() == 1 && rays.steps[2].barriers[0].before == computeWrite &&
+          rays.steps[2].barriers[0].after == transferRead);
     Graph temporal;
     auto velocity   = temporal.resource("velocity", transient, rgba);
     auto identity   = temporal.resource("identity", transient, {Format::metadata, 64, 32});

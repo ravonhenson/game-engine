@@ -54,7 +54,15 @@ struct Instance {
     Maps maps;
     bool casts;
     float handedness;
+    uint32_t draw_index{};
+    ObjectId object_id{};
+    uint8_t ray_mask = 0xff;
     uint32_t emitter = none;  // Base of per-triangle light probabilities.
+};
+// A per-candidate sample makes blended visibility independent of hierarchy order.
+struct ProbeQuery {
+    uint32_t key{};
+    uint8_t mask = 0xff;
 };
 struct Hit {
     const Instance* object{};
@@ -88,7 +96,8 @@ struct World {
     Distribution lights;
     explicit World(Scene&& scene, Stats& stats);
     bool intersect(const Ray& ray, float distance, Sampler& rng, Hit& hit,
-                   Query query = Query::closest, const Hit* target = nullptr) const;
+                   Query query = Query::closest, const Hit* target = nullptr,
+                   const ProbeQuery* probe = nullptr) const;
     float emitterPdf(const Hit& hit, float distance2, Vec3 wi) const;
 };
 }  // namespace engine::trace::detail

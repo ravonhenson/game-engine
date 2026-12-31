@@ -42,6 +42,9 @@ enum class Access {
     fragmentRead,
     indirectRead,
     transferWrite,
+    accelerationInput,
+    accelerationWrite,
+    rayQueryRead,
     hostRead
 };
 struct Use {

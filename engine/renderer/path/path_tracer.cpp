@@ -220,6 +220,10 @@ std::shared_ptr<const ProbeVolume> PathTracer::fill_probes(const ProbeGrid& grid
                                                            const ProbeSettings& settings) const {
     return detail::fill(impl_->world, impl_->workers, grid, lighting, settings);
 }
+std::vector<ProbeRayHit> PathTracer::trace_probe_rays(const ProbeRaySettings& settings,
+                                                      std::span<const Vec3> directions) const {
+    return detail::traceProbes(impl_->world, impl_->workers, settings, directions);
+}
 Image PathTracer::image(Layer layer) const {
     const uint32_t n = stats().samples;
     if (!n) return {};

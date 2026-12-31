@@ -46,18 +46,26 @@ VulkanState::~VulkanState() {
 }
 
 VkResult VulkanState::init(platform::Window* window, bool scene, const assets::Panorama* panorama,
-                           bool validation, uint32_t frameCount, bool indexedTextures) {
+                           bool validation, uint32_t frameCount, bool indexedTextures,
+                           bool probeRays) {
     if (!frameCount || frameCount > frames.size()) return VK_ERROR_INITIALIZATION_FAILED;
     stats.frames_in_flight = frameCount;
     scene_                 = scene;
-    VK_TRY(context.init(window, scene, stats, validation));
+    VK_TRY(context.init(window, scene, stats, validation, probeRays));
     for (uint32_t i = 0; i < frameCount; ++i)
         VK_TRY(context.allocate(frames[i].commands));
     if (scene) {
         stats.indexed_textures = stats.indexed_textures && indexedTextures;
-        resources.physical     = context.physicalDevice;
-        resources.device       = context.device;
-        resources.queue        = context.queue;
+        if (stats.ray_queries) {
+            if (rayPipeline.init(context.device, context.physicalDevice) == VK_SUCCESS)
+                stats.pipelines_created += 2;
+            else
+                stats.ray_queries = false;
+        }
+        resources.rayQueries = stats.ray_queries;
+        resources.physical   = context.physicalDevice;
+        resources.device     = context.device;
+        resources.queue      = context.queue;
         VK_TRY(resources.init(frames.front().commands.upload, frameCount, panorama,
                               stats.indexed_textures));
         VK_TRY(culling.init(context.device));
@@ -100,13 +108,15 @@ VkResult VulkanState::rebuild() {
 bool VulkanState::releaseAssets() {
     if (context.wait(stats.submitted) != VK_SUCCESS || !assets.release()) return false;
     graph.clear();
-    motion = {};
+    stats.probe_rays = {};
+    motion           = {};
     for (auto& slot : frames) {
         slot.data.targets = {};
         slot.data.resetStaging();
         if (slot.data.probes && resources.bindProbes(slot.data, {}) != VK_SUCCESS) return false;
         slot.clusters.release();
         slot.geometry.release();
+        slot.rays.reset();
     }
     return true;
 }
@@ -146,11 +156,13 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
     auto& frame       = stats.frame;
     frame             = {};
     const bool timing = profiler.enabled();
-    const auto device = context.device;
+    if (lighting.probe_rays && (!scene_ || !stats.ray_queries)) return VK_ERROR_FEATURE_NOT_PRESENT;
+    const bool rayCapture = lighting.probe_rays && lighting.probe_rays->readback;
+    const auto device     = context.device;
     int width, height;
     platform::framebuffer_size(context.window, width, height);
     if (width <= 0 || height <= 0) {
-        if (capture || hdr || temporal) return VK_ERROR_OUT_OF_DATE_KHR;
+        if (capture || hdr || temporal || rayCapture) return VK_ERROR_OUT_OF_DATE_KHR;
         std::this_thread::sleep_for(std::chrono::milliseconds(30));
         return VK_SUCCESS;
     }
@@ -183,6 +195,7 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
         scene_ && gpu::GeometryFrame::requested(lighting, draws, population, stats.gpu_geometry);
     const bool needDepth = driven && (lighting.geometry == engine::GeometryMode::hiz ||
                                       lighting.geometry == engine::GeometryMode::predict);
+    const auto rayDraws  = draws;
     std::vector<engine::Draw> selected;
     auto prepareHistory = [&](bool useGpu) {
         if (!useGpu &&
@@ -212,8 +225,8 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
         VK_TRY(prepareHistory(driven));
     }
     // Slot selection follows successful submissions, independent of swapchain image order.
-    const uint32_t slot                                   = nextSlot();
-    auto& [commands, data, instances, clusters, geometry] = frames[slot];
+    const uint32_t slot                                               = nextSlot();
+    auto& [commands, data, instances, clusters, geometry, rayStorage] = frames[slot];
     {
         engine::profile::Scope timer(timing, frame.fence_ms);
         VK_TRY(context.wait(commands.submission));
@@ -221,6 +234,14 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
     if (data.transientStaging) data.resetStaging();
     if (scene_) VK_TRY(resources.bindProbes(data, lighting.probes));
     resources.freeRetired(commands.submission);
+    gpu::RayFrame* rays = nullptr;
+    if (lighting.probe_rays) {
+        engine::profile::Scope timer(timing, frame.instances_ms);
+        if (!rayStorage) rayStorage = std::make_unique<gpu::RayFrame>(rayPipeline);
+        rays = rayStorage.get();
+        // Reject unsupported geometry and oversized grids before acquiring an image.
+        VK_TRY(rays->prepare(resources, rayDraws, population, *lighting.probe_rays));
+    }
     uint32_t imageIndex = 0;
     VkResult acquired;
     {
@@ -228,7 +249,7 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
         acquired = target.acquire(device, slot, imageIndex);
     }
     if (acquired == VK_ERROR_OUT_OF_DATE_KHR)
-        return capture || hdr || temporal ? acquired : rebuild();
+        return capture || hdr || temporal || rayCapture ? acquired : rebuild();
     if (acquired != VK_SUBOPTIMAL_KHR) VK_TRY(acquired);
 
     if (timing) {
@@ -296,7 +317,7 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
         const bool history = scene_ && pipelines.effects[lighting.effect.slot].program.history;
         VK_TRY(graph.prepare(resources, data, instances, target, slot, imageIndex, readback, linear,
                              diagnostics, clusters, geometry, motion.uniforms, lighting, scene_,
-                             history));
+                             history, rays));
         VK_TRY(profiler.preparePasses(device, slot, graph.steps().size()));
         if (scene_) {
             const float aspect = float(target.extent.width) / target.extent.height;
@@ -320,7 +341,7 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
         if (!resources.uploadsPending) profiler.begin(commands.graphics, slot);
         gpu::Passes passes{commands.graphics, target,   pipelines,        resources, data,
                            instances,         geometry, clusterPipelines, clusters,  profiler,
-                           lighting,          camera,   scene_,           overlay};
+                           lighting,          camera,   scene_,           overlay,   rays};
         passes.record(graph, imageIndex, draws, readback.handle, linear.handle, diagnostics.handle);
         profiler.end(commands.graphics);
         VK_TRY(vkEndCommandBuffer(commands.graphics));
@@ -340,6 +361,8 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
     stats.submitted       = submission;
     const auto priorBytes = resources.uploads.bytes;
     resources.submitted(submission, data);
+    if (rays) rays->submitted();
+    stats.probe_rays = rays ? rays->stats : engine::profile::ProbeRayStats{};
     graph.submitted(submission, slot, geometry.snapshot);
     if (scene_) motion.submitted(submission);
     profiler.submitted(submission, resources.uploads.bytes - priorBytes);
@@ -351,7 +374,8 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
     }
     profiler.presented();
     bool saved = true;
-    if (capture || hdr || temporal) VK_TRY(context.wait(submission));
+    if (capture || hdr || temporal || rayCapture) VK_TRY(context.wait(submission));
+    if (rayCapture) VK_TRY(rays->read(*lighting.probe_rays->readback));
     auto decode = [](engine::HdrImage& out, VkExtent2D extent, const uint16_t* data) {
         out.width  = extent.width;
         out.height = extent.height;

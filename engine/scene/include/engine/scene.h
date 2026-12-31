@@ -84,6 +84,7 @@ enum class GeometryMode { automatic, legacy, reference, gpu, hiz, predict };
 enum class TemporalView { color, motion, rejection, weight };
 
 class ProbeVolume;
+struct ProbeRayRequest;
 // Contribution views bypass artistic shading in the built-in PBR surface.
 enum class LightingView : uint32_t {
     beauty,
@@ -124,6 +125,8 @@ struct Lighting {
     // Optional static, scene-linear indirect light. Reuse this snapshot until the next fill.
     std::shared_ptr<const ProbeVolume> probes{};
     LightingView lighting_view = LightingView::beauty;
+    // Borrowed through render(). Optional ray traversal, independent of the static volume.
+    const ProbeRayRequest* probe_rays{};
     uint32_t shadow_passes() const { return shadows ? (cascaded_shadows ? 3u : 1u) : 0u; }
 };
 
@@ -180,6 +183,8 @@ struct Draw {
     ObjectId object_id{};
     Motion motion{};
     std::optional<DrawLod> lod{};  // Ordinary draws only. Instances use InstanceModel.
+
+    uint8_t ray_mask = 0xff;  // Probe visibility, independent of camera and shadow visibility.
 
     Mat4 matrix() const {
         if (world_matrix) return *world_matrix;

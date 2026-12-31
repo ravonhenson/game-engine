@@ -1,0 +1,35 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+
+// Skin each distinct (mesh, pose) once, independently of camera and shadow visibility.
+// Positions stay mesh-local. The TLAS applies the placement and mesh transform.
+layout(local_size_x=64) in;
+layout(buffer_reference, std430, buffer_reference_align=4) readonly buffer Source { uint data[]; };
+layout(buffer_reference, std430, buffer_reference_align=16) readonly buffer Palette { mat4 joints[]; };
+layout(buffer_reference, std430, buffer_reference_align=4) writeonly buffer Target { float xyz[]; };
+layout(push_constant) uniform Skin {
+    Source vertices;
+    Palette pose;
+    Target positions;
+    uint count;
+} job;
+void main() {
+    uint group=gl_WorkGroupID.x+gl_NumWorkGroups.x*gl_WorkGroupID.y;
+    uint v=group*64u+gl_LocalInvocationIndex;
+    if (v>=job.count) return;
+    uint i=19u*v;
+    vec3 p=uintBitsToFloat(uvec3(job.vertices.data[i],job.vertices.data[i+1u],job.vertices.data[i+2u]));
+    uvec2 ids=uvec2(job.vertices.data[i+12u],job.vertices.data[i+13u]);
+    uvec4 j=uvec4(ids.x&65535u,ids.x>>16u,ids.y&65535u,ids.y>>16u);
+    vec4 w=uintBitsToFloat(uvec4(job.vertices.data[i+14u],job.vertices.data[i+15u],
+                                 job.vertices.data[i+16u],job.vertices.data[i+17u]));
+    // Keep the same order and positive-weight rule as instances.glsl.
+    mat4 skin=w.x*job.pose.joints[j.x];
+    if (w.y>0.) skin+=w.y*job.pose.joints[j.y];
+    if (w.z>0.) skin+=w.z*job.pose.joints[j.z];
+    if (w.w>0.) skin+=w.w*job.pose.joints[j.w];
+    vec3 result=(skin*vec4(p,1.)).xyz;
+    job.positions.xyz[3u*v]=result.x;
+    job.positions.xyz[3u*v+1u]=result.y;
+    job.positions.xyz[3u*v+2u]=result.z;
+}

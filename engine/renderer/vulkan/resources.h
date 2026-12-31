@@ -30,6 +30,7 @@ struct Buffer : Allocation {
     Buffer& operator=(const Buffer&) = delete;
     ~Buffer();
     void swap(Buffer& other) noexcept;
+    VkDeviceAddress address() const;
     void reset();
     VkResult write(const void* data, VkDeviceSize size);
 };
@@ -57,6 +58,7 @@ struct MeshPage {
         bool free;
     };
     Buffer buffer;
+    VkDeviceAddress rayAddress{};  // Stable for every suballocation in this page.
     engine::profile::MeshMemory* memory{};
     ~MeshPage();
     std::list<Range> ranges;
@@ -64,7 +66,10 @@ struct MeshPage {
     Iterator claim(VkDeviceSize bytes);
     void release(Iterator range);
 };
+struct Acceleration;
 struct Mesh {
+    // The cached bottom level dies with this revision, after outstanding submits.
+    mutable std::shared_ptr<Acceleration> acceleration;
     engine::GeometryId geometry_id{};
     std::shared_ptr<MeshPage> page;
     MeshPage::Iterator range;
@@ -183,7 +188,7 @@ struct Resources {
     engine::profile::MeshMemory meshMemory;
     engine::profile::TextureMemory textureMemory;
     uint64_t rejectedBytes{};
-    bool bcSupported{};
+    bool bcSupported{}, rayQueries{};
     uint32_t maxStorageBytes{}, maxLights{};
     VkPhysicalDevice physical{};
     VkDevice device{};
@@ -244,6 +249,10 @@ struct Resources {
     }
     MaterialData material(const engine::Material& mat, uint32_t effect, bool instanced,
                           bool emissiveParameters) const;
+    VkImageView baseColor(uint32_t id) const {
+        const auto image = textures[id - 1].maps[0];
+        return image ? images[image - 1]->view : white.view;
+    }
     VkDescriptorSet texture(uint32_t id) const { return textures[id - 1].set; }
     void draw(VkCommandBuffer cmd, VkPipelineLayout pipelineLayout, const engine::Draw& object,
               Batch batch = {});
@@ -267,7 +276,7 @@ private:
     TexturePages indexedPages;
 
     VkResult allocate(Allocation& allocation, VkMemoryRequirements requirements,
-                      VkMemoryPropertyFlags flags);
+                      VkMemoryPropertyFlags flags, bool addressable = false);
     VkResult makeBuffer(Buffer& buffer, VkDeviceSize size, VkBufferUsageFlags usage, bool host);
     VkResult stageImage(VkCommandBuffer cmd, Buffer& source, Image& image, VkExtent2D extent,
                         VkFormat format, const void* bytes, size_t size);

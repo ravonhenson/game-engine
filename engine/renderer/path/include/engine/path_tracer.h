@@ -5,7 +5,7 @@
 #include <vector>
 
 #include "assets/model_scene.h"
-#include "engine/probe_volume.h"
+#include "engine/probe_rays.h"
 
 namespace engine::trace {
 using Scene = engine::StaticScene;
@@ -35,7 +35,7 @@ enum class Layer {
 };
 
 struct ProbeSettings {
-    static constexpr uint32_t rays_per_probe = 64;
+    static constexpr uint32_t rays_per_probe = ProbeRaySettings::rays_per_probe;
     // As in Settings, count scattering events after the receiver. Zero
     // gives direct sky and emitter irradiance with no reflected contribution.
     uint32_t passes = 1, seed = 1, bounces = 4;
@@ -71,6 +71,11 @@ public:
     // Fraction of primary samples hitting a surface. Used to exclude sky in comparisons.
     std::vector<float> coverage() const;
     Vec3 sky(Vec3 unit_direction) const;
+    // First intersections only. Neither film accumulation nor lighting is involved.
+    // Empty directions generate the CPU pattern. Supply captured directions
+    // to isolate traversal error from differences in shader math.
+    std::vector<ProbeRayHit> trace_probe_rays(const ProbeRaySettings& settings,
+                                              std::span<const Vec3> directions = {}) const;
     // Offline ground truth input for the real-time lookup. Each pass traces
     // 64 directions at every center without reading or modifying the film.
     std::shared_ptr<const ProbeVolume> fill_probes(const ProbeGrid& grid, const Lighting& lighting,
@@ -80,6 +85,10 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// Use the same world directions as trace_probe_rays and the offline fill.
+std::array<Vec3, ProbeRaySettings::rays_per_probe> probe_directions(
+    const ProbeRaySettings& settings, uint32_t probe);
 
 // Pixel coordinates include the subpixel offset. Top left corner is (0,0).
 Vec3 camera_direction(const Camera& camera, uint32_t width, uint32_t height, float x, float y);

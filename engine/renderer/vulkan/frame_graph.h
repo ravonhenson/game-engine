@@ -10,6 +10,7 @@
 #include "vulkan/swapchain.h"
 
 namespace gpu {
+class RayFrame;
 
 // Each pool belongs to a timeline-protected slot. Compatible, disjoint logical
 // lifetimes share the same VkImage. Across frames we retain the high-water set.
@@ -54,6 +55,10 @@ private:
 class FrameGraph {
 public:
     enum class Operation {
+        skinProbes,
+        buildAcceleration,
+        traceProbes,
+        readRays,
         cull,
         visibility,
         buildDraws,
@@ -96,7 +101,8 @@ public:
                      const Swapchain& target, uint32_t slot, uint32_t image, const Buffer& capture,
                      const Buffer& linear, const Buffer& diagnostics, const ClusterFrame& clusters,
                      const GeometryFrame& geometry, const TemporalUniforms& temporal,
-                     const engine::Lighting& lighting, bool scene, bool history);
+                     const engine::Lighting& lighting, bool scene, bool history,
+                     const RayFrame* rays);
     const auto& steps() const { return current_->plan.steps; }
     Operation operation(engine::graph::PassId id) const {
         return current_->ops[engine::graph::index(id)];
@@ -113,6 +119,7 @@ private:
         bool driven, occlusion, predict, priorDepth, geometryStats;
         bool history, previous, recycled;
         bool lights, probes, reuseDepth, clustered, clusterStats, linear;
+        bool rayDispatch, raySkin, acceleration, rayReadback;
         bool taa, temporalPrevious, temporalRecycled, diagnostics, transparency;
         uint32_t width, height;
         auto operator<=>(const Key&) const = default;
@@ -124,6 +131,12 @@ private:
         prepass,
         lightTable,
         probeVolume,
+        rayPositions,
+        rayTop,
+        rayInstances,
+        rayObjects,
+        rayHits,
+        rayCapture,
         pyramid,
         clusterLists,
         clusterCounts,

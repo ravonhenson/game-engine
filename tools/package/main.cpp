@@ -121,6 +121,8 @@ void export_shaders(const fs::path& root, const fs::path& dest) {
                       "depth.vert.spv",
                       "geometry_cull.comp.spv",
                       "geometry_pack.comp.spv",
+                      "probe_rays.comp.spv",
+                      "probe_skin.comp.spv",
                       "pyramid.comp.spv",
                       "clusters.comp.spv",
                       "motion.vert.spv",

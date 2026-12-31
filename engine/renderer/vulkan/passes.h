@@ -24,6 +24,7 @@ struct Passes {
     const engine::Camera& camera;
     bool scene;
     const std::function<void(VkCommandBuffer)>& overlay;
+    const RayFrame* rays{};
     uint32_t drawCount = 0;
 
     void record(const FrameGraph& graph, uint32_t imageIndex, std::span<const engine::Draw> draws,

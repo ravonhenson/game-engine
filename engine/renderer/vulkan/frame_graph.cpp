@@ -4,6 +4,7 @@
 #include <iostream>
 
 #include "vulkan/check.h"
+#include "vulkan/ray_queries.h"
 
 namespace gpu {
 using namespace engine::graph;
@@ -80,6 +81,15 @@ State state(Access a, bool depth) {
             return {VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT};
         case transferWrite:
             return {VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT};
+        case accelerationInput:
+            return {VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                    VK_ACCESS_2_SHADER_READ_BIT};
+        case accelerationWrite:
+            return {VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                    VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR};
+        case rayQueryRead:
+            return {VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR};
         case hostRead: return {VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT};
     }
     return {};
@@ -145,6 +155,40 @@ FrameGraph::Program FrameGraph::compile(Key key, const Image& env) const {
     const auto output = resource(window, "Swapchain", external, display, acquired);
     std::vector<Use> finish{{output, Access::present}};
     if (key.scene) {
+        const auto joints =
+            key.poses ? input(poses, "Joint palette", vertexRead) : ResourceId::invalid;
+        if (key.rayDispatch) {
+            auto deformed = ResourceId::invalid;
+            if (key.poses) {
+                deformed = input(rayPositions, "Posed probe vertices",
+                                 key.raySkin ? undefined : computeRead);
+                if (key.raySkin)
+                    pass(Operation::skinProbes, "Skin probe geometry",
+                         {{joints, computeRead}, {deformed, computeWrite}});
+            }
+            const auto top =
+                input(rayTop, "Probe TLAS", key.acceleration ? undefined : rayQueryRead);
+            if (key.acceleration) {
+                // Bottom levels and scratch reuse are private to this build. The
+                // query pass consumes the resulting top-level structure.
+                const auto placements = input(rayInstances, "Probe instances", accelerationInput);
+                std::vector<Use> build{{placements, accelerationInput}, {top, accelerationWrite}};
+                if (key.poses) build.push_back({deformed, accelerationInput});
+                pass(Operation::buildAcceleration, "Build probe hierarchy", std::move(build));
+            }
+            const auto materials = input(rayObjects, "Probe surfaces", computeRead);
+            const auto hits      = input(rayHits, "Probe hits", undefined);
+            std::vector<Use> trace{
+                {top, rayQueryRead}, {materials, computeRead}, {hits, computeWrite}};
+            if (key.poses) trace.push_back({deformed, computeRead});
+            pass(Operation::traceProbes, "Trace probe rays", std::move(trace), !key.rayReadback);
+            if (key.rayReadback) {
+                const auto out = input(rayCapture, "Probe diagnostics", undefined);
+                pass(Operation::readRays, "Read probe hits",
+                     {{hits, transferRead}, {out, transferWrite}});
+                finish.push_back({out, hostRead});
+            }
+        }
         const auto frame = input(camera, "Camera and lights", uniformRead);
         const auto sky   = resource(Source::environment, "Environment", persistent,
                                     {Format::hdr, env.extent.width, env.extent.height}, sample);
@@ -195,8 +239,7 @@ FrameGraph::Program FrameGraph::compile(Key key, const Image& env) const {
                 const auto items = input(population, "Instances", computeRead);
                 inputs.push_back({items, vertexRead});
                 visibility.push_back({items, computeRead});
-                if (key.poses)
-                    inputs.push_back({input(poses, "Joint palette", vertexRead), vertexRead});
+                if (key.poses) inputs.push_back({joints, vertexRead});
             }
             if (key.occlusion) colorGeometry = inputs;
             build(false);
@@ -206,8 +249,7 @@ FrameGraph::Program FrameGraph::compile(Key key, const Image& env) const {
                 input(ids, "Instance indices", key.compute ? undefined : vertexRead);
             inputs.push_back({items, vertexRead});
             inputs.push_back({visible, vertexRead});
-            if (key.poses)
-                inputs.push_back({input(poses, "Joint palette", vertexRead), vertexRead});
+            if (key.poses) inputs.push_back({joints, vertexRead});
             if (key.indirect)
                 drawArgs =
                     input(arguments, "Indirect commands", key.compute ? undefined : indirectRead);
@@ -428,7 +470,7 @@ VkResult FrameGraph::prepare(Resources& r, FrameResources& frame, const Instanci
                              const Buffer& capture, const Buffer& linear, const Buffer& diagnostics,
                              const ClusterFrame& clusters, const GeometryFrame& geometry,
                              const TemporalUniforms& temporal, const engine::Lighting& lighting,
-                             bool scene, bool history) {
+                             bool scene, bool history, const RayFrame* rays) {
     const auto streams = instances.streams();
     auto& dest         = history_[destination_];
     const auto& prior  = history_[destination_ ^ 1];
@@ -467,6 +509,10 @@ VkResult FrameGraph::prepare(Resources& r, FrameResources& frame, const Instanci
                                 .clustered        = clusters.active(),
                                 .clusterStats     = clusters.measured,
                                 .linear           = linear.handle != VK_NULL_HANDLE,
+                                .rayDispatch      = rays != nullptr,
+                                .raySkin          = rays && rays->stats.skinned_vertices,
+                                .acceleration     = rays && rays->stats.built_top,
+                                .rayReadback      = rays && rays->stats.readback,
                                 .taa              = taa,
                                 .temporalPrevious = taa && temporal.has(TemporalUniforms::hasHistory),
                                 .temporalRecycled = taa && nextTemporal.written,
@@ -538,6 +584,12 @@ VkResult FrameGraph::prepare(Resources& r, FrameResources& frame, const Instanci
                 break;
             case Source::prepass: targets.prepass = view; break;
             case Source::lightTable: stream = &clusters.lights; break;
+            case Source::rayPositions: stream = &rays->positions; break;
+            case Source::rayTop: stream = &rays->topBuffer(); break;
+            case Source::rayInstances: stream = &rays->placements; break;
+            case Source::rayObjects: stream = &rays->objects; break;
+            case Source::rayHits: stream = &rays->hits; break;
+            case Source::rayCapture: stream = &rays->readback; break;
             case Source::probeVolume: stream = &frame.probes->buffer; break;
             case Source::pyramid: stream = &clusters.hierarchy; break;
             case Source::clusterLists: stream = &clusters.lists; break;

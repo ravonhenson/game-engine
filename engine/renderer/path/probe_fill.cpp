@@ -14,18 +14,11 @@ auto directions() {
     return d;
 }
 struct Directions {
-    std::array<Vec3, rays> sphere{};
+    const std::array<Vec3, rays>& sphere = ProbeRaySettings::basis();
     const std::array<Vec3, Probe::light_side * Probe::light_side> light =
         directions<Probe::light_side>();
     const std::array<Vec3, Probe::distance_side * Probe::distance_side> distance =
         directions<Probe::distance_side>();
-    Directions() {
-        // Fibonacci sphere, rotated independently for each probe and pass.
-        for (uint32_t i = 0; i < rays; ++i) {
-            const float z = 1 - 2 * (i + .5f) / rays, r = std::sqrt(1 - z * z), a = 2.39996323f * i;
-            sphere[i] = {r * std::cos(a), r * std::sin(a), z};
-        }
-    }
 };
 
 struct Rotation {
@@ -66,6 +59,10 @@ struct Flux {
     double weight{};
 };
 
+uint32_t rayKey(uint32_t key, uint32_t pass, uint32_t lane) {
+    return scramble((key ^ 0xcafef00du) + (pass * rays + lane) * 0x9e3779b9u);
+}
+
 Probe gather(const World& world, const Frame& frame, const Directions& directions,
              const ProbeGrid& grid, uint32_t index, const ProbeSettings& settings) {
     const Vec3 center  = grid.center(index);
@@ -77,8 +74,9 @@ Probe gather(const World& world, const Frame& frame, const Directions& direction
         const Rotation rotation(scramble(key + pass * 0x9e3779b9u));
         for (uint32_t i = 0; i < rays; ++i) {
             const auto d = rotation.apply(directions.sphere[i]);
-            Sampler rng{scramble((key ^ 0xcafef00du) + (pass * rays + i) * 0x9e3779b9u)};
+            Sampler rng{rayKey(key, pass, i)};
             ProbeHit first;
+            first.query.key = rng.state;
             const auto path = integrate(world, frame, {center, d}, infinity, rng, counters, &first);
             // Misses reach the sky. At a surface, the tracer returns all
             // reflected transport separately from the first hit's own glow.
@@ -117,7 +115,66 @@ Probe gather(const World& world, const Frame& frame, const Directions& direction
     }
     return probe;
 }
+template <class Work>
+void forEachProbe(uint32_t count, unsigned workers, Work visit) {
+    std::atomic<uint32_t> next{};
+    auto worker = [&] {
+        for (;;) {
+            const uint32_t i = next.fetch_add(1, std::memory_order_relaxed);
+            if (i >= count) return;
+            visit(i);
+        }
+    };
+    {
+        std::vector<std::jthread> pool;
+        for (unsigned i = 1; i < std::min(workers, count); ++i)
+            pool.emplace_back(worker);
+        worker();
+    }
+}
 }  // namespace
+
+std::vector<ProbeRayHit> traceProbes(const World& world, unsigned workers,
+                                     const ProbeRaySettings& settings,
+                                     std::span<const Vec3> replay) {
+    const auto count = settings.grid.size();
+    require(std::isfinite(settings.max_distance) && settings.max_distance > 0,
+            "Invalid probe ray distance");
+    if (!replay.empty()) {
+        require(replay.size() == size_t(count) * rays, "Incomplete direction capture");
+        for (auto d : replay)
+            require(std::abs(dot(d, d) - 1.f) < 1.e-5f, "Expected a unit probe direction");
+    }
+    std::vector<ProbeRayHit> hits(size_t(count) * rays);
+    forEachProbe(count, workers, [&](uint32_t i) {
+        const auto origin = settings.grid.center(i);
+        std::array<Vec3, rays> generated;
+        if (replay.empty()) generated = probe_directions(settings, i);
+        const auto* directions =
+            replay.empty() ? generated.data() : replay.data() + size_t(i) * rays;
+        const auto key = scramble(i ^ scramble(settings.seed));
+        for (uint32_t lane = 0; lane < rays; ++lane) {
+            const auto d = directions[lane];
+            const ProbeQuery query{rayKey(key, settings.pass, lane), settings.mask};
+            Sampler rng{query.key};
+            Hit hit;
+            if (!world.intersect({origin, d}, settings.max_distance, rng, hit, Query::closest,
+                                 nullptr, &query))
+                continue;
+            const auto& obj = *hit.object;
+            const auto& t   = obj.mesh->triangles[hit.triangle];
+            const auto n    = unit(
+                cross(affine::vector(obj.world, t.b - t.a), affine::vector(obj.world, t.c - t.a)));
+            const bool front              = dot(n, d) <= 0;
+            hits[size_t(i) * rays + lane] = {front ? n : -n,  hit.bary.t,
+                                             obj.draw_index,  t.first / 3,
+                                             obj.object_id,   obj.material.material_id,
+                                             hit.bary.u,      hit.bary.v,
+                                             uint32_t(front), obj.ray_mask};
+        }
+    });
+    return hits;
+}
 
 std::shared_ptr<const ProbeVolume> fill(const World& world, unsigned workers, const ProbeGrid& grid,
                                         const Lighting& lighting, const ProbeSettings& settings) {
@@ -128,20 +185,23 @@ std::shared_ptr<const ProbeVolume> fill(const World& world, unsigned workers, co
     const Frame frame(Camera{}, source, Settings{1, 1, settings.seed, settings.bounces});
     const Directions directions;
     std::vector<Probe> data(count);
-    std::atomic<uint32_t> next{};
-    auto worker = [&] {
-        for (;;) {
-            const uint32_t i = next.fetch_add(1, std::memory_order_relaxed);
-            if (i >= count) return;
-            data[i] = gather(world, frame, directions, grid, i, settings);
-        }
-    };
-    {
-        std::vector<std::jthread> pool;
-        for (unsigned i = 1; i < std::min(workers, count); ++i)
-            pool.emplace_back(worker);
-        worker();
-    }
+    forEachProbe(count, workers, [&](uint32_t i) {
+        data[i] = gather(world, frame, directions, grid, i, settings);
+    });
     return std::make_shared<const ProbeVolume>(grid, std::move(data));
 }
 }  // namespace engine::trace::detail
+
+namespace engine::trace {
+std::array<Vec3, ProbeRaySettings::rays_per_probe> probe_directions(
+    const ProbeRaySettings& settings, uint32_t probe) {
+    using namespace detail;
+    static const Directions directions;
+    const uint32_t key = scramble(probe ^ scramble(settings.seed));
+    const Rotation rotation(scramble(key + settings.pass * 0x9e3779b9u));
+    auto result = directions.sphere;
+    for (auto& d : result)
+        d = rotation.apply(d);
+    return result;
+}
+}  // namespace engine::trace

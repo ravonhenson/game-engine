@@ -9,7 +9,7 @@
 namespace engine {
 // std430 layout in shaders/probes.glsl.
 static_assert(sizeof(ProbeLight) == 48 && offsetof(ProbeLight, bounce) == 16 &&
-              offsetof(ProbeLight, emitters) == 32);
+              offsetof(ProbeLight, emitters) == 32 && offsetof(ProbeLight, sky_occlusion) == 44);
 static_assert(sizeof(ProbeDistance) == 8 && offsetof(Probe, distance) == 1728 &&
               offsetof(Probe, placement) == 2880 && offsetof(Probe, samples) == 2896 &&
               sizeof(Probe) == 2912);
@@ -253,43 +253,74 @@ uint32_t ProbeOverlap::previous_index(const ProbeGrid& current, uint32_t index) 
 }
 
 namespace {
-ProbeHistoryLength changeLimit(ProbeChange::Kind kind) {
-    using enum ProbeChange::Kind;
+using Kind           = ProbeChange::Kind;
+constexpr float full = ProbeHistoryLength::limit;
+
+// Scale the incoming observation's weight. A cap of N prior samples retains
+// N/(N+1) of history. Do not arm recovery for a cut smaller than the ordinary 3%.
+float capFor(float strength, float minimum) {
+    if (!strength || strength * full <= minimum + 1) return full;
+    return (minimum + 1) / strength - 1;
+}
+ProbeHistoryLength changeLimit(Kind kind, float strength) {
+    if (!(strength >= 0 && strength <= 1))
+        throw std::invalid_argument("invalid probe change strength");
     switch (kind) {
-        case moving_light: return {2};
-        case moving_geometry: return {2, 1};
-        case shading: return {1};
-        case lighting: return {0};
-        case geometry: return {0, 0};
+        case Kind::direct_light: return {capFor(strength, 0)};
+        case Kind::moving_light: return {capFor(strength, 2)};
+        case Kind::moving_geometry:
+            return {capFor(strength, 2), capFor(strength, 1), 0, capFor(strength, 1)};
+        case Kind::shading: return {capFor(strength, 1), full, 0, capFor(strength, 0)};
+        case Kind::lighting: return {capFor(strength, 0), full, 0, capFor(strength, 0)};
+        case Kind::geometry: {
+            const float cap = capFor(strength, 0);
+            return {cap, cap, 0, cap};
+        }
     }
     throw std::invalid_argument("invalid probe change kind");
 }
-float sourceLimit(float globalLight, const ProbeHistoryLength& cap) {
-    return cap.light <= 1 ? 0 : std::min(globalLight, cap.distance);
-}
-void restrictHistory(ProbeHistoryLength& out, float light, float distance) {
+void restrictHistory(ProbeHistoryLength& out, float light, float distance, float sources) {
     out.light    = std::min(out.light, light);
     out.distance = std::min(out.distance, distance);
+    out.sources  = std::min(out.sources, sources);
 }
 }  // namespace
 
-void ProbeChanges::everywhere(ProbeChange::Kind kind) {
-    const auto cap = changeLimit(kind);
+void ProbeChanges::everywhere(Kind kind, float strength) {
+    const auto cap = changeLimit(kind, strength);
     adaptive       = true;
-    restrictHistory(global_, cap.light, cap.distance);
-    global_.sources = sourceLimit(global_.light, global_);
+    restrictHistory(global_, cap.light, cap.distance,
+                    kind == Kind::moving_light ? cap.light : cap.sources);
+}
+void ProbeChanges::illumination(Kind kind, float strength, float travel) {
+    if ((kind != Kind::moving_light && kind != Kind::lighting) || !std::isfinite(travel) ||
+        travel < 0)
+        throw std::invalid_argument("invalid probe illumination change");
+    const auto cap = changeLimit(kind, strength);
+    adaptive       = true;
+    global_.light  = std::min(global_.light, cap.light);
+    travel_        = std::max(travel_, travel);
 }
 void ProbeChanges::include(const ProbeChange& change) {
-    const auto [lo, hi, kind] = change;
-    if (!finite(lo) || !finite(hi) || lo.x > hi.x || lo.y > hi.y || lo.z > hi.z)
-        throw std::invalid_argument("invalid probe change bounds");
-    const auto cap = changeLimit(kind);
+    const auto [lo, hi, kind, strength, travel] = change;
+    if (!finite(lo) || !finite(hi) || lo.x > hi.x || lo.y > hi.y || lo.z > hi.z ||
+        !std::isfinite(travel) || travel < 0 ||
+        (travel && kind != Kind::moving_light && kind != Kind::moving_geometry))
+        throw std::invalid_argument("invalid probe change region");
+    const auto cap = changeLimit(kind, strength);
     adaptive       = true;
-    if (cap.light >= global_.light && cap.distance >= global_.distance) return;
+    if (!travel && cap.light >= global_.light && cap.distance >= global_.distance &&
+        cap.sources >= global_.sources)
+        return;
+    const float geometry = kind == Kind::moving_geometry ? travel : 0;
+    const auto size      = hi + lo * -1.f;
+    // Keep the largest individual blocker, not the size of a merged crowd.
+    const float span = geometry > 0 ? std::max({size.x, size.y, size.z}) : 0;
+    const float lamp = kind == Kind::moving_light ? travel : 0;
     // Bound per-probe work even on a streaming burst. Fold overflow into the
     // nearest existing box, conservatively retaining both extents and effects.
     if (count_ < capacity) {
-        regions_[count_++] = {lo, cap.light, hi, cap.distance};
+        regions_[count_++] = {lo, cap.light, hi, cap.distance, cap.sources, lamp, geometry, span};
         return;
     }
     size_t best   = 0;
@@ -308,28 +339,45 @@ void ProbeChanges::include(const ProbeChange& change) {
     r.high     = {std::max(hi.x, r.high.x), std::max(hi.y, r.high.y), std::max(hi.z, r.high.z)};
     r.light    = std::min(r.light, cap.light);
     r.distance = std::min(r.distance, cap.distance);
+    r.sources  = std::min(r.sources, cap.sources);
+    r.travel   = std::max(r.travel, lamp);
+    r.span     = std::max(r.span, span);
+    r.geometry = std::max(r.geometry, geometry);
 }
 ProbeHistoryLength ProbeChanges::limits(Vec3 center, float spacing) const {
     if (!adaptive) return {};
-    auto cap        = global_;
+    auto cap     = global_;
+    float travel = travel_, geometry = 0;
     const float pad = 2 * spacing;
     for (const auto& r : regions()) {
         const Vec3 gap{std::max({r.low.x - center.x, center.x - r.high.x, 0.f}),
                        std::max({r.low.y - center.y, center.y - r.high.y, 0.f}),
                        std::max({r.low.z - center.z, center.z - r.high.z, 0.f})};
         if (std::max({gap.x, gap.y, gap.z}) <= pad) {
-            restrictHistory(cap, r.light, r.distance);
+            restrictHistory(cap, r.light, r.distance, r.sources);
+            // Approximate the fraction of the probe's field swept by a
+            // blocker as angular width times angular travel. Clamp the
+            // near field at one cell. Keep depth response independent.
+            const float range = std::max({spacing, gap.x, gap.y, gap.z});
+            const float width = r.span > 0 ? std::min(1.f, r.span / range) : 1.f;
+            travel   = std::max({travel, r.travel, r.geometry * width * (spacing / range)});
+            geometry = std::max(geometry, r.geometry);
         } else if (r.light <= 1) {
-            // A streamed blocker can shade receivers well outside its box.
-            // Shorten only the radiance tail out to one additional diagonal.
+            // Large emitters and blockers can change the first visible
+            // source up to an extra diagonal away. Keep distance intact.
             const auto span   = r.high + r.low * -1.f;
             const float reach = pad + std::sqrt(dot(span, span));
-            if (dot(gap, gap) <= reach * reach) cap.light = std::min(cap.light, 1.f);
+            if (dot(gap, gap) <= reach * reach) restrictHistory(cap, 1, full, r.sources);
         }
     }
-    // A nearby emitter can change on the very first frame of an edit.
-    // Motion of a finite light alone leaves first-hit sources untouched.
-    cap.sources = sourceLimit(global_.light, cap);
+    // Limit the distance travelled during accumulation separately per level.
+    if (travel > 0)
+        cap.light =
+            std::min(cap.light, capFor(std::min(1.f, 3 * travel / (light_cells * spacing)), 2));
+    if (geometry > 0) {
+        const auto limit = capFor(std::min(1.f, 2 * geometry / (distance_cells * spacing)), 1);
+        restrictHistory(cap, full, limit, limit);
+    }
     return cap;
 }
 
@@ -350,9 +398,12 @@ ProbeVolume::ProbeVolume(ProbeGrid grid, std::vector<Probe> data)
             case ProbeState::relocated: ++counts_.relocated; break;
             case ProbeState::inactive: ++counts_.inactive; break;
         }
-        for (const auto& c : p.light)
+        for (const auto& c : p.light) {
             if (!radiance(c.sky) || !radiance(c.bounce) || !radiance(c.emitters))
                 throw std::invalid_argument("invalid probe radiance");
+            if (!(c.sky_occlusion >= 0 && c.sky_occlusion <= 1))
+                throw std::invalid_argument("invalid probe sky occlusion");
+        }
         for (auto m : p.distance)
             if (!std::isfinite(m.mean) || !std::isfinite(m.square) || m.mean < 0 || m.square < 0 ||
                 m.square < m.mean * m.mean * (1 - 1.e-5f))
@@ -420,14 +471,17 @@ ProbeLookup sampleLevel(std::span<const Probe> data, const ProbeGrid& grid, uint
             result.light.sky      = result.light.sky + l.sky * s;
             result.light.bounce   = result.light.bounce + l.bounce * s;
             result.light.emitters = result.light.emitters + l.emitters * s;
+            result.light.sky_occlusion += l.sky_occlusion * s;
         }
         result.weight += w;
     }
     if (result.weight > 0) {
         const float inv = 1 / result.weight;
         result.light    = {result.light.sky * inv, result.light.bounce * inv,
-                           result.light.emitters * inv};
-    }
+                           result.light.emitters * inv,
+                           std::clamp(result.light.sky_occlusion * inv, 0.f, 1.f)};
+    } else
+        result.light.sky_occlusion = 1;
     return result;
 }
 }  // namespace
@@ -494,6 +548,7 @@ ProbeLookup ProbeVolume::lookup_relative(Vec3 origin, Vec3 delta, Vec3 normal,
         result.light.sky = result.light.sky + l.light.sky * share;
         result.light.bounce   = result.light.bounce + l.light.bounce * share;
         result.light.emitters = result.light.emitters + l.light.emitters * share;
+        result.light.sky_occlusion += l.light.sky_occlusion * share;
         result.weight += l.weight * share;
         remaining -= share;
     }

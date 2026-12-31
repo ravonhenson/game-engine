@@ -26,6 +26,7 @@ struct VulkanState {
     gpu::GeometryPipelines geometryPipelines;
     gpu::RayPipeline rayPipeline;
     gpu::ProbeHistory probeHistory;
+    gpu::ProbeScratch probeScratch;
     struct FrameSlot {
         gpu::FrameCommands commands;
         gpu::FrameResources data;

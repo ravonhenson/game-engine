@@ -222,20 +222,30 @@ void Landscape::settle(const Viewer& viewer) {
 }
 
 Landscape::Frame Landscape::frame(const Viewer& viewer, Direction sun, bool clouds,
-                                  double cloud_seconds, double water_seconds) const {
+                                  double cloud_seconds, double water_seconds,
+                                  const Viewer* origin) const {
     const double radius = impl_->surface.radius();
     const auto& p       = viewer.position;
     const double high   = length(p) - radius;
     // From the haze on the ground to the darkness of space.
     const double space = fade(high, 4000, 60'000);
     Frame frame{.camera = viewer.camera(radius)};
+    const Viewer& basis = origin ? *origin : viewer;
+    if (origin) {
+        const auto look       = viewer.turn_planet(camera_basis(0, viewer.pitch).forward);
+        const auto dir        = basis.turn_view(look);
+        frame.camera.position = basis.to_view(p);
+        frame.camera.yaw      = std::atan2(dir.x, -dir.z);
+        frame.camera.pitch    = std::atan2(dir.y, std::hypot(dir.x, dir.z));
+    }
     auto& light              = frame.lighting;
     light.shadows            = viewer.clearance < 150;
     light.shadow_extent      = 110;
+    light.shadow_center      = frame.camera.position + Vec3{0, 2, 0};
     light.effect             = impl_->sky;
     light.resolve_confidence = true;
-    light.sun_direction      = viewer.turn_view(sun);
-    const auto &r = viewer.right, &u = viewer.up, &b = viewer.back;
+    light.sun_direction      = basis.turn_view(sun);
+    const auto &r = basis.right, &u = basis.up, &b = basis.back;
     light.parameters[0] = {float(r.x), float(u.x), float(b.x), float(space)};
     light.parameters[1] = {float(r.y), float(u.y), float(b.y), float(radius)};
     light.parameters[2] = {float(r.z), float(u.z), float(b.z), float(high)};
@@ -243,7 +253,7 @@ Landscape::Frame Landscape::frame(const Viewer& viewer, Direction sun, bool clou
     auto wrap           = [](double v) { return float(v - 1024 * std::floor(v / 1024)); };
     light.parameters[3] = {wrap(p.x), wrap(p.y), wrap(p.z),
                            float(std::remainder(water_seconds, 64.))};
-    light.parameters[4] = {float(p.x), float(p.y), float(p.z), 0};
+    light.parameters[4] = {float(p.x), float(p.y), float(p.z), origin ? 1.f : 0.f};
 
     if (clouds) {
         // Split the seed into small offsets to keep the shader's noise coordinates precise.
@@ -259,8 +269,9 @@ Landscape::Frame Landscape::frame(const Viewer& viewer, Direction sun, bool clou
 
     const auto screen  = impl_->app.stats();
     const float aspect = float(std::max(1u, screen.width)) / std::max(1u, screen.height);
-    const Frustum frustum(
-        view_projection({}, 0, viewer.pitch, aspect, frame.camera.nearest, frame.camera.farthest));
+    const Frustum frustum(view_projection(frame.camera.position, frame.camera.yaw,
+                                          frame.camera.pitch, aspect, frame.camera.nearest,
+                                          frame.camera.farthest));
     const double far = impl_->builder.range(p);
     std::vector<Draw> woods;
     for (const auto& [key, shown] : impl_->shown) {
@@ -272,21 +283,27 @@ Landscape::Frame Landscape::frame(const Viewer& viewer, Direction sun, bool clou
         const auto distance = length(shown.anchor - p);
         // Keep nearby offscreen casters in the light's view.
         const bool caster = trees && light.shadows && distance < size + 210.;
-        if (trees && !caster && !frustum.intersects(viewer.to_view(shown.anchor), shown.tree_bound))
+        if (trees && !caster && !frustum.intersects(basis.to_view(shown.anchor), shown.tree_bound))
             continue;
         if (distance > far + size) continue;
         Draw draw{shown.mesh, {impl_->app.white_texture()}, {}};
         draw.material.effect       = EffectId{impl_->sky.slot + 1};
         draw.material.parameters.x = trees ? 1.f : 0.f;
-        draw.cast_shadows          = caster;
-        draw.object_id             = shown.object;
-        viewer.put(draw, shown.anchor, {});
+        // The procedural shader computes colors per pixel. Supply representative
+        // diffuse albedos for secondary rays and never shade from climate data.
+        draw.ray_face_normal = !trees;
+        if (origin) draw.material.tint = trees ? Vec3{.07f, .16f, .05f} : Vec3{.16f, .17f, .08f};
+        draw.cast_shadows = caster;
+        draw.object_id    = shown.object;
+        basis.put(draw, shown.anchor, {});
         (trees ? woods : frame.draws).push_back(draw);
     }
     // Front-to-back submission lets nearby leaves hide more distant branches.
-    std::sort(woods.begin(), woods.end(), [](const Draw& a, const Draw& b) {
-        return dot(a.position, a.position) < dot(b.position, b.position);
-    });
+    std::sort(woods.begin(), woods.end(),
+              [eye = frame.camera.position](const Draw& a, const Draw& b) {
+                  const auto da = a.position + eye * -1.f, db = b.position + eye * -1.f;
+                  return dot(da, da) < dot(db, db);
+              });
     frame.draws.insert(frame.draws.end(), woods.begin(), woods.end());
     for (const auto& [i, loaded] : impl_->roofs) {
         const auto& rock    = impl_->surface.roofs()[i];
@@ -295,9 +312,10 @@ Landscape::Frame Landscape::frame(const Viewer& viewer, Direction sun, bool clou
         Draw draw{loaded.mesh, {impl_->app.white_texture()}, {}};
         draw.material.effect       = EffectId{impl_->sky.slot + 1};
         draw.material.parameters.x = 2;
-        draw.cast_shadows          = light.shadows && distance < 210 + cave_reach;
-        draw.object_id             = loaded.object;
-        viewer.put(draw, rock.origin, {});
+        if (origin) draw.material.tint = {.24f, .21f, .18f};
+        draw.cast_shadows = light.shadows && distance < 210 + cave_reach;
+        draw.object_id    = loaded.object;
+        basis.put(draw, rock.origin, {});
         frame.draws.push_back(draw);
     }
     if (impl_->cube != Mesh{})
@@ -306,14 +324,14 @@ Landscape::Frame Landscape::frame(const Viewer& viewer, Direction sun, bool clou
             const double distance = length(b.center - p);
             if (distance > far + b.bound || distance > 2000 + b.bound) continue;
             const bool caster = light.shadows && distance < 210 + b.bound;
-            if (!caster && !frustum.intersects(viewer.to_view(b.center), b.bound)) continue;
+            if (!caster && !frustum.intersects(basis.to_view(b.center), b.bound)) continue;
             Draw draw{impl_->cube, {impl_->app.white_texture()}, {}};
             draw.object_id       = impl_->blockIds[id];
             draw.scale           = b.size;
             draw.material.tint   = b.tint;
             draw.material.effect = EffectId{};
             draw.cast_shadows    = caster;
-            viewer.put(draw, b.center, b.rotation);
+            basis.put(draw, b.center, b.rotation);
             frame.draws.push_back(draw);
         }
     return frame;

@@ -80,7 +80,7 @@ input[type=range]{accent-color:var(--mint);cursor:pointer}
 .value{font-size:clamp(24px,2.2vw,34px);letter-spacing:-.03em;font-weight:560}
 .label{font-size:12px;color:var(--dim);display:block}
 #note{max-width:74ch;color:var(--dim);font-size:13px}
-#tally{overflow-x:auto;margin-top:8px}
+#tally,#tracks{overflow-x:auto;margin-top:8px}
 table{width:100%;border-collapse:collapse;font-size:13px;white-space:nowrap}
 th,td{padding:8px 10px;text-align:right;border-top:1px solid var(--border)}
 th:first-child,td:first-child{text-align:left;padding-left:0}
@@ -132,11 +132,14 @@ code{display:block;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--paper
 </div>
 <div class="card"><h2 id="metricTitle"></h2><div id="metrics"></div><p id="note"></p></div>
 </section>
+<section class="card" id="continuous" hidden><div class="bar"><h2>Continuous motion</h2>
+<div class="links"><a id="trackLink" target="_blank">continuous.csv</a></div></div>
+<div id="tracks"></div><p id="trackMethod" class="muted"></p></section>
 <section class="card"><div class="bar"><h2>Frame cost</h2><div class="links" id="files"></div></div>
 <div id="tally"></div><p id="memory" class="muted"></p></section>
 <details><summary>Measurement details and reproduction command</summary><p id="method"></p>
 <p>GPU update times include classification, traversal, hit lighting and blending. Full GPU frame times include hierarchy builds and pipeline waits. CPU preparation includes motion tracking, probe and geometry preparation and delayed query collection. The camera timing runs before diagnostic images so it can include growth in allocated storage on the first zoom. The pre-pass interval can include waiting for an available image. It does not isolate a single cause. The timed replay makes no image or probe captures. It collects pass timestamps and delayed probe counts. Peaks may occur on different frames. The 95th percentile uses nearest rank. Playback steps through the captured images. The lighting changes have consecutive early captures and wider gaps later.</p>
-<p>Active probe memory counts the two volumes and each frame slot’s hit, direction, placement and radiance buffers. It excludes scene acceleration structures, shared resources, allocator slack and storage retained for a larger zoom. The exposure control applies the same gain to both renderings and the reference before display mapping. Grid colors and the original scene-linear RGB errors stay unchanged. Use the arrow keys to step through the saved images, or click the graph to select the closest capture.</p>
+<p>Active probe memory includes two volumes, per-slot placement data and one shared set of hit, direction and radiance buffers. Older captures count these buffers separately per slot. The totals exclude scene acceleration structures, allocator slack and reserved zoom capacity. The exposure control applies the same gain to both renderings and the reference before display mapping. Grid colors and the original scene-linear RGB errors stay unchanged. Use the arrow keys to step through the saved images, or click the graph to select the closest capture.</p>
 <code id="command"></code></details>
 </main>
 <script type="application/json" id="data">MOTION_DATA</script>
@@ -196,7 +199,7 @@ function prepare(start){
  if(grid) runs.forEach((r,i)=>makeButton($('choices'),scenes[r.scene]||r.scene,()=>{scene=i;prepare(0)},scene===i));
  else Object.entries(labels).forEach(([key,title])=>makeButton($('choices'),title,()=>{caseName=key;prepare(runs[room].changes[key].arrival)},key===caseName));
  const size=run.size.join(' × ');
- put('sceneInfo',size+'   ·   '+(grid?'Matched camera path':number(pair.probes)+' probes')+'   ·   64 rays per probe');
+ put('sceneInfo',size+'   ·   '+(grid?'Matched camera path':number(pair.probes)+' probes')+(run.shared?'   ·   64 rays per active probe':'   ·   64 rays per probe'));
  const options=grid?['Grid levels','CPU path tracer']:['Settled DDGI','CPU path tracer'];
  $('reference').replaceChildren(...options.map((text,i)=>new Option(text,String(i))));
  $('plots').replaceChildren();plot=0;
@@ -207,10 +210,10 @@ function prepare(start){
   const a=document.createElement('a');a.href=run.base+name;a.textContent=name;a.target='_blank';$('files').appendChild(a);
  }
  put('command',run.command.replace(/^path_trace /,'.\\build\\win\\path_trace.exe '));
- const description=grid?'The uniform and nested passes share a moving camera and the same lighting. A zoom adds a finer level. The exterior axes of an inspection camera follow the subject center. The colored diagnostic shows how the levels blend. Black means no grid coverage or no shaded receiver. The CPU comparison is available at the start, after zooming and at the cut.':
+ const description=grid?'The uniform and nested passes share a moving camera and the same lighting. A zoom adds a finer level. '+(run.focus_depth?'The fine grid follows a surface '+fmt(run.focus_depth,3)+' units ahead of the camera.':'The grid follows the camera. Axes outside the scene follow the subject center.')+' The colored diagnostic shows how the levels blend. Black means no grid coverage or no shaded receiver. The CPU comparison is available at the start, after zooming and at the cut.':
  'The images isolate diffuse bounce light in the point room at twice the selected exposure. Direct and specular light are excluded, so the metallic sphere appears almost black. The fixed and adaptive passes share the same starting view and ray rotations. The settled DDGI target starts with the final scene, warms up for '+Math.min(240,Math.max(24,run.count*2))+' updates, then follows the same rotation sequence. The CPU path tracer independently renders the final state. MAE is the mean absolute error against the selected image. The graph always uses settled lighting for its error curve.';
  put('method',description+' Each CPU reference uses '+run.samples+' samples per pixel.'+(grid?'':' Early variation sums absolute RGB differences after the change, subtracts the net difference per channel, then divides by the number of intervals. It measures reversals and overshoot. Late flicker is the mean absolute RGB difference between consecutive images in the final interval.')+' The run used '+run.slots+' frame slots with Vulkan validation '+(run.validation?'on.':'off.'));
- performanceTable();chooseReference(start);
+ continuousTable();performanceTable();chooseReference(start);
 }
 function chooseReference(f){
  stop();
@@ -268,6 +271,17 @@ function show(i){
   put('note','Settled means the error stays at or below '+fmt(pair.threshold,5)+', 10% of the fixed error on the first update in the final scene. At least four consecutive updates must qualify. Variation uses the first '+A.window+' intervals. Flicker uses the last '+A.tail+' updates.');
  }
  chart();
+}
+function continuousTable(){
+ const data=run.continuous;
+ $('continuous').hidden=grid||!data;
+ if(grid||!data)return;
+ const pct=n=>fmt(n*100,3)+'%';
+ const row=(label,values)=>'<tr><td>'+label+'</td><td>'+pct(values.fixed)+'</td><td>'+pct(values.flagged)+'</td><td class="b">'+pct(values.adaptive)+'</td></tr>';
+ $('tracks').innerHTML='<table><thead><tr><th>Motion</th><th>Fixed 97%</th><th>Forced 67%</th><th>Adaptive</th></tr></thead><tbody>'+
+ row('Sun · 24-minute day at 60 Hz',data.sun)+row('Lamp · 1/32 cell per update',data.orbit)+'</tbody></table>';
+ put('trackMethod','Mean absolute frame-to-frame RGB change in diffuse bounce light, divided by mean luminance over '+number(data.count)+' updates. The sun moves over a closed room. The orbiting lamp changes the lighting itself, so its variation includes real motion. All runs use the same ray rotations.');
+ $('trackLink').href=run.base+'continuous.csv';
 }
 function performanceTable(){
  const title=grid?['Uniform','Nested']:['Fixed 97%','Adaptive'];

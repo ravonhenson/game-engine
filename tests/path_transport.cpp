@@ -13,6 +13,15 @@ int delta() {
     l.sun_radiance = white * (4 * pi);
     tracer.render({}, l, center(), 1);
     CHECK(close(tracer.image().pixels[0], white));
+    CHECK(close(*tracer.focus_distance({}), 1.f));
+    Camera past;
+    past.nearest = 1.1f;
+    CHECK(!tracer.focus_distance(past));
+    past.nearest  = .01f;
+    past.farthest = .9f;
+    CHECK(!tracer.focus_distance(past));
+    past.farthest = 0;
+    CHECK(rejects([&] { (void)tracer.focus_distance(past); }));
     CHECK(tracer.stats().rays == 1 && tracer.stats().shadow_rays == 1);
     CHECK(tracer.image(Layer::indirect).pixels[0] == Vec3{});
     PointLight point{{}, {4 * pi, 0, 0}};
@@ -36,6 +45,39 @@ int delta() {
     CHECK(tracer.stats().samples == 3);
     return 0;
 }
+int skyDistance() {
+    auto l        = dark();
+    l.environment = 1;
+    auto run      = [&](bool nearPanel, bool farPanel, float start, Vec3& reference, Vec3& result) {
+        Scene scene;
+        add(scene, -1);
+        scene.panorama = {1, 1, {white}};
+        if (nearPanel) add(scene, .1f, 10);
+        if (farPanel) add(scene, 2.f, 100);
+        PathTracer tracer(std::move(scene), 1);
+        auto settings = center();
+        tracer.render({}, l, settings, 4096);
+        const auto beauty = tracer.image().pixels;
+        reference         = tracer.image(Layer::diffuse_sky).pixels[0];
+        CHECK(tracer.image(Layer::distant_diffuse_sky).pixels[0] == reference);
+        settings.sky_visibility_start = start;
+        tracer.render({}, l, settings, 4096);
+        CHECK(tracer.stats().samples == 4096 && tracer.image().pixels == beauty &&
+                   tracer.image(Layer::diffuse_sky).pixels[0] == reference);
+        result                        = tracer.image(Layer::distant_diffuse_sky).pixels[0];
+        settings.sky_visibility_start = -1;
+        CHECK(rejects([&] { tracer.render({}, l, settings, 1); }));
+        return 0;
+    };
+    Vec3 reference, skipped;
+    CHECK(run(false, false, 2, reference, skipped) == 0 && reference == skipped &&
+          reference.x > .8f);
+    CHECK(run(true, false, 2, reference, skipped) == 0 && reference.x < .03f && skipped.x > .55f);
+    CHECK(run(true, true, 2, reference, skipped) == 0 && skipped.x < .01f);
+    CHECK(run(true, false, .5f, reference, skipped) == 0 && reference == skipped);
+    return 0;
+}
+
 int furnace() {
     Scene scene;
     add(scene, -1).material.metallic = 1;
@@ -200,5 +242,5 @@ int bounce() {
 }
 }  // namespace
 int main() {
-    return delta() || furnace() || emitter() || glossy() || fixture() || bounce();
+    return delta() || skyDistance() || furnace() || emitter() || glossy() || fixture() || bounce();
 }

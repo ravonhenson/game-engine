@@ -199,7 +199,10 @@ FrameGraph::Program FrameGraph::compile(Key key, const Image& env) const {
                 if (key.poses) survey.push_back({deformed, computeRead});
                 pass(Operation::placeProbes, "Classify probes", std::move(survey));
             }
-            const auto hits = input(rayHits, "Probe hits", undefined);
+            // Include the preceding submission's compute reads and writes.
+            // Hits also hold the direction tail read through a device address.
+            // Diagnostic transfer reads finish synchronously before returning.
+            const auto hits = input(rayHits, "Probe hits", computeWrite);
             std::vector<Use> trace{
                 {top, rayQueryRead}, {materials, computeRead}, {hits, computeWrite}};
             if (key.poses) trace.push_back({deformed, computeRead});
@@ -208,7 +211,7 @@ FrameGraph::Program FrameGraph::compile(Key key, const Image& env) const {
                  !key.rayReadback && !key.update);
             if (key.update) {
                 const auto maps     = input(rayMaterials, "Probe materials", computeRead);
-                const auto radiance = input(rayRadiance, "Probe radiance", undefined);
+                const auto radiance = input(rayRadiance, "Probe radiance", computeWrite);
                 std::vector<Use> shade{{top, rayQueryRead},     {materials, computeRead},
                                        {maps, computeRead},     {hits, computeRead},
                                        {frame, uniformRead},    {sky, computeSample},
@@ -653,12 +656,12 @@ VkResult FrameGraph::prepare(Resources& r, FrameResources& frame, const Instanci
             case Source::rayTop: stream = &rays->topBuffer(); break;
             case Source::rayInstances: stream = &rays->placements; break;
             case Source::rayObjects: stream = &rays->objects; break;
-            case Source::rayHits: stream = &rays->hits; break;
+            case Source::rayHits: stream = rays->hits.get(); break;
             case Source::probeLocations: stream = &rays->locations; break;
             case Source::probeCountReadback: stream = &frame.probeCounts; break;
             case Source::rayCapture: stream = &rays->readback; break;
             case Source::rayMaterials: stream = &rays->materials; break;
-            case Source::rayRadiance: stream = &rays->radiance; break;
+            case Source::rayRadiance: stream = rays->radiance.get(); break;
             case Source::previousVolume: stream = &rays->previous->buffer; break;
             case Source::volumeCapture: stream = &rays->updateReadback; break;
             case Source::probeVolume: stream = &frame.probes->buffer; break;

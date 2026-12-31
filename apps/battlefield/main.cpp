@@ -4,6 +4,7 @@
 #include <thread>
 
 #include "field.h"
+#include "field_probes.h"
 #include "live.h"
 #include "measure.h"
 #include "play.h"
@@ -18,7 +19,7 @@ struct Options {
     battlefield::Workload run;
     RendererOptions renderer;
     unsigned players = 2048, ticks = 720, seed = 2026;
-    bool benchmark = false, cap = false;
+    bool benchmark = false, cap = false, history = false;
     const char* replay    = nullptr;
     const char* capture   = nullptr;
     Submission submission = Submission::Instanced;
@@ -40,6 +41,11 @@ Options parse(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string_view flag = argv[i];
         if (r.aa.parse(flag, i, argc, argv)) continue;
+        if (flag == "--live-probes" || flag == "--probe-history") {
+            opt.renderer.probe_rays = true;
+            opt.history |= flag == "--probe-history";
+            continue;
+        }
         if (flag == "--no-validation") {
             opt.renderer.validation = false;
             continue;
@@ -98,7 +104,8 @@ Options parse(int argc, char** argv) {
     }
     if (r.scene != "dusk" && r.scene != "classic") throw std::invalid_argument("unknown scene");
     if (r.camera.empty()) r.camera = r.dusk() ? "breach" : "gate";
-    if ((opt.replay && generate) || (opt.benchmark && opt.capture) || !r.fps || !r.frames ||
+    if ((opt.replay && generate) || (opt.benchmark && opt.capture) ||
+        (opt.history && (opt.benchmark || opt.capture)) || !r.fps || !r.frames ||
         r.warmup > 1000000 || r.frames > 1000000 ||
         (r.camera != "gate" && r.camera != "overview" && r.camera != "breach"))
         throw std::invalid_argument("invalid combination, frame count or camera");
@@ -114,7 +121,7 @@ Options parse(int argc, char** argv) {
         opt.submission = Submission::GpuOcclusion;
     else
         throw std::invalid_argument("unknown submission mode");
-    r.aa.select(!opt.capture && !opt.benchmark);
+    r.aa.select(!opt.capture && !opt.benchmark && !opt.history);
     if (opt.replay && opt.capture) experiment::check_trace_paths({opt.replay, opt.capture});
     return opt;
 }
@@ -130,7 +137,8 @@ int run(const Options& opt) {
     const auto recording = load(opt);
     const auto& r        = opt.run;
     if (r.start > recording.duration() ||
-        (opt.benchmark && r.start + double(r.warmup + r.frames - 1) / r.fps > recording.duration()))
+        ((opt.benchmark || opt.history) &&
+         r.start + double(r.warmup + r.frames - 1) / r.fps > recording.duration()))
         throw std::invalid_argument("requested time exceeds the recording duration");
     const bool dusk = r.dusk();
     const EffectProgram sunset{LIVE_SHADER_DIR "dusk.frag.spv",
@@ -142,6 +150,8 @@ int run(const Options& opt) {
                   " O outlines   •   Esc exit",
                   programs, ASSET_DIR, nullptr, opt.renderer))
         return 1;
+    battlefield::FieldProbes probes(app, opt.renderer.probe_rays);
+    if (opt.history && !probes.enabled) return 77;
     battlefield::Field assets(app, dusk);
     const auto& field = assets.field;
     std::vector<Instance> units(recording.players());
@@ -165,14 +175,18 @@ int run(const Options& opt) {
             lighting.parameters[6] = {p.x, p.y, p.z, 0};
         }
         r.aa.apply(lighting);
+        probes.apply(lighting, eye);
         if (!app.render(eye, field, {}, lighting, path, scene))
             throw std::runtime_error("render failed");
+        probes.submitted();
         return sample_ms;
     };
-    if (opt.capture) {
+    if (opt.history) {
+        battlefield::probe_history(app, r, probes, draw);
+    } else if (opt.capture) {
         // A single cold submission cannot show motion or accumulated coverage.
-        if (r.aa.temporal())
-            for (int i = 16; i > 0; --i)
+        if (probes.enabled || r.aa.temporal())
+            for (int i = probes.enabled ? 40 : 16; i > 0; --i)
                 draw(std::max(0., r.start - double(i) / r.fps));
         draw(r.start, opt.capture);
     } else if (opt.benchmark)
@@ -190,7 +204,10 @@ int run(const Options& opt) {
             if (!paused) {
                 const auto previous = time;
                 time                = std::fmod(time + viewer.elapsed, recording.duration());
-                if (time < previous) app.reset_history();
+                if (time < previous) {
+                    app.reset_history();
+                    probes.reset();
+                }
             }
             draw(time);
             if (opt.cap)
@@ -202,9 +219,9 @@ int run(const Options& opt) {
 }  // namespace
 
 int main(int argc, char** argv) try {
-#ifdef BATTLEFIELD_SESSIONS
     if (argc > 1 && std::string_view(argv[1]) == "--play")
         return battlefield::run_play(argc - 2, argv + 2);
+#ifdef BATTLEFIELD_SESSIONS
     if (argc > 1 && std::string_view(argv[1]) == "--live")
         return battlefield::run_live(argc - 2, argv + 2);
 #endif
@@ -213,18 +230,20 @@ int main(int argc, char** argv) try {
     std::cerr << "battlefield: " << e.what()
               << "\n"
                  "Usage: "
-#ifdef BATTLEFIELD_SESSIONS
-                 "battlefield --play [--players N] [--demo] [--single-shadow]\n"
+                 "battlefield --play [--players N] [--demo] [--single-shadow] [--live-probes]\n"
                  "           [--capture FILE.png --tick N | --frames DIR]\n"
+#ifdef BATTLEFIELD_SESSIONS
                  "       battlefield --live (--replay FILE | --players N --ticks N) [--player ID] "
-                 "[--port N] [--metrics FILE]\n"
-                 "       "
+                 "[--port N] [--metrics FILE] [--live-probes]\n"
 #endif
+                 "       "
                  "battlefield [--replay FILE | --players N --ticks N --seed N] [--time SECONDS] "
                  "[--fps N]\n"
-                 "    [--scene dusk|classic] [--camera breach|gate|overview] [--cascades]\n"
+                 "    [--scene dusk|classic] [--camera breach|gate|overview] [--cascades] "
+                 "[--live-probes]\n"
                  "    [--mode individual|instanced|indirect|gpu|occlusion]\n"
-                 "    [--capture FILE.png | --benchmark [--profile-graph] --frames N --warmup N]\n"
+                 "    [--capture FILE.png | --benchmark [--profile-graph] | --probe-history] "
+                 "[--frames N --warmup N]\n"
                  "    [--geometry auto|legacy|reference|gpu|hiz|predict] [--aa "
                  "off|spatial|temporal] [--taa-view color|motion|rejection|weight] "
                  "[--scale 0.5..1]\n"

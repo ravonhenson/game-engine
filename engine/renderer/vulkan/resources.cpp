@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <span>
 #include <utility>
 
 #include "assets/mesh.h"
@@ -23,7 +24,8 @@ struct ProbeLevel {
     alignas(16) engine::Vec3 border;
 };
 static_assert(sizeof(ProbeLevel) == 48 && offsetof(ProbeLevel, shift) == 16 &&
-              offsetof(ProbeLevel, border) == 32 && sizeof(engine::ProbeChanges::Region) == 32);
+              offsetof(ProbeLevel, border) == 32 && sizeof(engine::ProbeChanges::Region) == 48 &&
+              offsetof(engine::ProbeChanges::Region, sources) == 32);
 struct FrameUniforms {
     engine::Mat4 viewProjection;
     float eye[4], lightPosition[4], intensity[4], sun[4], radiance[4], options[4];
@@ -38,7 +40,7 @@ struct FrameUniforms {
     float probeCaps[4];
     ProbeLevel probeLevels[engine::ProbeGrid::max_levels];
     engine::ProbeChanges::Region probeRegions[engine::ProbeChanges::capacity];
-    float probeFocus[4];
+    float probeFocus[4], probeResponse[4];
 };
 static_assert(
     offsetof(FrameUniforms, parameters) == 160 && offsetof(FrameUniforms, shadowCenter) == 288 &&
@@ -46,7 +48,8 @@ static_assert(
     offsetof(FrameUniforms, temporal) == 368 && offsetof(FrameUniforms, probeOrigin) == 464 &&
     offsetof(FrameUniforms, probeGrid) == 480 && offsetof(FrameUniforms, probeInfo) == 496 &&
     offsetof(FrameUniforms, probeLevels) == 528 && offsetof(FrameUniforms, probeRegions) == 816 &&
-    offsetof(FrameUniforms, probeFocus) == 1328 && sizeof(FrameUniforms) == 1344);
+    offsetof(FrameUniforms, probeFocus) == 1584 && offsetof(FrameUniforms, probeResponse) == 1600 &&
+    sizeof(FrameUniforms) == 1616);
 static_assert(sizeof(Object) == 128);
 
 void Allocation::release(VkDevice device) {
@@ -495,6 +498,66 @@ VkResult Resources::place(Mesh& mesh, VkDeviceSize bytes) {
     return VK_SUCCESS;
 }
 
+// Build once at upload. Only meshes with multiple joint indices need this
+// information. A dense set of small triangles must not amplify hand motion,
+// so distribute triangle area over its three vertices and their influences.
+static std::shared_ptr<const JointBounds> skinBounds(const assets::Geometry& geometry,
+                                                     uint32_t last) {
+    using engine::Vec3;
+    struct Box {
+        Vec3 lo{}, hi{};
+        double area{};
+        bool used{};
+    };
+    std::vector<Box> bounds(last + 1);
+    auto position = [&](uint32_t i) {
+        const auto& p = geometry.vertices[i].position;
+        return Vec3{p[0], p[1], p[2]};
+    };
+    double total = 0;
+    for (size_t i = 0; i + 2 < geometry.indices.size(); i += 3) {
+        const auto* triangle = &geometry.indices[i];
+        if (std::max({triangle[0], triangle[1], triangle[2]}) >= geometry.vertices.size())
+            return {};
+        const auto a     = position(triangle[0]);
+        const auto cross = engine::affine::cross(position(triangle[1]) + a * -1.f,
+                                                 position(triangle[2]) + a * -1.f);
+        const auto area  = std::sqrt(engine::dot(cross, cross));
+        for (auto index : std::span(triangle, 3)) {
+            const auto p       = position(index);
+            const auto& vertex = geometry.vertices[index];
+            for (size_t k = 0; k < vertex.weights.size(); ++k) {
+                if (vertex.weights[k] <= 0) continue;
+                auto& box = bounds[vertex.joints[k]];
+                if (!box.used) {
+                    box.lo = box.hi = p;
+                    box.used        = true;
+                } else {
+                    box.lo = {std::min(box.lo.x, p.x), std::min(box.lo.y, p.y),
+                              std::min(box.lo.z, p.z)};
+                    box.hi = {std::max(box.hi.x, p.x), std::max(box.hi.y, p.y),
+                              std::max(box.hi.z, p.z)};
+                }
+                const double mass = vertex.weights[k] * area;
+                box.area += mass;
+                total += mass;
+            }
+        }
+    }
+    auto result = std::make_shared<JointBounds>();
+    for (uint32_t i = 0; i <= last; ++i) {
+        const auto& b = bounds[i];
+        if (b.used)
+            result->push_back({(b.lo + b.hi) * .5f, (b.hi + b.lo * -1.f) * .5f, i,
+                               float(total > 0 ? b.area / total : 0)});
+    }
+    if (!(total > 0) || !std::isfinite(total)) {
+        for (auto& b : *result)
+            b.share = 1.f / float(result->size());
+    }
+    return result->empty() ? nullptr : result;
+}
+
 VkResult Resources::upload(const assets::Geometry& geometry, bool generated, uint32_t replace) {
     auto mesh = std::make_unique<Mesh>();
     mesh->geometry_id =
@@ -516,6 +579,7 @@ VkResult Resources::upload(const assets::Geometry& geometry, bool generated, uin
             hi[i] = std::max(hi[i], v.position[i]);
         }
     }
+    if (rayQueries && mesh->maxJoint) mesh->jointBounds = skinBounds(geometry, mesh->maxJoint);
     mesh->center  = {(lo[0] + hi[0]) * .5f, (lo[1] + hi[1]) * .5f, (lo[2] + hi[2]) * .5f};
     mesh->extent  = {(hi[0] - lo[0]) * .5f, (hi[1] - lo[1]) * .5f, (hi[2] - lo[2]) * .5f};
     const auto vb = geometry.vertices.size() * sizeof(assets::Vertex);
@@ -937,14 +1001,18 @@ VkResult Resources::updateCamera(Buffer& camera, const engine::Camera& eye, floa
                 live ? live->overlap.shifts[i] : engine::ProbeShift{}, part.border_shift()};
         }
         if (live) {
-            const auto& changes = live->changes;
-            const auto regions  = changes.regions();
-            frame.probeInfo[2]  = uint32_t(changes.adaptive);
-            frame.probeInfo[3]  = uint32_t(regions.size());
-            frame.probeCaps[0]  = changes.global().light;
-            frame.probeCaps[1]  = changes.global().distance;
-            frame.probeCaps[2]  = engine::ProbeHistoryLength::limit;
-            frame.probeCaps[3]  = engine::ProbeHistoryLength::recovery_frames;
+            const auto& changes    = live->changes;
+            const auto regions     = changes.regions();
+            frame.probeInfo[2]     = uint32_t(changes.adaptive);
+            frame.probeInfo[3]     = uint32_t(regions.size());
+            frame.probeCaps[0]     = changes.global().light;
+            frame.probeCaps[1]     = changes.global().distance;
+            frame.probeCaps[2]     = engine::ProbeHistoryLength::limit;
+            frame.probeCaps[3]     = engine::ProbeHistoryLength::recovery_frames;
+            frame.probeResponse[0] = changes.global().sources;
+            frame.probeResponse[1] = changes.global_travel();
+            frame.probeResponse[2] = engine::ProbeChanges::light_cells;
+            frame.probeResponse[3] = engine::ProbeChanges::distance_cells;
             std::copy(regions.begin(), regions.end(), frame.probeRegions);
         }
     }

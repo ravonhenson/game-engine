@@ -12,6 +12,27 @@
 #include "implementation.h"
 
 namespace engine {
+ProbeSequence::ProbeSequence(const Engine& app, bool requested)
+    : enabled(requested && app.stats().ray_queries), app_(app) {}
+
+void ProbeSequence::apply(Lighting& light, const ProbeGrid& grid) {
+    if (!enabled) return;
+    before_               = app_.stats().submitted;
+    request.settings.grid = grid;
+    update.reset_history  = request.settings.pass == 0;
+    request.update        = &update;
+    light.probe_rays      = &request;
+}
+
+bool ProbeSequence::submitted() {
+    if (!enabled) return false;
+    const auto id = app_.stats().submitted;
+    if (id == before_) return false;
+    before_ = id;
+    ++request.settings.pass;
+    return true;
+}
+
 Engine::Engine()  = default;
 Engine::~Engine() = default;
 bool Engine::open(int width, int height, const char* title, std::span<const EffectProgram> effects,
@@ -166,7 +187,7 @@ bool Engine::render(const Camera& camera, std::span<const Draw> objects, PointLi
                     HdrImage* hdr, TemporalImage* temporal) {
     if (!impl) return false;
     if (lighting.probe_rays && !impl->state->stats.ray_queries) return false;
-    if (lighting.lighting_view > LightingView::probe_levels ||
+    if (lighting.lighting_view > LightingView::reflected_sky ||
         (lighting.probes &&
          lighting.probes->data().size_bytes() > impl->state->resources.maxStorageBytes))
         return false;

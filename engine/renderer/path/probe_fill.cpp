@@ -57,7 +57,7 @@ struct Color {
 };
 struct Flux {
     Color sky, bounce, emitters;
-    double weight{};
+    double weight{}, lobe{}, blocked{};
 };
 
 uint32_t rayKey(uint32_t key, uint32_t pass, uint32_t lane) {
@@ -82,6 +82,9 @@ struct Accumulator {
             const float w = dot(d, directions.light[k]);
             if (w <= 0) continue;
             f.weight += w;
+            const double narrow = sq(sq(w));
+            f.lobe += narrow;
+            if (obs.distance >= 0) f.blocked += narrow;
             if (obs.distance < 0)
                 f.sky.add(obs.light, w);
             else {
@@ -104,11 +107,13 @@ struct Accumulator {
             const auto& f = flux[k];
             if (!(f.weight > 0)) return false;
             auto& l = probe.light[k];
-            l       = {f.sky.mean(f.weight), f.bounce.mean(f.weight), f.emitters.mean(f.weight)};
+            l       = {f.sky.mean(f.weight), f.bounce.mean(f.weight), f.emitters.mean(f.weight),
+                       float(f.blocked / f.lobe)};
             if (prior) {
                 const auto& p = prior->light[k];
                 l             = {mix(l.sky, p.sky, sourceHistory), mix(l.bounce, p.bounce, history),
-                                 mix(l.emitters, p.emitters, sourceHistory)};
+                                 mix(l.emitters, p.emitters, sourceHistory),
+                                 std::lerp(l.sky_occlusion, p.sky_occlusion, distanceHistory)};
             }
         }
         for (size_t k = 0; k < moments.size(); ++k) {

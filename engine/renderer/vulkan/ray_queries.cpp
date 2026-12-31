@@ -160,7 +160,7 @@ VkResult RayFrame::bind(std::span<const VkDescriptorImageInfo> textures) {
         .accelerationStructureCount = 1,
         .pAccelerationStructures    = &top_->handle};
     const VkDescriptorBufferInfo input{objects.handle, 0, objects.capacity};
-    const VkDescriptorBufferInfo output{hits.handle, 0, stats.hit_bytes};
+    const VkDescriptorBufferInfo output{hits->handle, 0, stats.hit_bytes};
     // Every allocated descriptor is initialized even on a smaller follow-up scene.
     std::vector<VkDescriptorImageInfo> images(textures.begin(), textures.end());
     images.resize(textureCapacity_, textures.front());
@@ -243,7 +243,7 @@ void RayFrame::dispatch(VkCommandBuffer cmd, VkPipeline pipeline, const Paramete
 }
 void RayFrame::copy(VkCommandBuffer cmd) const {
     const VkBufferCopy region{0, 0, stats.hit_bytes + stats.direction_bytes};
-    vkCmdCopyBuffer(cmd, hits.handle, readback.handle, 1, &region);
+    vkCmdCopyBuffer(cmd, hits->handle, readback.handle, 1, &region);
     if (stats.classified) {
         const VkBufferCopy states{countBytes, region.size, captureBytes() - region.size};
         vkCmdCopyBuffer(cmd, locations.handle, readback.handle, 1, &states);

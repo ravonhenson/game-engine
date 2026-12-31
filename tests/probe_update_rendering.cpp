@@ -13,6 +13,26 @@ bool pass(const Engine& app, std::string_view name) {
     return std::ranges::any_of(graph.plan.steps,
                                [&](const auto& step) { return step.name == name; });
 }
+// Scratch comes from the same queue's preceding submission, even when two
+// slots alternate. Protect its last compute readers before the next overwrite.
+bool scratchBarrier(const Engine& app, std::string_view stream, std::string_view writer) {
+    using namespace engine::graph;
+    const auto plan     = app.inspect_graph().plan;
+    const auto resource = std::ranges::find(plan.resources, stream, &Resource::name);
+    if (resource == plan.resources.end() || resource->initial != Access::computeWrite) return false;
+    const auto id = static_cast<ResourceId>(resource - plan.resources.begin());
+    for (const auto& step : plan.steps) {
+        for (auto use : step.uses) {
+            if (use.resource != id) continue;
+            return step.name == writer && use.access == Access::computeWrite &&
+                   std::ranges::any_of(step.barriers, [&](auto barrier) {
+                       return barrier.resource == id && barrier.before == Access::computeWrite &&
+                              barrier.after == Access::computeWrite;
+                   });
+        }
+    }
+    return false;
+}
 // The hit shader reads history by device address. Check the compiled
 // dependency explicitly, including when the control delays that read.
 bool validHistoryReads(const Engine& app) {
@@ -65,7 +85,8 @@ bool same(const ProbeVolume& a, const ProbeVolume& b, float tolerance = .00002f)
             const auto& p = x.light[k];
             const auto& q = y.light[k];
             light         = std::max({light, error(p.sky, q.sky), error(p.bounce, q.bounce),
-                                      error(p.emitters, q.emitters)});
+                                      error(p.emitters, q.emitters),
+                                      std::abs(p.sky_occlusion - q.sky_occlusion)});
         }
         // In a hierarchy the range doubles per level and the second
         // moment grows by four. Compare in cells and squared cells, so
@@ -223,6 +244,19 @@ int grazing(Engine& app) {
         }
     }
     CHECK(partial > 3);
+    // Terrain packs climate data into these attributes. Ignore them on
+    // both tracing paths when the draw requests geometric normals.
+    draws[0].ray_face_normal = scene.draws[0].ray_face_normal = true;
+    CHECK(app.render({}, draws, {}, lighting));
+    auto flat = PathTracer(scene, 2).light_probe_rays(query.settings, lighting, paths.directions,
+                                                      {}, nullptr, paths.placements);
+    CHECK(flat.size() == cpu.size());
+    size_t changed = 0;
+    for (size_t i = 0; i < flat.size(); ++i) {
+        CHECK(close(flat[i].light, out.rays[i].light, .00002f));
+        changed += error(flat[i].light, cpu[i].light) > .1f;
+    }
+    CHECK(changed > 20);
     CHECK(app.release_assets());
     return 0;
 }
@@ -346,6 +380,44 @@ int posed(Engine& app) {
         CHECK(cells[0].state == ProbeState::relocated && cells[0] != previous);
         previous = cells[0];
         ++request.settings.pass;
+    }
+    CHECK(app.release_assets());
+    return 0;
+}
+
+int weightedJoints(Engine& app) {
+    Scene scene;
+    add(scene, 0);
+    // Vertex 1 belongs to one triangle of two equal-area triangles.
+    // Its joint accounts for 1/6 of the mesh. Joint 2 has no influence.
+    scene.meshes[0].vertices[1].joints[0] = 1;
+    const auto draws                      = app.upload_scene(scene);
+    CHECK(draws.size() == 1);
+    const std::array models{InstanceModel{draws[0], draws[0], 0, 2, 10}};
+    const std::array actors{Instance{{0, 0, -1}, 0, 0, 0, 1, {30}}};
+    const auto identity = model_matrix({}, {1, 1, 1}, 0);
+    std::array poses{identity, identity, identity};
+    const InstanceScene population{models, actors, poses, 3};
+    ProbeUpdateCapture out;
+    ProbeUpdate update{true, &out};
+    update.classify = false;
+    ProbeRayRequest request{{ProbeGrid::around({}, 1, {4, 4, 4}, 2), 156}, nullptr, &update};
+    auto light       = dark();
+    light.probe_rays = &request;
+    auto step        = [&] {
+        ++request.settings.pass;
+        if (!app.render({}, {}, {}, light, nullptr, population)) return false;
+        update.reset_history = false;
+        return true;
+    };
+    CHECK(step());
+    poses[2][12] = 30.f;
+    CHECK(step() && out.changes.regions().empty());
+    poses[1][12] = .06f;
+    CHECK(step() && out.changes.regions().size() == 2);
+    for (const auto& box : out.changes.regions()) {
+        CHECK(close(box.geometry, .06f / std::sqrt(6.f)));
+        CHECK(box.high.x < 1.1f);
     }
     CHECK(app.release_assets());
     return 0;
@@ -581,11 +653,18 @@ int fastChanges(Engine& app) {
     CHECK(run() && !app.stats().probe_rays.change_regions && at(3).samples.light == 2);
     draws[0].material.emissive = panel.material.emissive;
     CHECK(run() && peak(at(3)) > .1f && at(3).samples.sources == 1 && at(3).samples.light == 2);
+    // Cell 7 lies in the extra diagonal of influence, beyond two
+    // spacings. The panel can still supply a first-hit source here.
+    CHECK(at(7).samples.light == 2 && at(7).samples.sources == 1 &&
+          at(7).samples.distance == ProbeHistoryLength::limit &&
+          at(10).samples.sources == ProbeHistoryLength::limit);
     draws[0].material.emissive = panel.material.emissive * .95f;
     CHECK(run() && at(3).samples.light == 2 && at(3).samples.sources == 1);
     draws[0].position.x += .03f;
     draws[0].material.emissive = panel.material.emissive * .92f;
-    CHECK(run() && at(3).samples.light == 3 && at(3).samples.distance == 2);
+    // The 3/95 fade and .03 movement independently limit the window.
+    CHECK(run() && close(at(3).samples.light, .08f * .95f / .03f, .0001f) &&
+          close(at(3).samples.distance, .25f * .25f / .03f, .0001f));
     draws[0].position.x = 1.75f;
     CHECK(run() && !peak(at(3)) && peak(at(17)) > .1f &&
           app.stats().probe_rays.change_regions == 2);
@@ -644,6 +723,97 @@ int fastChanges(Engine& app) {
     CHECK(run() && at(17).samples.light == 2);
     draws[0].material.tint = {};
     CHECK(run() && at(17).samples.light == 1);
+    CHECK(app.release_assets());
+    return 0;
+}
+
+int continuousMotion(Engine& app) {
+    Scene scene;
+    add(scene, -1, 2).object_id = {100};
+    auto draws                  = app.upload_scene(scene);
+    CHECK(draws.size() == 1);
+    auto light         = dark();
+    light.sun_radiance = white;
+    light.environment  = 1;  // First-hit sky remains independent of sun and lamp edits.
+    light.shadows = light.antialiasing = false;
+    ProbeRayCapture rays;
+    ProbeUpdateCapture output;
+    ProbeUpdate update{true, &output};
+    // Isolate history from genuine placement transitions.
+    update.classify = false;
+    ProbeRayRequest request{{ProbeGrid::around({}, 1, {4, 4, 4}, 4), 156}, &rays, &update};
+    light.probe_rays = &request;
+    PointLight point{{0, 0, 0}, white};
+    auto run = [&] {
+        ++request.settings.pass;
+        if (!app.render({}, draws, point, light)) return false;
+        update.reset_history = false;
+        return true;
+    };
+    constexpr float full = ProbeHistoryLength::limit;
+    // 24 minutes at 60 Hz. Change all three inputs on every submission.
+    for (unsigned frame = 0; frame < 72; ++frame) {
+        const float t       = frame * (2 * pi / (24 * 60 * 60));
+        light.sun_direction = {std::sin(t), 0, std::cos(t)};
+        point.position.x    = frame * .001f;
+        draws[0].position.x = frame * .0005f;
+        CHECK(run() && !app.stats().probe_rays.global_change &&
+              !app.stats().probe_rays.change_regions);
+        const float age = std::min(float(frame + 1), full);
+        for (const auto& probe : output.volume->data())
+            CHECK(probe.samples.light == age && probe.samples.distance == age &&
+                  probe.samples.sources == age && !probe.samples.recovery);
+    }
+    const auto per = request.settings.grid.cells_per_level();
+    auto age       = [&](unsigned level) { return output.volume->data()[level * per].samples; };
+    // The coarse grids keep accumulating. A global lamp has no bearing
+    // on the sky or geometry. Compare the fractional GPU weights to CPU.
+    for (unsigned i = 0; i < 40; ++i) {
+        const auto prior = output.volume;
+        point.position.x += .03125f;
+        CHECK(run() && app.stats().probe_rays.global_change);
+        CHECK(close(age(0).light, 16, .0001f) && close(age(1).light, 32, .0001f));
+        CHECK(age(2).light == full && age(3).light == full && age(0).distance == full &&
+              age(0).sources == full && !age(2).recovery);
+        if (i == 39) {
+            const auto cpu = blend_probe_rays(request.settings, output.rays, rays.directions,
+                                              prior.get(), 2, {}, output.changes);
+            CHECK(same(*cpu, *output.volume, .0001f));
+        }
+    }
+    auto prior = output.volume;
+    draws[0].position.x += .04f;
+    CHECK(run() && app.stats().probe_rays.change_regions == 2);
+    const auto cpu = blend_probe_rays(request.settings, output.rays, rays.directions, prior.get(),
+                                      2, {}, output.changes);
+    CHECK(same(*cpu, *output.volume, .0001f));
+    CHECK(close(age(0).light, 12.5f, .001f) && close(age(0).distance, 6.25f, .001f) &&
+          age(3).light == full && age(3).distance == full);
+    light.sun_radiance = white * .995f;
+    CHECK(run() && close(age(3).light, 16, .001f) && age(3).sources == full);
+    light.sun_direction = {.008f, 0, 1};
+    CHECK(run() && age(3).light > 3 && age(3).light < 10 && age(3).sources == full);
+    prior              = output.volume;
+    light.sun_radiance = {};
+    CHECK(run() && age(3).light == 1 && age(3).sources == full);
+    CHECK(same(*blend_probe_rays(request.settings, output.rays, rays.directions, prior.get(), 2, {},
+                                 output.changes),
+               *output.volume, .0001f));
+    // Brightness also moves every frame at sunrise. A tiny positive
+    // first sample against existing daylight must not reset all cells.
+    for (unsigned i = 1; i <= 48; ++i) {
+        const float t       = i * (2 * pi / (24 * 60 * 60));
+        light.sun_direction = {std::cos(t), std::sin(t), 0};
+        light.sun_radiance  = white * (3.8f * std::sin(t));
+        CHECK(run() && !app.stats().probe_rays.global_change);
+    }
+    CHECK(age(0).light == full && age(3).light == full && age(3).sources == full);
+    prior       = output.volume;
+    point.range = 2;
+    CHECK(run() && age(3).light == 1 && age(3).sources == full);
+    CHECK(same(*blend_probe_rays(request.settings, output.rays, rays.directions, prior.get(), 2, {},
+                                 output.changes),
+               *output.volume, .0001f));
     CHECK(app.release_assets());
     return 0;
 }
@@ -826,6 +996,8 @@ int history(Engine& app) {
         CHECK(stats.probe_rays.history_submission == last &&
               app.inspect_graph().previous_temporal == last);
         CHECK(!pass(app, "Read probe hits") && !pass(app, "Read probe lighting"));
+        CHECK(scratchBarrier(app, "Probe hits", "Trace probe rays"));
+        CHECK(scratchBarrier(app, "Probe radiance", "Light probe hits"));
         CHECK(uploads == stats.uploads.bytes);
         if (i >= 3)
             CHECK(!stats.probe_rays.descriptors_updated && !stats.probe_rays.built_top &&
@@ -1087,6 +1259,7 @@ int single() {
     CHECK(placement(app, true) == 0);
     CHECK(translated(app) == 0);
     CHECK(fastChanges(app) == 0);
+    CHECK(continuousMotion(app) == 0);
     CHECK(scrolling(app) == 0);
     CHECK(cavity(app) == 0);
     return history(app);
@@ -1107,14 +1280,29 @@ int check(bool required, bool fallback) {
         return fallback ? 0 : 77;
     }
     CHECK(!fallback);
+    ProbeSequence live(app), disabled(app, false);
+    auto light      = dark();
+    const auto grid = raySettings().grid;
+    disabled.apply(light, grid);
+    CHECK(!light.probe_rays && !disabled.submitted());
+    live.apply(light, grid);
+    CHECK(!live.submitted() && live.update.reset_history && live.request.settings.pass == 0);
+    CHECK(app.render({}, {}, {}, light) && live.submitted() && !live.submitted());
+    live.apply(light, grid);
+    CHECK(!live.update.reset_history && live.request.settings.pass == 1);
+    live.reset();
+    live.apply(light, grid);
+    CHECK(live.update.reset_history && live.request.settings.pass == 0);
     CHECK(placement(app, false) == 0);
     CHECK(parity(app) == 0);
     CHECK(grazing(app) == 0);
     CHECK(blockers(app) == 0);
     CHECK(posed(app) == 0);
+    CHECK(weightedJoints(app) == 0);
     CHECK(styles(app) == 0);
     CHECK(translated(app) == 0);
     CHECK(fastChanges(app) == 0);
+    CHECK(continuousMotion(app) == 0);
     CHECK(scrolling(app) == 0);
     CHECK(cavity(app) == 0);
     CHECK(history(app) == 0);

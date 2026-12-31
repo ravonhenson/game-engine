@@ -8,6 +8,7 @@
 
 #include "../../tools/render_options.h"
 #include "engine/engine.h"
+#include "field_probes.h"
 #include "infantry.h"
 
 namespace battlefield {
@@ -49,6 +50,47 @@ inline Visibility reference_counts(const engine::Frustum& frustum, engine::Vec3 
         if (dot(delta, delta) < model.lod_distance * model.lod_distance) ++result.detailed;
     }
     return result;
+}
+
+// Diagnostic capture waits for the volume. Keep it outside the timing path
+// and omit inactive cells, which carry a sentinel age of full history.
+template <class Draw>
+void probe_history(engine::Engine& app, const Workload& run, FieldProbes& probes, Draw draw) {
+    using namespace engine;
+    Input input;
+    ProbeUpdateCapture capture;
+    std::cout << "frame,level,active,inactive,reset,short_history,full_history,limited,mean_"
+                 "history,regions\n";
+    for (unsigned i = 0; i < run.warmup + run.frames; ++i) {
+        if (!app.poll(input) || input.pressed(Key::Escape))
+            throw std::runtime_error("probe study interrupted");
+        if (i == run.warmup) probes.update.readback = &capture;
+        draw(run.start + double(i) / run.fps);
+        if (i < run.warmup) continue;
+        if (!capture.volume || capture.volume->grid() != probes.request.settings.grid)
+            throw std::runtime_error("missing probe volume");
+        const auto& grid = capture.volume->grid();
+        const auto count = grid.cells_per_level();
+        for (unsigned level = 0; level < grid.levels; ++level) {
+            unsigned active = 0, reset = 0, shortHistory = 0, full = 0, limited = 0;
+            double kept = 0;
+            for (const auto& probe : capture.volume->data().subspan(level * count, count)) {
+                if (probe.placement.state == ProbeState::inactive) continue;
+                ++active;
+                const auto age = probe.samples.light;
+                reset += age == 1;
+                shortHistory += age <= 3;
+                full += age == ProbeHistoryLength::limit;
+                limited += probe.samples.recovery == ProbeHistoryLength::recovery_frames;
+                kept += 1. - 1. / age;
+            }
+            std::cout << std::format("{},{},{},{},{},{},{},{},{:.8f},{}\n", i - run.warmup + 1,
+                                     level, active, count - active, reset, shortHistory, full,
+                                     limited, active ? kept / active : 0.,
+                                     capture.changes.regions().size());
+        }
+    }
+    probes.update.readback = nullptr;
 }
 
 // Drive the same fractional ticks for every backend, regardless of presentation speed.
@@ -111,14 +153,14 @@ void measure(engine::Engine& app, const Recording& recording, const Workload& ru
     const auto& mem  = stats.device_memory;
     std::cout
         << std::format(
-               R"({{"event":"run","mode":"{}","camera":"{}","scene":"{}","build":"{}","compiler":"{}","width":{},"height":{},"players":{},"seed":{},"ticks":{},"checksum":"{:016x}","start":{},"fps":{},"warmup":{},"frames":{},"snapshot_bytes":{},"device_bytes":{},"instance_bytes":{},"loop_allocations":{},"frames_in_flight":{},"timestamp_bits":{},"period_ns":{},"aa":"{}","scale":{},"geometry":"{}","graph_profile":{},"cascades":{}}})",
+               R"({{"event":"run","mode":"{}","camera":"{}","scene":"{}","build":"{}","compiler":"{}","width":{},"height":{},"players":{},"seed":{},"ticks":{},"checksum":"{:016x}","start":{},"fps":{},"warmup":{},"frames":{},"snapshot_bytes":{},"device_bytes":{},"instance_bytes":{},"loop_allocations":{},"frames_in_flight":{},"timestamp_bits":{},"period_ns":{},"aa":"{}","scale":{},"geometry":"{}","graph_profile":{},"cascades":{},"live_probes":{}}})",
                run.mode, run.camera, run.scene, BUILD_CONFIG, BUILD_COMPILER, stats.width,
                stats.height, recording.players(), recording.seed(), recording.ticks(),
                recording.checksum(), run.start, run.fps, run.warmup, run.frames, recording.bytes(),
                mem.bytes, samples.front().frame.previous_instances->buffer_bytes,
                mem.count - allocated, stats.frames_in_flight, stats.timestamp_bits,
                stats.timestamp_period_ns, run.aa.name(), run.aa.scale, run.aa.geometryName(),
-               run.profileGraph, run.cascades)
+               run.profileGraph, run.cascades, stats.probe_rays.updated)
         << '\n';
     // Keep reference work out of all timed frames and avoid changing the caller's scene.
     const auto graph = app.inspect_graph();

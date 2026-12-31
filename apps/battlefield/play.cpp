@@ -4,8 +4,9 @@
 #include <filesystem>
 #include <iostream>
 
-#include "common.h"
+#include "cli_number.h"
 #include "engine/runtime.h"
+#include "field_probes.h"
 #include "melee.h"
 #include "play_controls.h"
 #include "trace_paths.h"
@@ -23,6 +24,7 @@ using siege::Match;
 struct Options {
     unsigned players = 256;
     bool demo        = false;
+    bool probes      = false;
     bool cascades    = true;
     std::string capture, frames, study;
     std::optional<unsigned> tick;
@@ -32,6 +34,10 @@ Options parse(int argc, char** argv) {
     Options opt;
     for (int i = 0; i < argc; ++i) {
         std::string_view key = argv[i];
+        if (key == "--live-probes") {
+            opt.probes = true;
+            continue;
+        }
         if (key == "--demo") {
             opt.demo = true;
             continue;
@@ -91,6 +97,7 @@ struct Session {
     Engine& app;
     const Options& opt;
     Melee melee{app};
+    FieldProbes probes{app, opt.probes};
     std::optional<Match> match;
     std::shared_ptr<const siege::Round> previous, current;
     std::vector<Instance> units;
@@ -124,6 +131,7 @@ struct Session {
         }
     }
     void reset() {
+        probes.reset();
         match.emplace(opt.players);
         previous = current = match->snapshot();
         controls           = {};
@@ -191,7 +199,11 @@ struct Session {
 #else
         (void)elapsed;
 #endif
-        return app.render(eye, melee.draws, {}, lighting, path, melee.field.scene(units));
+        probes.apply(lighting, eye);
+        if (!app.render(eye, melee.draws, {}, lighting, path, melee.field.scene(units)))
+            return false;
+        probes.submitted();
+        return true;
     }
     void record(const profile::Frame& result) {
         // Initial, paused and pre-restart work can finish during a measured frame.
@@ -246,6 +258,9 @@ struct Session {
             if (!opt.tick)
                 path = (std::filesystem::path(opt.frames) / (std::to_string(tick / 2) + ".png"))
                            .string();
+            if (probes.enabled && probes.request.settings.pass == 0)
+                for (int warm = 0; warm < 40; ++warm)
+                    if (!draw(1., 1.f / 30)) return 1;
             if (!draw(1., 1.f / 30, path.c_str())) return 1;
         }
         std::cout << "melee tick=" << last << " fighters=" << opt.players
@@ -263,7 +278,7 @@ int run_play(int argc, char** argv) {
     if (!app.open(800, 450,
                   "Cinder Gate   /   WASD move   /   Hold Space to strike   /   F spectate   /   R "
                   "restart   /   Esc exit",
-                  programs, ASSET_DIR))
+                  programs, ASSET_DIR, nullptr, {.probe_rays = opt.probes}))
         return 1;
     if (opt.tick || !opt.frames.empty()) return Session(app, opt).capture();
     if (opt.demo && !app.enable_profiling()) std::cerr << "GPU timing unavailable\n";

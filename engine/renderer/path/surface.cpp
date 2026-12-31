@@ -49,6 +49,7 @@ struct Attributes {
         return value;
     }
     Vec3 normal(Vec3 face, Vec3 e1, Vec3 e2) const {
+        if (instance.ray_face_normal) return face;
         const Vec3 local = interpolate(vec(a.normal), vec(b.normal), vec(c.normal));
         const auto& inv  = instance.inverse;
         Vec3 n = unit({dot(affine::column(inv, 0), local), dot(affine::column(inv, 1), local),

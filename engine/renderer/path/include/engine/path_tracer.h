@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -15,7 +16,10 @@ struct Settings {
     uint32_t seed = 1, bounces = 4;
     // Zero jitters continuously. A power of two through 8 samples a fixed
     // N by N raster grid in each pixel. One uses the pixel center.
-    uint32_t pixel_grid                    = 0;
+    uint32_t pixel_grid = 0;
+    // Optional paired diffuse sky measurement. Start the first sky visibility
+    // query this many world units from the receiver, keeping the original rays.
+    float sky_visibility_start             = 0;
     bool operator==(const Settings&) const = default;
 };
 
@@ -31,7 +35,8 @@ enum class Layer {
     diffuse_sky,
     diffuse_bounce,
     diffuse_emitters,
-    reflected_specular
+    reflected_specular,
+    distant_diffuse_sky  // Separate diagnostic only. Zero start reproduces diffuse_sky.
 };
 
 struct ProbeSettings {
@@ -72,6 +77,8 @@ public:
     // Fraction of primary samples hitting a surface. Used to exclude sky in comparisons.
     std::vector<float> coverage() const;
     Vec3 sky(Vec3 unit_direction) const;
+    // Center ray clipped to the camera range. Does not advance the film.
+    std::optional<float> focus_distance(const Camera& camera) const;
     // One placement per nominal center. The survey depends on geometry and
     // visibility masks, independently of the camera and radiance rotation.
     std::vector<ProbePlacement> place_probes(const ProbeRaySettings& settings) const;

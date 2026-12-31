@@ -4,6 +4,7 @@
 
 #include "engine/engine.h"
 #include "engine/hierarchy.h"
+#include "engine/probe_rays.h"
 
 namespace project_view {
 using namespace engine;
@@ -25,6 +26,7 @@ public:
 private:
     void initialize();
     Engine& app_;
+    ProbeSequence probes_;
     Texture white_;
     Mesh grid_;
     std::array<Mesh, 3> shapes_;
@@ -44,6 +46,8 @@ private:
         LightId sun, point, spot;
     };
     std::unordered_map<Id, LightIds> lightIds_;
+    // A single entity may reference several mesh parts from a shared model.
+    std::unordered_map<Id, std::vector<ObjectId>> objectIds_;
     std::string warning_;
 };
 }  // namespace project_view

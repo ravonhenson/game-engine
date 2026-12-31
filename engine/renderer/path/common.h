@@ -114,7 +114,7 @@ struct Counts {
 };
 struct Sample {
     Vec3 direct{}, environment{}, indirect{}, blockedSky{};
-    Vec3 primary{}, diffuseSky{}, diffuseBounce{}, diffuseEmitters{};
+    Vec3 primary{}, diffuseSky{}, diffuseBounce{}, diffuseEmitters{}, distantSky{};
     bool hit{};
 };
 }  // namespace engine::trace::detail

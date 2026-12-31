@@ -53,13 +53,15 @@ with tempfile.TemporaryDirectory() as temporary:
     assert live["filterMax"] < .0001 and live["disagreements"] == 0
     assert live["rays"]["reflected"] == [0., 0.]
     assert live["worstFile"] == "live%20frames/live-worst.csv"
-    assert live["bytes"] == 2 * 343 * (64 * (48 + 12 + 32) + 2912)
+    assert live["bytes"] == 343 * (64 * (48 + 12 + 32) + 2 * 2912)
     assert set(live["timing"]) == {"trace_ms", "light_ms", "blend_ms", "update_ms", "scene_ms",
                                    "frame_ms"}
-    for layer in ("primary", "specular", "bounce", "sky"):
+    assert result["reflections"]["sky"]["vulkan_luminance"] == 0
+    assert result["reflections"]["surfaces"]["vulkan_luminance"] > 0
+    for layer in ("primary", "bounce", "sky"):
         # No sun or local lights in this room. The step 3 control omits feedback.
         assert len({result["images"][layer + "_" + k]["rgb"] for k in ("off", "cold", "on")}) == 1
-    for layer in ("beauty", "diffuse", "emitters"):
+    for layer in ("beauty", "diffuse", "emitters", "specular"):
         assert len({result["images"][layer + "_" + k]["rgb"] for k in ("off", "cold", "on")}) == 3
     assert result["images"]["beauty_cold"]["png"] == "live%20frames/probe-cold-beauty.png"
     assert result["images"]["beauty_cold"]["rgb"] != result["images"]["beauty_reference"]["rgb"]
@@ -89,7 +91,7 @@ with tempfile.TemporaryDirectory() as temporary:
         assert images[term + "_control"]["rgb"] == result["images"][term + "_on"]["rgb"]
         assert images[term + "_cold"]["rgb"] == result["images"][term + "_cold"]["rgb"]
         changed = images[term + "_control"]["rgb"] != images[term + "_on"]["rgb"]
-        assert changed == (term in ("bounce", "diffuse", "beauty"))
+        assert changed == (term in ("bounce", "diffuse", "beauty", "specular"))
     for style in ("toon", "zine"):
         assert (paired / f"probe-{style}-control.png").read_bytes() != (
             paired / f"probe-{style}-on.png").read_bytes()
@@ -97,6 +99,24 @@ with tempfile.TemporaryDirectory() as temporary:
     run(root, "--output", classified, states=True)
     subject = inspect(classified, page, hdr=True)
     states = subject["live"]
+    assert states["shared"] and (classified / "probe-sky-distance.csv").is_file()
+    assert (classified / "probe-reference-distant-sky.pfm").is_file()
+    assert subject["distance"]["start"] > 0
+    # The closed room has no environment. Both captures must agree pixel by pixel.
+    assert subject["distance"]["closer"] == subject["distance"]["farther"] == 0
+    distant = classified / "probe-reference-distant-sky.pfm"
+    original = distant.read_bytes()
+    try:
+        distant.write_bytes((classified / "probe-on-beauty.pfm").read_bytes())
+        try:
+            inspect(classified, page, hdr=True)
+        except ValueError as error:
+            assert "Sky image and error disagree" in str(error)
+        else:
+            raise AssertionError("Wrong sky image accepted")
+    finally:
+        distant.write_bytes(original)
+    assert subject["reflections"]["sky"]["reference_luminance"] == 0
     placements = states["placements"]
     assert len(placements["cells"]) == 343 and sum(placements["counts"].values()) == 343
     assert placements["size"] == [7, 7, 7] and placements["counts"]["relocated"] > 0
@@ -110,13 +130,30 @@ with tempfile.TemporaryDirectory() as temporary:
     for term in ("primary", "specular", "sky", "emitters", "bounce", "diffuse", "beauty"):
         previous = comparison["images"][term + "_on"]["rgb"]
         assert subject["images"][term + "_control"]["rgb"] == previous
-        if term in ("primary", "specular"):
+        if term == "primary":
             assert subject["images"][term + "_on"]["rgb"] == previous
     assert subject["images"]["diffuse_on"]["rgb"] != subject["images"]["diffuse_control"]["rgb"]
-    for name, key, value in (("probe-placements", "dx", "0.6"),
+    assert states["primary"] == 64*(343 - placements["counts"]["inactive"])
+    for name in ("probe-sky-distance.csv", "probe-reflections.csv"):
+        path = classified / name
+        hidden = path.with_suffix(".hidden")
+        path.rename(hidden)
+        try:
+            inspect(classified, page)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Missing {name} accepted")
+        finally:
+            hidden.rename(path)
+    for name, key, value in (("probe-sky-distance", "opaque_pixels", "1"),
+                             ("probe-reflections", "vulkan_luminance", "100"),
+                             ("probe-placements", "dx", "0.6"),
                              ("probe-placements", "cpu_state", "missing"),
                              ("probe-placements", "probe", "2"),
                              ("live-memory", "placement_bytes", "0"),
+                             ("live-memory", "ray_copies", "2"),
+                             ("live-timing", "primary_rays", "0"),
                              ("live-timing", "relocated", "343")):
         path = classified / (name + ".csv")
         original = path.read_bytes()

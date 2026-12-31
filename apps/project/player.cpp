@@ -43,25 +43,40 @@ struct Player {
 }  // namespace
 
 int main(int argc, char** argv) try {
-    const bool preview = argc >= 3 && std::string_view(argv[argc - 2]) == "--preview";
-    const int args     = argc - (preview ? 2 : 0);
-    const auto& folder = package_root();
-    if (args != 2 && !(args == 1 && !folder.empty()))
-        throw std::invalid_argument("Usage: player [PROJECT] [--preview FILE.png]");
-    const auto p = engine::project::open(args == 2 ? fs::path(argv[1]) : folder);
+    const auto& folder  = package_root();
+    const char* preview = nullptr;
+    const char* project = nullptr;
+    bool probes         = false;
+    const char* usage   = "Usage: player [PROJECT] [--live-probes] [--preview FILE.png]";
+    for (int i = 1; i < argc; ++i) {
+        std::string_view arg = argv[i];
+        if (arg == "--live-probes")
+            probes = true;
+        else if (arg == "--preview" && !preview && i + 1 < argc)
+            preview = argv[++i];
+        else if (!arg.starts_with("--") && !project)
+            project = argv[i];
+        else
+            throw std::invalid_argument(usage);
+    }
+    if (!project && folder.empty()) throw std::invalid_argument(usage);
+    const auto p = engine::project::open(project ? fs::path(project) : folder);
     Schema schema;
     register_game(schema);
     PlaySession game(schema, decode(read_file(p.scene), schema));
     Engine app;
-    if (!app.open(1280, 780, p.name.c_str(), {}, (p.root / "assets").generic_string().c_str()))
+    if (!app.open(1280, 780, p.name.c_str(), {}, (p.root / "assets").generic_string().c_str(),
+                  nullptr, {.probe_rays = probes}))
         return 1;
+    if (probes && !app.stats().ray_queries)
+        std::cerr << "Ray queries unavailable, using standard lighting\n";
     // Use the same override path as the editor so a fragment with arbitrary
     // discard rules never inherits the built-in surface's camera prepass.
     const auto surface = folder / "shaders/project.frag.spv";
     if (!folder.empty() && fs::is_regular_file(surface) && !app.reload_surface(surface.string()))
         return 1;
     if (preview) {
-        const auto output = argv[argc - 1];
+        const auto output = preview;
         if (fs::path(output).extension() != ".png" || fs::exists(output))
             throw std::invalid_argument("Choose a new .png file");
         for (int i = 0; i < 60; ++i)

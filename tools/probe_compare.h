@@ -51,7 +51,7 @@ struct ProbeComparison {
                                {"bounce", View::diffuse_bounce, Layer::diffuse_bounce},
                                {"emitters", View::diffuse_emitters, Layer::diffuse_emitters},
                                {"specular", View::reflected_specular, Layer::reflected_specular}}};
-    Image beauty, coverage, first, controlBeauty;
+    Image beauty, coverage, first, controlBeauty, reflectedSky;
     std::vector<ProbeCheckpoint> checkpoints;
 
     void capture(Raster& renderer, engine::Lighting light,
@@ -102,11 +102,19 @@ struct ProbeComparison {
         light.probes = std::move(probes);
         for (auto& term : terms)
             term.on = renderer.sample(light, term.view);
-        beauty = renderer.sample(light, View::beauty);
+        reflectedSky = renderer.sample(light, View::reflected_sky);
+        beauty       = renderer.sample(light, View::beauty);
         if (live && beauty.pixels != live->accumulated.pixels)
             throw std::runtime_error("Accumulated volume replay changed the live frame");
         if (!controlBeauty.pixels.empty()) {
             if (checkpoints.empty()) throw std::runtime_error("Missing feedback checkpoints");
+            if (!live->regularFirst) {
+                auto controlLight   = light;
+                controlLight.probes = live->control;
+                if (renderer.sample(controlLight, View::reflected_sky).pixels !=
+                    reflectedSky.pixels)
+                    throw std::runtime_error("Feedback changed reflected sky");
+            }
             Image regularCold;
             if (live->regularFirst) {
                 light.probes = live->regularFirst;
@@ -115,8 +123,10 @@ struct ProbeComparison {
             }
             for (const auto& term : terms) {
                 if (term.view != View::diffuse_bounce) {
-                    const bool fixed = !live->regularFirst || term.view == View::direct ||
-                                       term.view == View::reflected_specular;
+                    // Placement changes sky visibility for reflections as well as diffuse.
+                    const bool fixed =
+                        term.view == View::direct ||
+                        (!live->regularFirst && term.view != View::reflected_specular);
                     if (fixed && term.on.pixels != term.control.pixels)
                         throw std::runtime_error(
                             "Live probes changed an unrelated light component");
@@ -137,7 +147,8 @@ struct ProbeComparison {
     }
 
     void compare(const fs::path& root, const engine::trace::PathTracer& tracer,
-                 const Capture& baseline, const Image& reference, float exposure) const {
+                 const Capture& baseline, const Image& reference, float exposure,
+                 float skyStart) const {
         const auto visible = tracer.coverage();
         std::ostringstream metrics;
         metrics << std::setprecision(9)
@@ -179,6 +190,59 @@ struct ProbeComparison {
         for (const auto& term : terms) {
             const auto image = tracer.image(term.layer);
             compareTerm(term.name, image, term.off, term.on, term.cold, term.control);
+            if (term.view == View::reflected_specular) {
+                // On the common opaque mask, the first environment term is
+                // exactly diffuse sky plus sky reflected by the receiver.
+                const auto environment = tracer.image(Layer::environment);
+                const auto diffuse     = tracer.image(Layer::diffuse_sky);
+                Error sky, surfaces;
+                auto residual = [](engine::Vec3 total, engine::Vec3 part) {
+                    return engine::Vec3{std::max(0.f, total.x - part.x),
+                                        std::max(0.f, total.y - part.y),
+                                        std::max(0.f, total.z - part.z)};
+                };
+                for (size_t i = 0; i < visible.size(); ++i)
+                    if (common(i)) {
+                        const auto expected = residual(environment.pixels[i], diffuse.pixels[i]);
+                        sky.add(expected, reflectedSky.pixels[i]);
+                        surfaces.add(residual(image.pixels[i], expected),
+                                     residual(term.on.pixels[i], reflectedSky.pixels[i]));
+                    }
+                save(root / "probe-on-reflected-sky", reflectedSky, exposure);
+                std::ofstream out;
+                out.exceptions(std::ios::failbit | std::ios::badbit);
+                out.open(root / "probe-reflections.csv");
+                out << std::setprecision(10)
+                    << "layer,opaque_pixels,rmse_rgb,mae_rgb,max_abs,reference_luminance,vulkan_"
+                       "luminance\n";
+                sky.write(out, "sky");
+                surfaces.write(out, "surfaces");
+                out.close();
+            }
+            if (term.view == View::diffuse_sky && skyStart > 0) {
+                const auto distant = tracer.image(Layer::distant_diffuse_sky);
+                save(root / "probe-reference-distant-sky", distant, exposure);
+                Error normal, skipped;
+                for (size_t i = 0; i < visible.size(); ++i) {
+                    if (!common(i)) continue;
+                    normal.add(image.pixels[i], term.on.pixels[i]);
+                    skipped.add(distant.pixels[i], term.on.pixels[i]);
+                }
+                std::ofstream out;
+                out.exceptions(std::ios::failbit | std::ios::badbit);
+                out.open(root / "probe-sky-distance.csv");
+                out << std::setprecision(10)
+                    << "start,opaque_pixels,reference_luminance,probe_luminance,mae_rgb,rmse_rgb\n";
+                auto row = [&](float start, const Error& error) {
+                    const double n = double(error.count);
+                    out << start << ',' << error.count << ',' << error.ref / n << ','
+                        << error.test / n << ',' << error.mae / (3 * n) << ','
+                        << std::sqrt(error.sum / (3 * n)) << '\n';
+                };
+                row(0, normal);
+                row(skyStart, skipped);
+                out.close();
+            }
             if (term.view == View::diffuse_bounce && !checkpoints.empty()) {
                 std::ofstream out;
                 out.exceptions(std::ios::failbit | std::ios::badbit);

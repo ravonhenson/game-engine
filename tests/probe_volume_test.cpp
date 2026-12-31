@@ -177,6 +177,11 @@ int lookup() {
             data[i].light[j] = {{float(i & 1), 1, 0}, white + dir, {0, .1f, 0}};
         }
     }
+    for (float invalid : {-1.f, 1.1f, std::numeric_limits<float>::quiet_NaN()}) {
+        data[0].light[0].sky_occlusion = invalid;
+        CHECK(rejects([&] { ProbeVolume v(grid, data); }));
+    }
+    data[0].light[0].sky_occlusion = 0;
     // A wall at z=.375 should receive almost exclusively the front layer.
     // Tangential motion must not revive the dark probes behind that plane.
     auto layers = data;
@@ -298,7 +303,7 @@ int sky() {
     CHECK(ProbeSettings::rays_per_probe == 64);
     for (const auto& p : volume->data()) {
         for (auto c : p.light) {
-            CHECK(close(c.sky, blue * 2));
+            CHECK(close(c.sky, blue * 2) && c.sky_occlusion == 0);
             CHECK(c.bounce == Vec3{} && c.emitters == Vec3{});
         }
         for (auto m : p.distance)

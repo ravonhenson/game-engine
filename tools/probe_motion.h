@@ -39,7 +39,7 @@ struct Timings {
                   "relocated,inactive,"
                   "probe_bytes,tracking_bytes,allocated_bytes,upload_bytes,cpu_ms,prepare_ms,build_"
                   "ms,classify_ms,trace_ms,light_ms,blend_ms,update_ms,frame_ms,upload_ms,before_"
-                  "graph_ms\n";
+                  "graph_ms,ray_copies,primary_rays\n";
     }
     void begin() {
         raster.drain();
@@ -66,9 +66,10 @@ struct Timings {
         };
         const auto place = duration("Classify probes"), trace = duration("Trace probe rays"),
                    light = duration("Light probe hits"), blend = duration("Blend probe volume");
-        const auto bytes = 2 * q.volume_bytes +
-                           raster.stats().frames_in_flight * (q.hit_bytes + q.direction_bytes +
-                                                              q.radiance_bytes + q.placement_bytes);
+        const auto bytes = 2 * q.volume_bytes + q.hit_bytes + q.direction_bytes + q.radiance_bytes +
+                           raster.stats().frames_in_flight * q.placement_bytes;
+        const auto primary =
+            uint64_t(counts.valid + counts.relocated) * ProbeRaySettings::rays_per_probe;
         stream << name << ',' << mode << ',' << seen + 1 << ',' << row.id << ',' << q.levels << ','
                << q.probes << ',' << q.retained << ',' << q.exposed << ',' << q.change_regions
                << ',' << q.global_change << ',' << counts.valid << ',' << counts.relocated << ','
@@ -77,7 +78,7 @@ struct Timings {
                << duration("Build probe hierarchy", false) << ',' << place << ',' << trace << ','
                << light << ',' << blend << ',' << (place + trace + light + blend) << ','
                << *frame.previous_gpu_ms << ',' << frame.previous_upload_gpu_ms.value_or(0.) << ','
-               << frame.previous_before_graph_ms.value_or(0.) << '\n';
+               << frame.previous_before_graph_ms.value_or(0.) << ",1," << primary << '\n';
         ++seen;
     }
     void sample(Clock::time_point before, std::string_view name, std::string_view mode) {
@@ -336,8 +337,68 @@ struct Study {
         light = lighting;
     }
 
-    void scroll(trace::Scene scene) {
-        auto tracer         = offline([&] { return trace::PathTracer(std::move(scene), workers); });
+    // Run paired tracks with no rest interval. A forced moving-light box
+    // reproduces the old two-sample cap in the closed point room, while
+    // fixed and adaptive receive exactly the same motion and ray rotations.
+    void continuous() {
+        const auto original   = light;
+        auto point            = info.points.at(0);
+        const unsigned count  = std::clamp(frames, 64u, 512u);
+        const unsigned warmup = std::clamp(count, 64u, 160u);
+        const ProbeChange forced{fixed.origin, fixed.center(fixed.size() - 1),
+                                 ProbeChange::Kind::moving_light};
+        auto out = rays::file(root / "continuous.csv");
+        out << "case,mode,frame,step,drift,luminance,global,regions\n";
+        for (bool day : {true, false}) {
+            const auto name = day ? "sun" : "orbit";
+            light           = original;
+            point           = info.points.at(0);
+            light.points    = {&point, 1};
+            if (day) light.sun_radiance = {1, 1, 1};
+            constexpr float radius = .4f;
+            const float angle      = day ? 6.28318530718f / (24 * 60 * 60)
+                                         : 2 * std::asin(fixed.spacing / (64 * radius));
+            auto move              = [&](unsigned i) {
+                const float a = angle * i;
+                if (day)
+                    light.sun_direction = {std::sin(a), std::cos(a), 0};
+                else
+                    point.position = {radius * std::cos(a), 1.48f, radius * std::sin(a)};
+            };
+            for (std::string_view mode : {"fixed", "flagged", "adaptive"}) {
+                move(0);
+                update.adaptive = mode != "fixed";
+                update.changes  = {};
+                warm(warmup);
+                query.settings.pass = warmup;
+                auto prior          = sample(LightingView::diffuse_bounce);
+                if (mode == "flagged") update.changes = {&forced, 1};
+                for (unsigned frame = 1; frame <= count; ++frame) {
+                    const auto before = day ? light.sun_direction : point.position;
+                    move(frame);
+                    const auto delta = (day ? light.sun_direction : point.position) + before * -1.f;
+                    const float step = std::sqrt(dot(delta, delta)) / (day ? 1 : fixed.spacing);
+                    query.settings.pass = warmup + frame;
+                    auto image          = sample(LightingView::diffuse_bounce);
+                    const auto stats    = raster.stats().probe_rays;
+                    out << name << ',' << mode << ',' << frame << ',' << step << ','
+                        << mae(image, prior) << ',' << mean(image) << ',' << stats.global_change
+                        << ',' << stats.change_regions << '\n';
+                    prior = std::move(image);
+                }
+            }
+        }
+        out.close();
+        update.changes = {};
+        light          = original;
+        std::cout << "Continuous sun and lamp tracks " << count << " updates per mode" << std::endl;
+    }
+
+    float scroll(trace::Scene scene, bool surface) {
+        auto tracer = offline([&] { return trace::PathTracer(std::move(scene), workers); });
+        // Use one depth for the whole route. Recasting at every frame can
+        // jerk the fine grid between a near railing and a distant facade.
+        const float depth   = surface ? tracer.focus_distance(camera).value_or(0) : 0;
         const unsigned zoom = frames / 3, cut = 2 * frames / 3, out = 5 * frames / 6;
         const auto size = std::max(4u, uint32_t(std::round(std::cbrt(fixed.size() / 4.5))));
         constexpr uint32_t levels = 4;
@@ -369,8 +430,10 @@ struct Study {
                 auto axis = [](float x, float a, float b) {
                     return (x < a || x > b) ? (a + b) * .5f : x;
                 };
-                const Vec3 focus{axis(p.x, lo.x, hi.x), axis(p.y, lo.y, hi.y),
-                                 axis(p.z, lo.z, hi.z)};
+                const Vec3 fallback{axis(p.x, lo.x, hi.x), axis(p.y, lo.y, hi.y),
+                                    axis(p.z, lo.z, hi.z)};
+                const auto focus =
+                    depth > 0 ? p + camera_basis(eye.yaw, eye.pitch).forward * depth : fallback;
                 const bool closer = f >= zoom && f < out;
                 query.settings.grid =
                     ProbeGrid::around(focus, closer ? step * .5f : step, {size, size, size},
@@ -452,6 +515,7 @@ struct Study {
         std::cout << "Measured " << fixed.size() << " uniform and " << query.settings.grid.size()
                   << " nested cells across " << levels << " levels with one extra on zoom"
                   << std::endl;
+        return depth;
     }
 };
 }  // namespace reference::motion

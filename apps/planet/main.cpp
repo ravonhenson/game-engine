@@ -11,6 +11,7 @@
 #include "../../tools/render_options.h"
 #include "engine/landscape.h"
 #include "engine/planet_math.h"
+#include "engine/probe_rays.h"
 #include "engine/runtime.h"
 #include "orbit.h"
 #include "panel.h"
@@ -311,6 +312,8 @@ struct Session {
     Viewpoint start_view;
     ZoomBenchmark* benchmark;
     render_tools::RenderOptions aa;
+    ProbeSequence probes{app};
+    std::optional<Viewer> origin{};
     bool shore_start = false;
     Overlay overlay{app};
     Panel panel{};
@@ -567,6 +570,10 @@ struct Session {
     void rise(double target) {
         orbit.leave(walk->direction(), walk->forward(), walk->pitch(), target, walk->underwater());
         walk.reset();
+        if (origin) {
+            origin.reset();
+            app.reset_history();
+        }
     }
     Command stroll() {
         const auto left = keys.drag(MouseButton::Left), right = keys.drag(MouseButton::Right);
@@ -584,8 +591,9 @@ struct Session {
         if (walk) walk->step();
     }
     Result present(const runtime::Frame& frame) {
-        const bool take  = capture && frame.index == (aa.temporal() ? 16 : 2);
-        const char* path = take ? capture : nullptr;
+        const unsigned warmup = walk && probes.enabled ? 40 : (aa.temporal() ? 16 : 2);
+        const bool take       = capture && frame.index == warmup;
+        const char* path      = take ? capture : nullptr;
         if (!draw(frame.batch.alpha, path)) return Result::failed;
         return (take || (benchmark && benchmark->finished(app, orbit.distance())))
                    ? Result::complete
@@ -601,11 +609,27 @@ struct Session {
             aa.apply(lighting);
             return view.render(orbit, altitude, path, lighting);
         }
-        auto frame =
-            land->landscape.frame(from, sun, panel.clouds && !data(), cloud_seconds, water_seconds);
+        // Rotating or translating the world with the eye would invalidate every
+        // probe. Keep the walking camera in a small, fixed tangent frame.
+        if (walk && probes.enabled &&
+            (!origin || planet_math::length(from.position - origin->position) > 128.)) {
+            origin = from;
+            probes.reset();
+            app.reset_history();
+        }
+        auto frame = land->landscape.frame(from, sun, panel.clouds && !data(), cloud_seconds,
+                                           water_seconds, origin ? &*origin : nullptr);
+        if (origin) {
+            const auto& camera = frame.camera;
+            auto focus = camera.position + camera_basis(camera.yaw, camera.pitch).forward * 6.f;
+            focus.y    = std::clamp(focus.y, camera.position.y - 1.f, camera.position.y + 1.f);
+            probes.apply(frame.lighting, ProbeGrid::around(focus, 1.5f, {10, 8, 10}, 4));
+        }
         aa.apply(frame.lighting);
         if (benchmark) benchmark->passes = frame.lighting.shadow_passes();
-        return app.render(frame.camera, frame.draws, {}, frame.lighting, path);
+        if (!app.render(frame.camera, frame.draws, {}, frame.lighting, path)) return false;
+        if (origin) probes.submitted();
+        return true;
     }
 };
 }  // namespace
@@ -635,6 +659,8 @@ int main(int argc, char** argv) try {
             gpuTiming = true;
         else if (key == "--profile-graph")
             graphTiming = gpuTiming = true;
+        else if (key == "--live-probes")
+            renderer.probe_rays = true;
         else if (key == "--no-validation")
             renderer.validation = false;
         else if (key == "--zoom-bench")
@@ -653,7 +679,7 @@ int main(int argc, char** argv) try {
             throw std::invalid_argument(
                 "Usage: globe [--zoom-bench [--gpu-timing|--profile-graph]] [--no-validation] "
                 "[--frames-in-flight "
-                "1|2] [--seed N] [--walk] "
+                "1|2] [--seed N] [--walk] [--live-probes] "
                 "[--shelter | "
                 "--cave | --coast | "
                 "--hills] "
@@ -678,6 +704,10 @@ int main(int argc, char** argv) try {
         ground};
     if (!app.open(1280, 800, "Planet   /   World Editor", styles, nullptr, nullptr, renderer))
         return 1;
+    if (renderer.probe_rays)
+        std::cerr << (app.stats().ray_queries
+                          ? "Live probes enabled on foot (4 levels)\n"
+                          : "Ray queries unavailable, using standard lighting\n");
     if (benchmark) {
         const auto detail = graphTiming ? profile::Detail::graph
                             : gpuTiming ? profile::Detail::frame

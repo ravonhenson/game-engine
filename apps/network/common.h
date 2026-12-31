@@ -1,12 +1,12 @@
 #pragma once
 #include <algorithm>
-#include <charconv>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 
+#include "cli_number.h"
 #include "engine/udp.h"
 #include "siege/protocol.h"
 
@@ -30,16 +30,6 @@ inline IPv4 lab_address(std::string_view value) {
     const auto ip = engine::udp::parse_ipv4(value);
     if (!private_address(ip)) throw std::invalid_argument("expected 127.0.0.1 or private IPv4");
     return ip;
-}
-
-inline unsigned number(std::string_view arg, unsigned min = 1,
-                       unsigned max = std::numeric_limits<unsigned>::max()) {
-    unsigned value;
-    const auto end    = arg.data() + arg.size();
-    const auto parsed = std::from_chars(arg.data(), end, value);
-    if (parsed.ec != std::errc{} || parsed.ptr != end || value < min || value > max)
-        throw std::invalid_argument("invalid number " + std::string(arg));
-    return value;
 }
 
 inline std::ofstream output(const std::string& path) {

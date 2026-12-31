@@ -54,11 +54,19 @@ struct ProbeHistory {
     std::shared_ptr<ProbeScene> tracked;
 };
 
-// Scratch resources belong to a retired frame slot. Bottom levels are
-// shared across slots through the immutable mesh revision in Resources.
+// These device-only streams never carry history. Successive dispatches share
+// one allocation on the graphics queue. A slot retains its recorded generation
+// until retirement so a resize never frees an in-flight descriptor or address.
+struct ProbeScratch {
+    std::shared_ptr<Buffer> hits, radiance;
+    static VkResult reserve(Resources&, std::shared_ptr<Buffer>&, VkDeviceSize bytes);
+};
+
+// Host-visible inputs, readbacks and mutable acceleration structures are slot local.
 class RayFrame {
 public:
-    explicit RayFrame(const RayPipeline& pipeline) : pipeline_(pipeline) {}
+    RayFrame(const RayPipeline& pipeline, ProbeScratch& streams)
+        : pipeline_(pipeline), streams_(streams) {}
     ~RayFrame();
     RayFrame(const RayFrame&)            = delete;
     RayFrame& operator=(const RayFrame&) = delete;
@@ -83,8 +91,9 @@ public:
     void submitted();
     VkResult read(engine::ProbeRayCapture&) const;
     const Buffer& topBuffer() const { return *top_->storage; }
-    Buffer placements, objects, hits, readback, positions;
-    Buffer materials, radiance, updateReadback, locations;
+    Buffer placements, objects, readback, positions;
+    Buffer materials, updateReadback, locations;
+    std::shared_ptr<Buffer> hits, radiance;
     std::shared_ptr<ProbeUpload> previous, volume;
     engine::profile::ProbeRayStats stats;
     engine::ProbeOverlap overlap;
@@ -168,6 +177,7 @@ private:
                            std::vector<HitMaterial>&&);
     void dispatch(VkCommandBuffer, VkPipeline, const Parameters&, VkDescriptorSet frame = {}) const;
     const RayPipeline& pipeline_;
+    ProbeScratch& streams_;
     Parameters parameters_{};
     VkDescriptorPool pool_{};
     VkDescriptorSet set_{};

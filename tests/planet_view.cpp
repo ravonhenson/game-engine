@@ -5,6 +5,7 @@
 
 #include "engine/landscape.h"
 #include "engine/planet_math.h"
+#include "engine/probe_rays.h"
 #include "engine/regions.h"
 #include "platform/platform.h"
 
@@ -30,7 +31,7 @@ int main(int argc, char** argv) {
 
     engine::Engine app;
     const auto styles = Landscape::styles();
-    CHECK(app.open(640, 400, "Planet view test", styles));
+    CHECK(app.open(640, 400, "Planet view test", styles, nullptr, nullptr, {.probe_rays = true}));
     engine::Input input;
     CHECK(app.poll(input));
 
@@ -351,6 +352,50 @@ int main(int argc, char** argv) {
             CHECK(app.render(frame.camera, frame.draws, {}, frame.lighting));
         }
         CHECK(landscape.detail() < 2 && landscape.detail() < far_detail);
+
+        // A viewer can step sideways and turn while the terrain, light and
+        // world-space probe lattice stay in the same coordinate system.
+        const auto anchored = landscape.frame(feet, sun, true, 0, 0, &feet);
+        const Viewer turn{feet.position + feet.right * 2., feet.right, -.23, feet.clearance};
+        const auto turned = landscape.frame(turn, sun, true, 0, 0, &feet);
+        CHECK(turned.lighting.sun_direction == anchored.lighting.sun_direction);
+        CHECK(std::abs(turned.camera.position.x - 2.f) < 1e-4f);
+        CHECK(turned.lighting.shadow_center.x == turned.camera.position.x);
+        const auto forward = engine::camera_basis(turned.camera.yaw, turned.camera.pitch).forward;
+        const auto expected =
+            feet.turn_view(turn.turn_planet(engine::camera_basis(0, turn.pitch).forward));
+        CHECK(engine::dot(forward, expected) > .99999f);
+        std::size_t shared = 0;
+        for (const auto& draw : turned.draws) {
+            if (!draw.ray_face_normal) continue;
+            const auto oldDraw =
+                std::ranges::find(anchored.draws, draw.object_id, &engine::Draw::object_id);
+            if (oldDraw == anchored.draws.end()) continue;
+            CHECK(oldDraw->matrix() == draw.matrix());
+            ++shared;
+        }
+        CHECK(shared > 0);
+        CHECK(app.render(turned.camera, turned.draws, {}, turned.lighting));
+        engine::ProbeSequence probes(app);
+        if (probes.enabled) {
+            // Compare the same view before and after enabling probes. Then
+            // turn and verify the previous light is still available.
+            engine::HdrImage before, after;
+            auto light = anchored.lighting;
+            CHECK(app.render(anchored.camera, anchored.draws, {}, light, nullptr, {}, &before));
+            const auto grid = engine::ProbeGrid::around({0, 0, -6}, 1.5f, {10, 8, 10}, 4);
+            probes.apply(light, grid);
+            CHECK(app.render(anchored.camera, anchored.draws, {}, light, nullptr, {}, &after));
+            CHECK(probes.submitted() && after.rgba.size() == before.rgba.size() &&
+                  after.rgba != before.rgba);
+            CHECK(std::ranges::all_of(after.rgba, [](float x) { return std::isfinite(x); }));
+            const auto previous = app.stats().submitted;
+            light               = turned.lighting;
+            probes.apply(light, grid);
+            CHECK(app.render(turned.camera, turned.draws, {}, light));
+            CHECK(probes.submitted() && app.stats().probe_rays.history_submission == previous &&
+                  !app.stats().probe_rays.global_change);
+        }
 
         // The game's own object, lit by the engine's surface and placed by physics.
         const auto state = *regions.state(ball);

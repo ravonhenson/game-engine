@@ -94,7 +94,8 @@ enum class LightingView : uint32_t {
     diffuse_emitters,
     reflected_specular,
     probe_coverage,
-    probe_levels  // Color-coded fine-to-coarse blend, black outside the volume.
+    probe_levels,  // Color-coded fine-to-coarse blend, black outside the volume.
+    reflected_sky  // Environment reflection after occlusion, without reflected scene light.
 };
 
 struct Lighting {
@@ -186,6 +187,9 @@ struct Draw {
     std::optional<DrawLod> lod{};  // Ordinary draws only. Instances use InstanceModel.
 
     uint8_t ray_mask = 0xff;  // Probe visibility, independent of camera and shadow visibility.
+    // Custom vertex formats can use normal attributes as payload. Use the
+    // triangle normal for ray hit lighting in that case.
+    bool ray_face_normal = false;
 
     Mat4 matrix() const {
         if (world_matrix) return *world_matrix;

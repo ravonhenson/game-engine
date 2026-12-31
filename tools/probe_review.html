@@ -189,19 +189,21 @@ for(const run of runs)for(const record of Object.values(run.images)){
 const $=id=>document.getElementById(id);
 const terms={beauty:'Full image',diffuse:'Diffuse total',bounce:'Bounce',sky:'Sky',emitters:'Emitters',primary:'Direct',specular:'Reflections',error:'Diffuse error',coverage:'Coverage'};
 const notes={
-beauty:'The real-time image includes direct light, diffuse illumination and environment reflections. The black side of the metal sphere still needs scene reflections. Local lights still lack real-time direct shadows.',
+beauty:'The real-time image includes direct light, diffuse illumination and environment reflections. Sharp reflections of nearby surfaces are still missing. Local lights still lack real-time direct shadows.',
 diffuse:'The sum of diffuse sky, light reflected by other surfaces and direct light from visible emitters. The baseline uses diffuse environment lighting.',
 bounce:'Incoming light reflected by at least one other surface. Look for wall color on the floor, block and ceramic sphere. Black here means no diffuse transfer.',
 sky:'Directly visible sky at the receiving surface. Sheltered areas should darken while exposed areas stay bright.',
 emitters:'Light arriving directly from emissive geometry. The probes approximate the ceiling panel at grid resolution. Its own visible glow appears under Direct.',
 primary:'Sun, punctual lights, direct highlights and visible emission. The two Vulkan images should match. The path tracer also tests whether local lights are blocked.',
-specular:'Reflected light excluding direct sun and punctual highlights. Probes only change diffuse light. The real-time path still uses environment reflections.',
+specular:'Reflected light excluding direct sun and punctual highlights. In this older capture the environment reflection is identical across probe modes.',
 error:'Absolute RGB difference from the traced diffuse result. Darker means closer. The table uses linear light before display exposure and excludes background and partial coverage.',
 coverage:'Yellow and white indicate coverage with at least one visible probe. Red indicates a covered point with no visible neighbors. Black is outside the grid or background. Blue intensity encodes the weight.',
 toon:'Probe light enters the toon shading as diffuse fill. These are resolved frames with the same direct lights and style settings. The error table measures the realistic shader.',
 zine:'Probe lighting changes the printed tone. Ink, print layer and depth stay independent. The error table measures the realistic shader.'};
-const styles={pbr:'Realistic',toon:'Toon',zine:'Zine'},sides={off:'GI off',on:'GI on',reference:'Path traced'};
-const pairs=[['off','on'],['on','reference'],['off','reference'],['cold','on'],['cold','reference'],['control','on'],['control','reference']];
+const styles={pbr:'Realistic',toon:'Toon',zine:'Zine'},sides={off:'GI off',on:'GI on',reference:'Path traced',distant:'Skip one spacing',environment:'Reflected sky only'};
+const pairs=[['off','on'],['on','reference'],['off','reference'],['cold','on'],['cold','reference'],['control','on'],['control','reference'],
+  ['on','distant'],['reference','distant'],['on','environment']];
+const sideKey=(mode,side)=>mode==='specular'&&side==='environment'?'reflected_sky':mode+'_'+side;
 const liveNotes={
   beauty:'The live volume adds visible sky, emissive surfaces and one reflection of sun or local light. Camera shading still uses environment reflections and unshadowed local lights.',
   bounce:'This layer shows light from the sun, point lights and spotlights reflected at the first ray hit. Further reflections, including bounced sky and panel light, require probe feedback.',
@@ -219,7 +221,7 @@ const feedbackNotes={
 };
 const stateNotes={
   added:'Absolute RGB change in total diffuse light between the regular and classified grids. Bright areas changed the most. Use Diffuse error to check whether the change brings the result closer to the reference.',
-  beauty:'Both live runs use the same 64 lighting rays per cell and previous-frame feedback. The classified grid moves probes away from geometry and excludes unusable cells. Open Probe map to inspect a slice.',
+  beauty:'Both live runs use 64 lighting rays per active cell and previous-frame feedback. The classified grid moves probes away from geometry and excludes unusable cells. Open Probe map to inspect a slice.',
   diffuse:'Diffuse sky, emissive surfaces and light reflected by other surfaces. Classification changes which cells contribute, where their rays start and how far each ray travels.',
   bounce:'Indirect light reflected by other surfaces. Each run uses its own previous volume with 97% temporal history.',
   sky:'Light arriving directly from the sky. Relocation can move a probe in or out of shelter.',
@@ -233,7 +235,9 @@ function configurePairs(run,noReference){
   const active=hasPair&&!paired?5:Number(selector.value);
   paired=hasPair;
   const choices=pairs.flatMap((p,i)=>{
-    if(!run.live&&i>=3 || !hasPair&&p.includes('control') || noReference&&p.includes('reference'))return [];
+    if(!run.live&&p.includes('cold') || !hasPair&&p.includes('control') || noReference&&p.includes('reference'))return [];
+    if(p.includes('distant')&&(noReference||term!=='sky'||!run.distance))return [];
+    if(p.includes('environment')&&(noReference||term!=='specular'||!run.reflections))return [];
     return [new Option(p.map(k=>sides[k]).join(' / '),i)];
   });
   selector.replaceChildren(...choices);
@@ -298,9 +302,9 @@ function meter(u,v){
   const {width:w,height:h}=runs[scene],x=Math.min(w-1,Math.max(0,Math.floor(u*w))),y=Math.min(h-1,Math.max(0,Math.floor(v*h)));
   const i=3*((h-1-y)*w+x);
   const lines=['x '+x+'   y '+y];
-  for(const side of ['off','cold','control','on','reference','added']){
+  for(const side of ['off','cold','control','on','reference','distant','environment','added']){
     const label=side==='added'?changeLabel():sides[side];
-    const key=side==='added'?side:(term==='added'?changeTerm():term)+'_'+side;
+    const key=side==='added'?side:sideKey(term==='added'?changeTerm():term,side);
     if(side==='added'?!paired||![changeTerm(),'added'].includes(term):!runs[scene].images[key])continue;
     const src=channel(key);
     const l=.2126*src[i]+.7152*src[i+1]+.0722*src[i+2];
@@ -323,7 +327,7 @@ function images(){
   $('slider').hidden=$('divider').hidden=$('swap').hidden=$('right').hidden=single;
   const pair=pairs[Number($('pair').value)].slice();
   if(flip)pair.reverse();
-  const [a,b]=pair.map(s=>single?mode:mode+'_'+s);
+  const [a,b]=pair.map(s=>single?mode:sideKey(mode,s));
   $('sample').hidden=!added&&(noReference||!run.images[a].rgb);
   $('exposure').hidden=!added&&(single||!run.images[a].rgb);
   $('autoEV').setAttribute('aria-pressed',String(autoExposure));
@@ -344,6 +348,19 @@ function images(){
   show('b',b);
   let note=paired?feedbackNotes[mode]||notes[mode]:run.live&&liveNotes[mode]||notes[mode];
   if(classified)note=stateNotes[mode]||notes[mode];
+  if(run.reflections && mode==='specular') {
+    const {sky,surfaces}=run.reflections;
+    note='Choose Reflected sky only in the comparison menu to isolate the environment. Probes mask the environment reflection and supply broad reflected surface light. Sharp scene reflections are unavailable. Sky luminance was '+fmt(sky.vulkan_luminance)+' against '+fmt(sky.reference_luminance)+' traced. Surface luminance was '+fmt(surfaces.vulkan_luminance)+' against '+fmt(surfaces.reference_luminance)+' traced.';
+  }
+  if(run.distance && mode==='sky') {
+    const m=run.metrics.sky_on;
+    note+=' Choose Skip one spacing in the comparison menu to ignore nearby blockers in the path tracer. Sky luminance was '+fmt(m.reference_luminance)+' traced, '+fmt(run.distance.reference_luminance)+' ignoring blockers within '+fmt(run.distance.start)+' units, and '+fmt(m.vulkan_luminance)+' with probes.';
+    if(run.distance.closer!==undefined) {
+      const {closer,farther}=run.distance;
+      note+=closer+farther===0?' The luminance error stayed the same for every pixel.':
+        ' Of the common opaque pixels, '+closer.toLocaleString('en-US')+' came closer to the probe luminance and '+farther.toLocaleString('en-US')+' moved farther away.';
+    }
+  }
   else if(paired && mode==='bounce' && run.scene==='room')
     note='The ceiling panel is the only light source. Without feedback, its direct light appears under Emitters and this layer stays black. Feedback lets the floor, walls and objects reflect that light.';
   else if(run.live && mode==='bounce' && run.scene==='room')
@@ -372,6 +389,21 @@ function metrics(){
   change.textContent=a===b?'Unchanged':a===0?'New error':pct(Math.abs(1-b/a))+(b<a?' lower':' higher');
   $('metric').textContent=terms[which]+' · '+(key==='mae_rgb'?'Mean absolute error':'Root mean square error');
   $('on').textContent=fmt(b);$('off').textContent=fmt(a);
+  if(pair.includes('distant')){
+    const ordinary=m.sky_on[key],skipped=run.distance[key];
+    $('baseLabel').textContent='Full visibility';$('resultLabel').textContent='Skip one spacing';
+    $('off').textContent=fmt(ordinary);$('on').textContent=fmt(skipped);
+    $('metric').textContent='Probe sky vs traced sky · '+(key==='mae_rgb'?'MAE':'RMSE');
+    change.className=ordinary===skipped?'':skipped<ordinary?'good':'warm';
+    change.textContent=ordinary===skipped?'Unchanged':!ordinary?'New error':pct(Math.abs(1-skipped/ordinary))+(skipped<ordinary?' lower':' higher');
+  }else if(pair.includes('environment')){
+    const sky=run.reflections.sky;
+    $('baseLabel').textContent='Path traced';$('resultLabel').textContent=sides.on;
+    $('off').textContent=fmt(sky.reference_luminance);$('on').textContent=fmt(sky.vulkan_luminance);
+    $('metric').textContent='Reflected sky · Mean linear luminance';
+    change.className='';
+    change.textContent=sky.reference_luminance?fmt(sky.vulkan_luminance/sky.reference_luminance)+'× reference':'No traced sky';
+  }
   $('rows').replaceChildren();
   for(const [k,title] of Object.entries(terms)){
     if(!m[k+'_off'])continue;
@@ -619,7 +651,7 @@ function performancePanel(run){
   }else delete sides.control;
   if(!live){delete sides.cold;return}
   sides.cold=classified?'First classified':'First update';
-  $('rays').textContent=(live.probes*64).toLocaleString();
+  $('rays').textContent=live.primary.toLocaleString();
   $('median').textContent=fmt(live.timing.update_ms.median)+' ms';
   $('p95').textContent=fmt(live.timing.update_ms.p95)+' ms';
   $('costs').replaceChildren();
@@ -640,7 +672,7 @@ function performancePanel(run){
   }
   const peak=live.updates.reduce((a,b,i,arr)=>b>arr[a]?i:a,0);
   tracePlot(peak);
-  const sampling=classified?'Steady updates read 12 bytes of delayed counts. ':'Steady updates without readback. ';
+  const sampling=live.shared?'Steady updates share one set of ray buffers. '+(classified?'Inactive cells skip lighting rays. ':''):'This capture uses per-slot ray buffers. ';
   $('traceSummary').textContent=sampling+'Probe buffers and both volumes use '+(live.bytes/1048576).toFixed(1)+' MiB across frame slots. Excludes geometry and materials.';
   $('replayText').textContent='CPU replay of the first two rotations found '+live.disagreements.toLocaleString()+' hit or sky disagreements across '+(live.probes*128).toLocaleString()+' rays. Peak scaled filter error was '+fmt(live.filterMax)+'.';
   $('rayErrors').replaceChildren();
@@ -670,7 +702,7 @@ function render(){
   const ratio=run.width/run.height;
   $('frame').style.width='min(100%, max(320px, calc('+ratio+' * (100vh - 390px))))';
   $('grid').textContent=run.volume.replaceAll('x',' × ')+' · '+(run.bytes/1048576).toFixed(2)+' MiB'+(run.live?' per volume':'')+' · '+fmt(run.spacing)+' spacing';
-  $('timing').textContent=run.live ? run.passes+' updates'+(run.live.control?' per mode':'')+' · 64 rays per probe · 97% history' :
+  $('timing').textContent=run.live ? run.passes+' updates'+(run.live.control?' per mode':'')+(run.live.shared?' · 64 rays per active probe':' · 64 rays per probe')+' · 97% history' :
     run.passes+' × 64 rays per probe · '+fmt(run.seconds)+' s offline fill';
   $('visibility').textContent=pct(run.coverage.inside_fraction)+' in volume · '+ (run.coverage.blocked_fraction*100).toFixed(3)+'% fully blocked';
   performancePanel(run);images();metrics();

@@ -24,12 +24,16 @@ std::unique_ptr<Document> choose(const Schema& schema, bool fresh = false) {
 }
 
 std::unique_ptr<Document> edit(const Schema& schema, Document& document, const char* preview,
-                               bool play) {
+                               bool play, bool probes) {
     const auto& p = document.project();
     Engine app;
     auto title = p.name + "   /   Scene Editor";
-    if (!app.open(1280, 780, title.c_str(), {}, (p.root / "assets").generic_string().c_str()))
+    if (!app.open(1280, 780, title.c_str(), {}, (p.root / "assets").generic_string().c_str(),
+                  nullptr, {.probe_rays = probes}))
         throw std::runtime_error("Unable to open editor");
+    if (probes && !app.stats().ray_queries)
+        std::cerr << "Ray queries unavailable, using standard lighting\n";
+    const unsigned previewFrames = app.stats().ray_queries ? 41 : 3;
     app.minimum_size(900, 560);
     editor::Workspace workspace(app, schema, document);
     if (play) {
@@ -49,7 +53,7 @@ std::unique_ptr<Document> edit(const Schema& schema, Document& document, const c
             keys              = {};
             keys.pointer({.width = bounds.width, .height = bounds.height});
         }
-        const auto* capture = preview && ++frames == 3 ? preview : nullptr;
+        const auto* capture = preview && ++frames == previewFrames ? preview : nullptr;
         auto next           = workspace.frame(keys, now - prev, close, capture);
         prev                = now;
         if (capture || next == editor::Next::close) return {};
@@ -62,13 +66,16 @@ std::unique_ptr<Document> edit(const Schema& schema, Document& document, const c
 }  // namespace
 
 int main(int argc, char** argv) try {
+    bool probes         = false;
     bool fresh          = false;
     bool play           = false;
     const char* capture = nullptr;
     std::optional<std::string> folder;
     for (int i = 1; i < argc; ++i) {
         std::string_view arg = argv[i];
-        if (arg == "--new")
+        if (arg == "--live-probes")
+            probes = true;
+        else if (arg == "--new")
             fresh = true;
         else if ((arg == "--preview" || arg == "--play-preview") && i + 1 < argc && !capture) {
             play    = arg == "--play-preview";
@@ -77,7 +84,8 @@ int main(int argc, char** argv) try {
             folder = argv[i];
         else
             throw std::invalid_argument(
-                "Usage: editor [--new] [PROJECT] [--preview FILE.png | --play-preview FILE.png]");
+                "Usage: editor [--new] [--live-probes] [PROJECT] [--preview FILE.png | "
+                "--play-preview FILE.png]");
     }
     if (capture && (!folder || fs::path(capture).extension() != ".png" || fs::exists(capture)))
         throw std::invalid_argument("Preview needs a project and a new .png path");
@@ -87,7 +95,7 @@ int main(int argc, char** argv) try {
                                  schema, fresh ? create(*folder) : engine::project::open(*folder))
                            : choose(schema, fresh);
     while (document)
-        document = edit(schema, *document, capture, play);
+        document = edit(schema, *document, capture, play, probes);
 } catch (const std::exception& e) {
     std::cerr << "editor: " << e.what() << '\n';
     return 1;

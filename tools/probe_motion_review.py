@@ -57,7 +57,11 @@ def timings(sequence, count, slots, mode):
         cells = r["probes"]
         check(cells > 0 and r["valid"] + r["relocated"] + r["inactive"] == cells and
               r["retained"] + r["exposed"] == cells, "Invalid probe counters")
-        expected = 2 * 2912 * cells + slots * (16 + cells * (64 * (48 + 12 + 32) + 16))
+        copies = r.get("ray_copies", slots)
+        if "ray_copies" in r:
+            check(copies == 1 and r.get("primary_rays") == 64*(cells-r["inactive"]),
+                  "Incorrect active ray count or scratch copies")
+        expected = 2*2912*cells + copies*cells*64*(48+12+32) + slots*(16+16*cells)
         check(expected == r["probe_bytes"] and bool(r["tracking_bytes"]) == (mode != "fixed"),
               "Invalid probe memory")
         total = sum(r[name + "_ms"] for name in ("trace", "classify", "blend", "light"))
@@ -104,11 +108,49 @@ def overlap(old, now):
     return total
 
 
+def continuous_motion(directory, frames):
+    data = rows(directory / "continuous.csv")
+    count = min(512, max(64, frames))
+    check(len(data) == 6*count, "Incomplete continuous motion study")
+    result = dict(count=count)
+    for case, step in (("sun", 2*math.pi/86400), ("orbit", 1/32)):
+        result[case] = {}
+        for mode in ("fixed", "flagged", "adaptive"):
+            track = [r for r in data if (r["case"], r["mode"]) == (case, mode)]
+            check([r["frame"] for r in track] == list(range(1, count+1)),
+                  "Missing continuous motion frames")
+            check(all(math.isclose(r["step"], step, rel_tol=.001) for r in track),
+                  "Unexpected motion step or a stopped source")
+            check(all(r["global"] == int(mode != "fixed" and case == "orbit") and
+                      r["regions"] == int(mode == "flagged") for r in track),
+                  "Unexpected continuous history change")
+            if mode == "fixed":
+                control = track
+            else:
+                check(all(a["step"] == b["step"] for a, b in zip(control, track)),
+                      "Continuous motion tracks differ")
+            # Normalize by the energy in each run. Include every interval,
+            # including the very first and the last moving frame.
+            energy = math.fsum(r["luminance"] for r in track)
+            check(energy > 0, "No indirect light in the motion test")
+            result[case][mode] = math.fsum(r["drift"] for r in track) / energy
+    return result
+
+
 def inspect(directory: Path, page: Path, verify=False):
     info = (directory / "motion.txt").read_text(encoding="utf-8").splitlines()
     extra = info[2:3] == ["Preview stops 0 2 4"]
     reserved = info[2 + int(extra):3 + int(extra)] == ["Reserve zoom capacity during warmup"]
-    check(len(info) == 3 + int(extra) + int(reserved) and info[-1].startswith("Completed in "),
+    depth = None
+    if " --probe-focus " in info[0]:
+        match = re.search(r" --probe-focus (surface|camera)\b", info[0])
+        check(match and len(info) >= 4 and info[-2].startswith("Focus depth "), "Missing focus")
+        depth = float(info.pop(-2).removeprefix("Focus depth "))
+        check(math.isfinite(depth) and depth >= 0 and (match[1] == "surface" or depth == 0),
+              "Invalid projected focus")
+    continuous = info[-2:-1] == ["Continuous motion controls"]
+    check(len(info) == 3 + int(extra) + int(reserved) + int(continuous) and
+          info[-1].startswith("Completed in "),
           f"Unfinished study in {directory}")
     command = info[0]
     match = re.fullmatch(r'path_trace "(.*)" --probe-motion --view (\d+) --size (\d+)x(\d+) '
@@ -156,7 +198,12 @@ def inspect(directory: Path, page: Path, verify=False):
 
     result = dict(scene=scene, base=base, size=list(size), slots=slots, count=count, view=view,
                   samples=samples, command=command, validation="--no-validation" not in command,
-                  exposure_previews=extra, reserved=reserved, changes={}, route={})
+                  exposure_previews=extra, reserved=reserved, shared="ray_copies" in timing[0],
+                  focus_depth=depth, changes={}, route={})
+
+    if continuous:
+        check(cases, "Continuous lighting controls require the point room")
+        result["continuous"] = continuous_motion(directory, count)
 
     for name in cases:
         arrival = min(16, count // 2) if name == "move" else 1

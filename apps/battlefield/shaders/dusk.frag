@@ -1,6 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "surface.glsl"
+#include "probes.glsl"
 
 // Project the joints on each dominant wall axis. Fade the mortar as soon as
 // it becomes subpixel, including when flying up to the overview.
@@ -26,6 +27,10 @@ vec3 sunset(vec3 base, vec3 n, vec3 view) {
     float up = smoothstep(-.26,.76,n.y);
     vec3 shade = mix(vec3(.066,.113,.29),vec3(.43,.51,.74),up);
     shade += vec3(.077,.056,.074)*smoothstep(-.55,-.12,facing);
+    // Replace the painted sky fill where a live volume supplies indirect
+    // light. Keep the directional bands and armor highlights authored here.
+    ProbeResult indirect = sampleProbes(world,n,n);
+    if (indirect.weight>=0.) shade = probeTotal(indirect);
     vec3 key = radiance.rgb*(.18+.17*smoothstep(.38,.49,facing));
     vec3 lit = base*mix(shade,key,day) + vec3(.007,.005,.019);
 

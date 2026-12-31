@@ -114,7 +114,8 @@ int rejectedRays(VulkanState& state, const engine::Draw& draw) {
         CHECK(stats.probe_rays.built_top);
         const auto& a = *state.frames[0].rays;
         const auto& b = *state.frames[1].rays;
-        CHECK(a.topBuffer().handle != b.topBuffer().handle && a.hits.handle != b.hits.handle &&
+        CHECK(a.topBuffer().handle != b.topBuffer().handle && a.hits && a.hits == b.hits &&
+              a.radiance && a.radiance == b.radiance &&
               a.placements.handle != b.placements.handle && a.objects.handle != b.objects.handle &&
               a.readback.handle != b.readback.handle && a.locations.handle != b.locations.handle);
     }
@@ -124,6 +125,11 @@ int rejectedRays(VulkanState& state, const engine::Draw& draw) {
     const auto current=state.probeHistory.current;
     CHECK(stats.probe_rays.history_submission==accepted-1 && state.probeHistory.feedback);
     update.feedback = update.classify = false;
+    // Force growth on a rejected submission. The other slot must replace its
+    // descriptor even if it later asks for exactly the original active range.
+    std::weak_ptr oldHits = state.probeScratch.hits;
+    std::weak_ptr oldRadiance = state.probeScratch.radiance;
+    update.reserve_probes = 512;
     ++request.settings.grid.counts[0];
     state.context.submit=reject;
     CHECK(frame()==VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -134,9 +140,18 @@ int rejectedRays(VulkanState& state, const engine::Draw& draw) {
     CHECK(state.probeHistory.classified && stats.probe_rays.classified &&
           output.placements.size() == 8);
     update.feedback = update.classify = true;
+    update.reserve_probes = 0;
+    if (stats.frames_in_flight == 2) {
+        CHECK(!oldHits.expired() && !oldRadiance.expired());
+        CHECK(oldHits.lock() != state.probeScratch.hits &&
+              oldRadiance.lock() != state.probeScratch.radiance);
+    }
     --request.settings.grid.counts[0];
     CHECK(frame()==VK_SUCCESS && stats.probe_rays.history_submission==accepted);
     CHECK(state.probeHistory.current!=current && state.probeHistory.spare==current);
+    CHECK(frame() == VK_SUCCESS && output.hits.size() == 8 * 64);
+    CHECK(oldHits.expired() && oldRadiance.expired());
+    if (stats.frames_in_flight == 2) CHECK(stats.probe_rays.descriptors_updated);
     request.settings.grid = ProbeGrid::around({}, 1, {3, 3, 3}, 3);
     CHECK(frame() == VK_SUCCESS);
     const auto anchor   = stats.submitted;

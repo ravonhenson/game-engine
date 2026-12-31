@@ -3,7 +3,7 @@
 #endif
 // XYZ is the first absolute cell for scrolling grids or the world origin for fixed grids.
 struct ProbeLevel { vec4 originSpacing; ivec4 shift; vec4 border; };
-struct ProbeRegion { vec4 lowLight; vec4 highDistance; };
+struct ProbeRegion { vec4 lowLight; vec4 highDistance; vec4 response; };
 layout(set=FRAME_SET,binding=0) uniform Frame {
     mat4 viewProjection;
     vec4 eye, lightPosition, intensity;
@@ -26,6 +26,7 @@ layout(set=FRAME_SET,binding=0) uniform Frame {
     ProbeLevel probeLevels[6];
     ProbeRegion probeRegions[16];
     vec4 probeFocus; // Continuous center and enable bit for scroll blending.
+    vec4 probeResponse; // Source cap, unbounded light travel, light and distance cell budgets.
 };
 
 // Shared with TemporalUniforms::Flag.

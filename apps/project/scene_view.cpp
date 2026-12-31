@@ -118,10 +118,16 @@ Pose camera_pose(const Camera& eye, const Mat4& parent_inverse) {
 
 bool View::play(const Scene& scene, const char* capture) {
     const Hierarchy tree(scene);
-    return draw(scene, tree, scene_camera(scene, tree), capture);
+    const auto eye = scene_camera(scene, tree);
+    // Standalone preview and editor play-preview must converge at the same
+    // simulation tick, independently of how quickly the window presents.
+    if (capture && probes_.enabled)
+        for (auto pass = probes_.request.settings.pass; pass < 40; ++pass)
+            if (!draw(scene, tree, eye) || probes_.request.settings.pass == pass) return false;
+    return draw(scene, tree, eye, capture);
 }
 
-View::View(Engine& app) : app_(app) {
+View::View(Engine& app) : app_(app), probes_{app} {
     initialize();
 }
 void View::initialize() {
@@ -136,6 +142,8 @@ void View::refresh() {
     models_.clear();
     textures_.clear();
     lightIds_.clear();
+    objectIds_.clear();
+    probes_.reset();
     grid_ = {};
     initialize();
 }
@@ -180,6 +188,15 @@ bool View::draw(const Scene& scene, const Hierarchy& tree, Camera camera, const 
         }
         const auto* model = o.get<MeshRenderer>("Mesh");
         if (!model || !model->visible) continue;
+        // Reordering or hiding another entity must not move this model's
+        // probe history. Assets may be shared, their placements cannot be.
+        auto identifyPart = [&](Draw& draw, std::size_t part) {
+            if (!probes_.enabled) return;
+            auto& ids = objectIds_[o.id];
+            while (ids.size() <= part)
+                ids.push_back(ObjectId::create());
+            draw.object_id = ids[part];
+        };
         if (model->materials && *model->model.path) {
             auto [it, fresh] = models_.try_emplace(model->model.path);
             auto& entry      = it->second;
@@ -188,9 +205,11 @@ bool View::draw(const Scene& scene, const Hierarchy& tree, Camera camera, const 
                 if (entry.value.empty()) entry.error = app_.asset_error();
             }
             if (!entry.value.empty()) {
+                std::size_t index = 0;
                 for (const auto& part : entry.value) {
                     auto& draw        = items_.emplace_back(part);
                     draw.world_matrix = affine::compose(world, part.matrix());
+                    identifyPart(draw, index++);
                 }
                 continue;
             }
@@ -198,6 +217,7 @@ bool View::draw(const Scene& scene, const Hierarchy& tree, Camera camera, const 
             if (warning_.empty()) warning_ = o.name + " / " + entry.error;
         }
         Draw d{};
+        identifyPart(d, 0);
         d.mesh = resolve(
             app_, model->model.path, shapes_[std::clamp(model->shape, 0, 2)], meshes_,
             [&](auto path) { return app_.load_mesh(path); }, warning_);
@@ -216,6 +236,7 @@ bool View::draw(const Scene& scene, const Hierarchy& tree, Camera camera, const 
         Draw guide{};
         guide.mesh              = grid_;
         guide.cast_shadows      = false;
+        guide.ray_mask          = 0;  // Editor-only lines cannot emit into the scene.
         guide.material.texture  = white_;
         guide.material.tint     = {.105f, .14f, .18f};
         guide.material.emission = .32f;
@@ -223,6 +244,15 @@ bool View::draw(const Scene& scene, const Hierarchy& tree, Camera camera, const 
     }
     light.points = points_;
     light.spots  = spots_;
-    return app_.render(camera, items_, {}, light, capture);
+    if (probes_.enabled) {
+        // A bounded look-ahead keeps both the camera and the inspected
+        // subject covered, without following individual animated objects.
+        const auto depth = std::min(8.f, camera.farthest * .5f);
+        const auto focus = camera.position + camera_basis(camera.yaw, camera.pitch).forward * depth;
+        probes_.apply(light, ProbeGrid::around(focus, 1.f, {12, 8, 12}, 4));
+    }
+    if (!app_.render(camera, items_, {}, light, capture)) return false;
+    probes_.submitted();
+    return true;
 }
 }  // namespace project_view

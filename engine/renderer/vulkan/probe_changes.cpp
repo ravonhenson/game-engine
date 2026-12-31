@@ -26,7 +26,7 @@ struct Surface {
     Vec3 tint, emissive;
     float emission, tiling, metallic, roughness, normalScale, alpha, cutoff;
     engine::AlphaMode mode;
-    bool unlit, colors, casts;
+    bool unlit, colors, casts, faceNormal;
     bool operator==(const Surface&) const = default;
     bool sameCoverage(const Surface& other) const {
         return mode == other.mode &&
@@ -44,6 +44,7 @@ struct Subject {
     Surface surface;
     uint32_t jointBase;
     bool reset;
+    std::shared_ptr<const JointBounds> joints;
 };
 
 // IDs survive reordering. Fall back to the submitted ordinal for anonymous
@@ -77,28 +78,47 @@ void difference(const std::vector<T>& old, const std::vector<T>& now, Compare co
 float peak(Vec3 a) {
     return std::max({std::abs(a.x), std::abs(a.y), std::abs(a.z)});
 }
-bool jump(Vec3 a, Vec3 b) {
-    return peak(a + b * -1.f) > .25f * std::max(peak(a), peak(b));
+float relative(Vec3 a, Vec3 b) {
+    const float scale = std::max(peak(a), peak(b));
+    return scale > 0 ? peak(a + b * -1.f) / scale : 0;
 }
-bool jump(float a, float b) {
-    return std::abs(a - b) > .25f * std::max(a, b);
+float relative(float a, float b) {
+    const float scale = std::max(std::abs(a), std::abs(b));
+    return scale > 0 ? std::abs(a - b) / scale : 0;
+}
+float separation(Vec3 a, Vec3 b) {
+    const auto delta = a + b * -1.f;
+    return std::sqrt(engine::dot(delta, delta));
+}
+// Bound the accumulated change over the effective averaging window to 8%
+// of the signal or one degree. The chord of unit directions stays accurate
+// for very small steps where acos(dot(a,b)) would round to zero.
+float strength(float fraction, float angle = 0, float samples = 3) {
+    return std::min(1.f, samples * std::max(fraction / .08f, angle / .017453293f));
+}
+float relevantTravel(float travel, float spacing, float budget) {
+    return travel * engine::ProbeHistoryLength::limit > budget * spacing ? travel : 0;
 }
 bool lostSource(Vec3 from, Vec3 to) {
-    return from.x * .75f > to.x || from.y * .75f > to.y || from.z * .75f > to.z;
+    // A dim channel fading through zero is not a whole-emitter removal.
+    const auto drop = from + to * -1.f;
+    return std::max({drop.x, drop.y, drop.z}) > .25f * peak(from);
 }
 Vec3 direction(Vec3 d) {
     return d * (1.f / std::sqrt(engine::dot(d, d)));
 }
-void lightRegion(engine::ProbeChanges& changes, const Lamp& lamp, Kind kind) {
+void lightRegion(engine::ProbeChanges& changes, const Lamp& lamp, Kind kind, float amount = 1,
+                 float travel = 0) {
     if (lamp.range == 0) {
-        changes.everywhere(kind);
+        changes.illumination(kind, amount, travel);
         return;
     }
     const Vec3 extent{lamp.range, lamp.range, lamp.range};
-    changes.include({lamp.position + extent * -1.f, lamp.position + extent, kind});
+    changes.include({lamp.position + extent * -1.f, lamp.position + extent,
+                     kind == Kind::lighting ? Kind::direct_light : kind, amount, travel});
 }
 
-ProbeChange bounds(const Subject& item, const Mat4& model, Kind kind) {
+ProbeChange bounds(const auto& item, const Mat4& model, Kind kind) {
     const auto center = engine::affine::point(model, item.center);
     auto extent       = [&](size_t axis) {
         return std::abs(model[axis]) * item.extent.x + std::abs(model[axis + 4]) * item.extent.y +
@@ -131,11 +151,15 @@ struct ProbeScene {
     ProbeChange region(const Subject& item, Kind kind) const {
         const auto matrices = palette(item);
         if (matrices.empty()) return bounds(item, item.model, kind);
-        // A skin is a convex combination of joint transforms. Enclose all of
-        // them even when a joint moves beyond the original bind-pose box.
-        auto box = bounds(item, engine::affine::compose(item.model, matrices.front()), kind);
-        for (const auto& m : matrices.subspan(1)) {
-            const auto next = bounds(item, engine::affine::compose(item.model, m), kind);
+        // Enclose the vertices influenced by each joint. A skinned point
+        // lies inside their union's bounding box by convexity.
+        auto transform = [&](uint32_t j) {
+            return engine::affine::compose(item.model, matrices[j]);
+        };
+        if (!item.joints) return bounds(item, transform(0), kind);
+        auto box = bounds(item.joints->front(), transform(item.joints->front().joint), kind);
+        for (const auto& joint : std::span(*item.joints).subspan(1)) {
+            const auto next = bounds(joint, transform(joint.joint), kind);
             box.low         = {std::min(box.low.x, next.low.x), std::min(box.low.y, next.low.y),
                                std::min(box.low.z, next.low.z)};
             box.high        = {std::max(box.high.x, next.high.x), std::max(box.high.y, next.high.y),
@@ -144,26 +168,73 @@ struct ProbeScene {
         return box;
     }
 
+    // Transform the bind box by the difference of the two transforms. This
+    // bounds motion even when pure rotation leaves the world bounds unchanged.
+    // For animation, estimate light change from the area-weighted RMS
+    // of the individual bounds. A hand no longer moves a whole body.
+    float displacement(const ProbeScene& old, const Subject& a, const Subject& b) const {
+        auto motion = [&](const auto& shape, const Mat4& from, const Mat4& to) {
+            Mat4 delta;
+            for (size_t i = 0; i < delta.size(); ++i)
+                delta[i] = to[i] - from[i];
+            const auto box = bounds(shape, delta, Kind::moving_geometry);
+            return std::max(peak(box.low), peak(box.high));
+        };
+        const auto before = old.palette(a), after = palette(b);
+        if (before.empty()) return motion(a, a.model, b.model);
+        auto jointTravel = [&](const auto& shape, uint32_t i) {
+            return motion(shape, engine::affine::compose(a.model, before[i]),
+                          engine::affine::compose(b.model, after[i]));
+        };
+        if (!a.joints) return jointTravel(a, 0);
+        float meanSquare = 0;
+        for (const auto& joint : *a.joints) {
+            float travel = jointTravel(joint, joint.joint);
+            meanSquare += joint.share * travel * travel;
+        }
+        return std::sqrt(meanSquare);
+    }
+
     void detect(const ProbeScene& old, engine::ProbeChanges& changes, float spacing) const {
-        const bool shadowChange = shadows != old.shadows && radiance != Vec3{};
-        if (shadowChange || radiance != old.radiance || sky != old.sky ||
-            (sun != old.sun && radiance != Vec3{})) {
-            const bool hard = shadowChange || jump(radiance, old.radiance) || jump(sky, old.sky) ||
-                              (radiance != Vec3{} && jump(sun, old.sun));
-            changes.everywhere(hard ? Kind::lighting : Kind::moving_light);
+        if (sky != old.sky) {
+            const float gain = relative(sky, old.sky);
+            if (gain > .25f)
+                changes.everywhere(Kind::lighting);
+            else
+                changes.everywhere(Kind::moving_light, strength(gain));
+        }
+        if (radiance != old.radiance ||
+            (radiance != Vec3{} && (sun != old.sun || shadows != old.shadows))) {
+            // At dawn, a step from black to a faint sun is a 100% relative
+            // change in that source. Account for the remaining skylight.
+            // A sun-only scene still responds immediately to switching off.
+            const float was = peak(old.radiance), now = peak(radiance);
+            const float scale = std::max({was, now, old.sky, sky});
+            const float gain  = peak(radiance + old.radiance * -1.f) / scale;
+            const float angle = separation(sun, old.sun) * (std::min(was, now) / scale);
+            const bool hard   = shadows != old.shadows || gain > .25f || angle > .25f;
+            changes.illumination(hard ? Kind::lighting : Kind::moving_light,
+                                 hard ? 1 : strength(gain, angle));
         }
         difference(
             old.lamps, lamps,
             [&](const Lamp& a, const Lamp& b) {
                 if (a == b) return;
-                const bool hard = jump(a.intensity, b.intensity) ||
-                                  peak(a.position + b.position * -1.f) > 2 * spacing ||
-                                  jump(a.range, b.range) || jump(a.radius, b.radius) ||
-                                  jump(a.inner, b.inner) || jump(a.outer, b.outer) ||
-                                  jump(a.direction, b.direction);
-                const auto kind = hard ? Kind::lighting : Kind::moving_light;
-                lightRegion(changes, a, kind);
-                if (a.position != b.position || a.range != b.range) lightRegion(changes, b, kind);
+                const float gain =
+                    std::max({relative(a.intensity, b.intensity), relative(a.range, b.range),
+                              relative(a.radius, b.radius)});
+                const float angle =
+                    std::max({separation(a.direction, b.direction), std::abs(a.outer - b.outer),
+                              std::abs(a.inner - b.inner)});
+                const float distance = separation(a.position, b.position);
+                const bool hard      = gain > .25f || angle > .25f || distance > 2 * spacing;
+                const auto kind      = hard ? Kind::lighting : Kind::moving_light;
+                const float amount   = hard ? 1 : strength(gain, angle);
+                const float travel =
+                    hard ? 0 : relevantTravel(distance, spacing, engine::ProbeChanges::light_cells);
+                lightRegion(changes, a, kind, amount, travel);
+                if (a.position != b.position || a.range != b.range)
+                    lightRegion(changes, b, kind, amount, travel);
             },
             [&](const Lamp& lamp, bool) { lightRegion(changes, lamp, Kind::lighting); });
 
@@ -171,25 +242,50 @@ struct ProbeScene {
             old.objects, objects,
             [&](const Subject& a, const Subject& b) {
                 const bool edited = b.reset || a.mesh != b.mesh || a.revision != b.revision ||
-                                    !a.surface.sameCoverage(b.surface);
+                                    !a.surface.sameCoverage(b.surface) ||
+                                    old.palette(a).size() != palette(b).size();
                 const bool moved =
                     edited || a.model != b.model || !std::ranges::equal(old.palette(a), palette(b));
-                if (!moved && a.surface == b.surface) return;
-                const auto delta =
-                    engine::affine::origin(a.model) + engine::affine::origin(b.model) * -1.f;
                 const auto& from = a.surface;
                 const auto& to   = b.surface;
-                // A gradual fade should keep propagating light. Abrupt
-                // losses, including tinted legacy emission, reject old energy.
+                if (!moved && from == to) return;
                 const bool removal = lostSource(from.emissive, to.emissive) ||
                                      lostSource(from.tint * from.emission, to.tint * to.emission) ||
                                      from.texture != to.texture || from.unlit != to.unlit ||
                                      from.casts != to.casts;
-                const bool hard = edited || removal || peak(delta) > 2 * spacing;
-                const auto kind = moved ? (hard ? Kind::geometry : Kind::moving_geometry)
-                                        : (removal ? Kind::lighting : Kind::shading);
-                if (moved) changes.include(old.region(a, kind));
-                changes.include(region(b, kind));
+                const bool hard = edited || removal ||
+                                  peak(engine::affine::origin(a.model) +
+                                       engine::affine::origin(b.model) * -1.f) > 2 * spacing;
+                if (moved && hard) {
+                    changes.include(old.region(a, Kind::geometry));
+                    changes.include(region(b, Kind::geometry));
+                    return;
+                }
+                if (moved) {
+                    const float travel = relevantTravel(displacement(old, a, b), spacing,
+                                                        engine::ProbeChanges::distance_cells);
+                    if (travel > 0) {
+                        auto before     = old.region(a, Kind::moving_geometry);
+                        auto after      = region(b, Kind::moving_geometry);
+                        before.strength = after.strength = 0;
+                        before.displacement = after.displacement = travel;
+                        changes.include(before);
+                        changes.include(after);
+                    }
+                }
+                if (from != to) {
+                    auto box = region(b, removal ? Kind::lighting : Kind::shading);
+                    if (!removal && from.colors == to.colors && from.faceNormal == to.faceNormal) {
+                        const float gain = std::max(
+                            {relative(from.tint, to.tint), relative(from.emissive, to.emissive),
+                             relative(from.emission, to.emission), relative(from.tiling, to.tiling),
+                             std::abs(from.metallic - to.metallic),
+                             std::abs(from.roughness - to.roughness),
+                             std::abs(from.normalScale - to.normalScale)});
+                        box.strength = strength(gain, 0, 2);
+                    }
+                    changes.include(box);
+                }
             },
             [&](const Subject& item, bool removed) {
                 changes.include((removed ? old : *this).region(item, Kind::geometry));
@@ -239,13 +335,13 @@ VkResult RayFrame::detectChanges(Resources& r, const engine::ProbeRayRequest& re
         const auto& mesh  = r.mesh(draw.mesh);
         const auto& m     = draw.material;
         const auto& table = lightingTable_[index];
-        const Surface surface{m.texture,       m.tint,           m.emissive,   m.emission,
-                              m.tiling,        m.metallic,       m.roughness,  m.normal_scale,
-                              m.alpha.factor,  m.alpha.cutoff,   m.alpha.mode, m.unlit,
-                              m.vertex_colors, draw.cast_shadows};
+        const Surface surface{
+            m.texture,    m.tint,      m.emissive,      m.emission,        m.tiling,
+            m.metallic,   m.roughness, m.normal_scale,  m.alpha.factor,    m.alpha.cutoff,
+            m.alpha.mode, m.unlit,     m.vertex_colors, draw.cast_shadows, draw.ray_face_normal};
         scene.objects.push_back({key(0, surfaces_[index].object, index), mesh.revision, draw.mesh,
                                  table.model, mesh.center, mesh.extent, surface, table.jointBase,
-                                 reset});
+                                 reset, mesh.jointBounds});
     };
     for (size_t i = 0; i < draws.size(); ++i)
         record(draws[i], i, draws[i].motion.reset);
@@ -269,7 +365,8 @@ VkResult RayFrame::detectChanges(Resources& r, const engine::ProbeRayRequest& re
     }
     stats.tracking_bytes = scene.bytes();
     stats.change_regions = uint32_t(changes.regions().size());
-    stats.global_change  = changes.global().light < engine::ProbeHistoryLength::limit;
+    stats.global_change =
+        changes.global().light < engine::ProbeHistoryLength::limit || changes.global_travel() > 0;
     return VK_SUCCESS;
 }
 }  // namespace gpu

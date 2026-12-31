@@ -1,11 +1,12 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "surface.glsl"
+#include "probes.glsl"
 #include "ground.glsl"
 #include "clouds.glsl"
 
 // Ground seen from any height. Normals carry temperature, rain and height above the nearest
-// shore, and UVs the slope. The viewer is the origin with up along Y. effectParams[0..2] hold
+// shore, and UVs the slope. Coordinates are local to a nearby tangent frame. effectParams[0..2] hold
 // the planet's axes in this space, [3] the viewer's planet position mod 1024 m and [4] the whole
 // position. [0].w goes from 0 on the ground to 1 in space.
 vec3 toPlanet(vec3 v) {
@@ -45,7 +46,7 @@ vec3 waterLight(vec3 p,vec3 up,vec3 light,vec3 shade,float depth,float warm,
     vec3 color=water*shade;
     if(dist<4000. && ice<1.) {
         float time=effectParams[3].w;
-        vec3 view=-world/dist;
+        vec3 view=(eye.xyz-world)/dist;
         vec3 normal=toWorld(up);
         float footprint=max(length(dFdx(world)),length(dFdy(world)));
         float detail=1.-smoothstep(.12,1.8,footprint);
@@ -152,6 +153,14 @@ float cloudShadow(vec3 point,vec3 light) {
     return smoothstep(0.,.2,along)*(1.-exp(-205.*stride*optical));
 }
 
+// Retain the authored distant fill and soften the transition well inside
+// the outer walking grid. A covered but fully obstructed lookup is black.
+vec3 ambientLight(vec3 fallback,vec3 n,float dist) {
+    if(probeGrid.x==0u || dist>=40.) return fallback;
+    ProbeResult p=sampleProbes(world,n,n);
+    return p.weight<0. ? fallback : mix(probeTotal(p),fallback,smoothstep(24.,40.,dist));
+}
+
 // Tree patches carry outward normals and a palette index instead of slopes.
 vec3 treeColor(vec3 l,float dist) {
     vec3 n=normalize(worldNormal);
@@ -162,13 +171,13 @@ vec3 treeColor(vec3 l,float dist) {
               kind<3.5 ? vec3(.13,.214,.034) : vec3(.034,.17,.072);
     float light=dot(n,l);
     vec3 tint=kind<.5 ? bark : leaf;
-    vec3 shade=mix(vec3(.31,.49,.65),vec3(1.40,1.23,.71),mix(smoothstep(-.32,.92,light),smoothstep(.26,.49,light),.44));
+    vec3 shade=mix(ambientLight(vec3(.31,.49,.65),n,dist),vec3(1.40,1.23,.71),mix(smoothstep(-.32,.92,light),smoothstep(.26,.49,light),.44));
     if(dist<145.) {
-        vec3 p=toPlanet(world)+effectParams[3].xyz;
+        vec3 p=toPlanet(world-eye.xyz)+effectParams[3].xyz;
         float detail=noise(p,.25)*.64+noise(p,.0625)*.36;
         if(kind<.5) {
             // Filter along the trunk without breaking the 1024 m coordinate wrap.
-            vec3 up=normalize(toPlanet(world)+effectParams[4].xyz);
+            vec3 up=normalize(toPlanet(world-eye.xyz)+effectParams[4].xyz);
             float grain=noise(p,.125)+noise(p+up*.09,.125)+noise(p-up*.09,.125);
             detail=mix(detail,grain/3.,.55);
         }
@@ -178,32 +187,32 @@ vec3 treeColor(vec3 l,float dist) {
 }
 
 void main() {
-    float dist=length(world), radius=effectParams[1].w;
+    float dist=length(world-eye.xyz), radius=effectParams[1].w;
     float space=effectParams[0].w;
     vec3 l=normalize(sun.xyz);
     if(materialParams.x>1.5) {
-        vec3 p=toPlanet(world)+effectParams[3].xyz;
+        vec3 p=toPlanet(world-eye.xyz)+effectParams[3].xyz;
         vec3 n=normalize(worldNormal);
         float grain=noise(p,1.)*.42+noise(p,.25)*.32+noise(p,.0625)*.26;
         float seam=abs(noise(p,.5)+.32*noise(p,.125)-.62);
         float stone=.21+grain*1.36+.18*smoothstep(.0,.08,seam)+.32*(noise(p,.03125)-.5);
         float sky=1.-.88*smoothstep(-.5,6.,texCoord.x)*smoothstep(0.,1.,-texCoord.y);
-        vec3 light=mix(vec3(.38,.45,.6),vec3(1.15,1.08,.92),smoothstep(-.2,1.,dot(n,l)));
-        pixel=vec4(vec3(.24,.21,.18)*light*stone*sky,1.);
+        vec3 light=mix(ambientLight(vec3(.38,.45,.6)*sky,n,dist),vec3(1.15,1.08,.92)*sky,smoothstep(-.2,1.,dot(n,l)));
+        pixel=vec4(vec3(.24,.21,.18)*light*stone,1.);
         return;
     }
     if(materialParams.x>.5) {
         if(dist>1100. || (dist>870. && hash(ivec3(gl_FragCoord.xy,0),4096)<smoothstep(870.,1100.,dist))) discard;
         vec3 lit=treeColor(l,dist);
         if(effectParams[5].w>0.) {
-            float shadow=cloudShadow((toPlanet(world)+effectParams[4].xyz)/radius,toPlanet(l));
+            float shadow=cloudShadow((toPlanet(world-eye.xyz)+effectParams[4].xyz)/radius,toPlanet(l));
             lit*=mix(vec3(1.),vec3(.51,.655,.85),shadow);
         }
         pixel=vec4(lit,1.);
         return;
     }
     vec3 field=toPlanet(worldNormal);
-    vec3 offset=toPlanet(world);
+    vec3 offset=toPlanet(world-eye.xyz);
     vec3 whole=offset+effectParams[4].xyz;
     vec3 up=normalize(whole);
     vec3 east=normalize(vec3(up.z,0.,-up.x)+vec3(1e-6,0.,0.));
@@ -226,7 +235,14 @@ void main() {
     // Broad warm and cool families with a softened cel transition.
     float light=dot(n,l)+(texCoord.x>500. ? 0. : small*.16);
     float sunlit=mix(max(0.,light),smoothstep(.31,.52,light),.34);
-    vec3 shade=vec3(.30,.405,.56)+sunlit*vec3(1.06,.935,.615);
+    float shadow=0.;
+    if(options.x>0. && dist<100.)
+        shadow=(1.-visibility(n,l))*(1.-smoothstep(72.,100.,dist));
+    // Apply the sun's shadow to direct light. Inside the walking volume
+    // the probes already measure indirect visibility under the same roof.
+    float live=probeGrid.x==0u ? 0. : 1.-smoothstep(24.,40.,dist);
+    sunlit*=1.-shadow*live;
+    vec3 shade=ambientLight(vec3(.30,.405,.56),n,dist)+sunlit*vec3(1.06,.935,.615);
     if(texCoord.x>500.) {
         vec3 bands=mix(vec3(.3,.38,.6),vec3(.6,.66,.8),edge(light-.25));
         bands=mix(bands,vec3(.95,.93,.86),edge(light-.55));
@@ -280,7 +296,7 @@ void main() {
             lit*=1.+stone*close*.49;
         }
     }
-    vec3 view=-world/dist;
+    vec3 view=(eye.xyz-world)/dist;
     if(texCoord.x>500.) {
         // Sunlight scatters over waves. Vary the spread in planet coordinates so
         // brighter patches stay with the water as the camera moves.
@@ -290,13 +306,10 @@ void main() {
         lit+=space*day*vec3(.055,.105,.14)*glint*(1.+1.5*rough);
     }
     if(effectParams[5].w>0.) {
-        float shadow=cloudShadow(whole/radius,toPlanet(l));
-        lit*=mix(vec3(1.),vec3(.51,.655,.85),shadow);
+        float clouds=cloudShadow(whole/radius,toPlanet(l));
+        lit*=mix(vec3(1.),vec3(.51,.655,.85),clouds);
     }
-    if(options.x>0. && dist<100.) {
-        float shade=(1.-visibility(n,l))*(1.-smoothstep(72.,100.,dist));
-        lit*=mix(vec3(1.),vec3(.37,.53,.74),shade);
-    }
+    lit*=mix(vec3(1.),vec3(.37,.53,.74),shadow*(1.-live));
     // Moving highlights and foam have no stable surface velocity.
     float trust=frameFlag(temporalResolveConfidence) && texCoord.x>500. ? mix(.38,1.,smoothstep(40.,4000.,dist)) : 1.;
     pixel=vec4(lit,trust);

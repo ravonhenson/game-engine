@@ -12,6 +12,7 @@ struct ProbeResult {
     vec3 emitters;
     float weight; // -1 outside, zero inside with no visible probes
     vec3 levelColor;
+    float skyVisibility;
 };
 vec3 probeTotal(ProbeResult p) { return p.sky+p.bounce+p.emitters; }
 
@@ -45,8 +46,8 @@ float probeVisibility(uint i,vec3 delta,float range) {
     return p*p*p;
 }
 
-ProbeResult sampleLevel(uint level,float spacing,vec3 p,vec3 normal,vec3 geometric) {
-    ProbeResult result=ProbeResult(vec3(0),vec3(0),vec3(0),0.,vec3(0));
+ProbeResult sampleLevel(uint level,float spacing,vec3 p,vec3 normal,vec3 geometric,vec3 reflection) {
+    ProbeResult result=ProbeResult(vec3(0),vec3(0),vec3(0),0.,vec3(0),0.);
     vec3 q=p+geometric*.12;
     // At a snap both trilinear stencils must use the same world cells.
     // Ease off the outgoing column without moving the visibility query.
@@ -55,6 +56,9 @@ ProbeResult sampleLevel(uint level,float spacing,vec3 p,vec3 normal,vec3 geometr
     uvec3 base=uvec3(clamp(cursor,vec3(0),vec3(probeGrid.xyz)-2.));
     vec3 t=clamp(cursor-vec3(base),0.,1.);
     ProbeFilter f=probeFilter(normal,6);
+#ifdef PROBE_REFLECTION
+    ProbeFilter spec=probeFilter(reflection,6);
+#endif
     for(uint i=0u;i<8u;++i) {
         uvec3 bits=(uvec3(i)>>uvec3(0,1,2))&1u;
         vec3 tri=mix(1.-t,t,vec3(bits));
@@ -89,6 +93,12 @@ ProbeResult sampleLevel(uint level,float spacing,vec3 p,vec3 normal,vec3 geometr
             result.sky+=l.sky.rgb*s;
             result.bounce+=l.bounce.rgb*s;
             result.emitters+=l.emitters.rgb*s;
+#ifdef PROBE_REFLECTION
+            // Reuse the visible corners and their geometric weights. Only
+            // the direction changes for the environment reflection.
+            float blocked=PROBE_SOURCE[j].light[spec.texels[k]].emitters.w;
+            result.skyVisibility+=(1.-blocked)*spec.factors[k]*w;
+#endif
         }
         result.weight+=w;
     }
@@ -96,12 +106,13 @@ ProbeResult sampleLevel(uint level,float spacing,vec3 p,vec3 normal,vec3 geometr
         result.sky/=result.weight;
         result.bounce/=result.weight;
         result.emitters/=result.weight;
+        result.skyVisibility/=result.weight;
     }
     return result;
 }
 
-ProbeResult sampleRelativeProbes(vec3 origin,vec3 delta,vec3 normal,vec3 geometric) {
-    ProbeResult result=ProbeResult(vec3(0),vec3(0),vec3(0),-1.,vec3(0));
+ProbeResult sampleRelativeProbes(vec3 origin,vec3 delta,vec3 normal,vec3 geometric,vec3 reflection) {
+    ProbeResult result=ProbeResult(vec3(0),vec3(0),vec3(0),-1.,vec3(0),0.);
     if(probeGrid.x==0u) return result;
     vec2 lengths=vec2(dot(normal,normal),dot(geometric,geometric));
     if(!all(greaterThan(lengths,vec2(1.e-20))) || any(isinf(lengths))) return result;
@@ -137,11 +148,12 @@ ProbeResult sampleRelativeProbes(vec3 origin,vec3 delta,vec3 normal,vec3 geometr
         float edge=min(margin.x,min(margin.y,margin.z));
         float share=remaining*(level+1u==probeInfo.x ? 1. : smoothstep(0.,width,edge));
         if(share<=0.) continue;
-        ProbeResult l=sampleLevel(level,grid.w,p,normal,geometric);
+        ProbeResult l=sampleLevel(level,grid.w,p,normal,geometric,reflection);
         result.sky+=l.sky*share;
         result.bounce+=l.bounce*share;
         result.emitters+=l.emitters*share;
         result.weight+=l.weight*share;
+        result.skyVisibility+=l.skyVisibility*share;
         if(probeGrid.w==7u) {
             const vec3 colors[6]=vec3[6](vec3(.025,.68,.36),vec3(.025,.25,.93),
                  vec3(.95,.33,.035),vec3(.64,.06,.39),vec3(.38,.18,.83),vec3(.94,.76,.13));
@@ -150,6 +162,9 @@ ProbeResult sampleRelativeProbes(vec3 origin,vec3 delta,vec3 normal,vec3 geometr
         remaining-=share;
     }
     return result;
+}
+ProbeResult sampleRelativeProbes(vec3 origin,vec3 delta,vec3 normal,vec3 geometric) {
+    return sampleRelativeProbes(origin,delta,normal,geometric,normal);
 }
 ProbeResult sampleProbes(vec3 position,vec3 normal,vec3 geometric) {
     return sampleRelativeProbes(position,vec3(0),normal,geometric);

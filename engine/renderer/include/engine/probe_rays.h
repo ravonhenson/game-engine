@@ -90,8 +90,8 @@ struct ProbeUpdate {
     // light changes automatically. Extra regions are borrowed through render().
     bool adaptive = true;
     std::span<const ProbeChange> changes{};
-    // Optional minimum allocation per live frame slot and volume. Set it
-    // before warming up for a zoom. Only active cells are traced or copied.
+    // Optional capacity for shared streams, placements and volumes. Set it
+    // before warming up for a zoom. Spare cells are never traced or copied.
     uint32_t reserve_probes{};
 };
 struct ProbeRayRequest {
@@ -101,5 +101,25 @@ struct ProbeRayRequest {
     // Null traces intersections only. An update lights them and supplies the
     // live volume to the current frame. Do not also supply Lighting::probes.
     const ProbeUpdate* update{};
+};
+
+class Engine;
+// Convenience for applications that submit one live update per draw. Keep
+// the sequence alive through render and advance only on a successful frame.
+// A camera cut can keep world-space light. Reset on a new scene instead.
+struct ProbeSequence {
+    explicit ProbeSequence(const Engine&, bool requested = true);
+    const bool enabled;
+    ProbeUpdate update{};
+    ProbeRayRequest request{};
+
+    void reset() { request.settings.pass = 0; }
+    void apply(Lighting&, const ProbeGrid&);
+    // Call after render. A skipped presentation may return success without a submission.
+    bool submitted();
+
+private:
+    const Engine& app_;
+    uint64_t before_{};
 };
 }  // namespace engine

@@ -3,7 +3,7 @@
 #include "resolve.glsl"
 #include "clouds.glsl"
 
-// The sky from any height, with the viewer at the origin and up along Y. effectParams[0].w
+// The sky from any height, in a local tangent frame. effectParams[0].w
 // goes from 0 on the ground to 1 in space, [1].w is the planet's radius and [2].w the altitude.
 float hash(vec3 p) {
     p=fract(p*vec3(.1031,.1030,.0973));
@@ -12,6 +12,10 @@ float hash(vec3 p) {
 }
 vec3 toPlanet(vec3 v) {
     return vec3(dot(effectParams[0].xyz,v),dot(effectParams[1].xyz,v),dot(effectParams[2].xyz,v));
+}
+vec3 localUp() {
+    if(effectParams[4].w==0.) return vec3(0.,1.,0.);
+    return normalize(mat3(effectParams[0].xyz,effectParams[1].xyz,effectParams[2].xyz)*effectParams[4].xyz);
 }
 void marchClouds(inout vec4 layer,vec3 origin,vec3 dir,vec3 sunDir,float start,float end) {
     if(end<=start || layer.a>.985) return;
@@ -51,7 +55,7 @@ void marchClouds(inout vec4 layer,vec3 origin,vec3 dir,vec3 sunDir,float start,f
 }
 
 vec3 clouds(vec3 color,vec3 dir,vec3 light,float distanceToCenter,float limit) {
-    vec3 origin=toPlanet(vec3(0.,distanceToCenter,0.));
+    vec3 origin=toPlanet(localUp()*distanceToCenter);
     vec3 ray=toPlanet(dir), sunDir=toPlanet(light);
     float along=-dot(origin,ray);
     vec3 closest=origin+along*ray;
@@ -80,7 +84,7 @@ vec3 skyColor(vec3 dir,vec3 l,float radius,float altitude) {
     float s=dot(dir,l);
 
     float cosine=radius/(radius+altitude), dip=sqrt(max(0.,1.-cosine*cosine));
-    vec3 air=daylight(dir.y+dip*smoothstep(500.,4500.,altitude));
+    vec3 air=daylight(dot(dir,localUp())+dip*smoothstep(500.,4500.,altitude));
     air+=vec3(.31,.22,.10)*pow(max(0.,s),12.);
     air=mix(air,vec3(1.35,1.13,.72),smoothstep(.977,.999,s)*.38);
 
@@ -89,7 +93,7 @@ vec3 skyColor(vec3 dir,vec3 l,float radius,float altitude) {
     float star=step(.9985,hash(cell))*smoothstep(.45,.1,length(fract(far*190.)-.5));
     vec3 color=vec3(.004,.006,.018)+star*vec3(.75,.85,1.)*hash(cell+7.);
     // Two stepped bands of glow where the view ray skims the planet.
-    vec3 center=vec3(0.,-(radius+altitude),0.);
+    vec3 center=-localUp()*(radius+altitude);
     float along=dot(center,dir);
     vec3 nearest=dir*along-center;
     float height=length(nearest)/radius-1.;
@@ -102,11 +106,10 @@ vec3 skyColor(vec3 dir,vec3 l,float radius,float altitude) {
     return color;
 }
 
-// All opaque surfaces reach this pass before clouds and tone mapping. The
-// viewer's local Y points away from the planet, so adding the eye's radial
-// position recovers the surface height even at the curved horizon.
+// Add the eye's radial position to recover height at the curved horizon,
+// even after walking some distance from the tangent frame's origin.
 vec3 atmosphere(vec3 color,vec3 offset,vec3 dir,vec3 light,float radius,float altitude) {
-    vec3 point=offset+vec3(0.,radius+altitude,0.);
+    vec3 point=offset+localUp()*(radius+altitude);
     float height=max(0.,length(point)-radius);
     vec3 up=normalize(point);
     float day=smoothstep(-.12,.1,dot(up,light));
@@ -130,7 +133,7 @@ vec3 atmosphere(vec3 color,vec3 offset,vec3 dir,vec3 light,float radius,float al
     // spherical horizon does not get treated as a low-lying valley.
     float mist=.48*fog*(1.-smoothstep(0.,340.,height));
     hills=mix(hills,horizon,mist);
-    hills=mix(hills,daylight(dir.y),smoothstep(4600.,12500.,distanceM));
+    hills=mix(hills,daylight(dot(dir,localUp())),smoothstep(4600.,12500.,distanceM));
     color=mix(hills,orbital,smoothstep(1300.,6500.,altitude));
 
     // Fade out the atmospheric rim for objects high above the surface.

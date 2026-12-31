@@ -34,7 +34,8 @@ constexpr auto usage =
     "[--size 320x180] [--view 1] [--samples 64] [--bounces 4] [--batch 16] [--seed 1] "
     "[--threads N] [--grid 1|2|4|8] [--exposure 1] [--studio] [--compare] [--no-validation] "
     "[--probes] [--probe-passes 1] [--probe-resolution 10] [--probe-frames N] [--checkpoints] "
-    "[--probe-motion] [--live-probes] [--probe-feedback] [--probe-states] [--probe-rays] "
+    "[--probe-motion] [--probe-focus surface|camera] [--live-probes] [--probe-feedback] "
+    "[--probe-states] [--probe-rays] "
     "[--ray-pass 0] "
     "[--ray-decode-alpha] "
     "[--output NEW_DIR]";
@@ -47,7 +48,7 @@ uint32_t number(std::string_view str, uint32_t min = 1, uint32_t max = UINT32_MA
     return n;
 }
 struct Options {
-    std::string scene;
+    std::string scene, focus;
     Settings settings;
     unsigned workers = 0, samples = 64, batch = 16, view = 1;
     bool studio = false, compare = false, checkpoints = false, validation = true;
@@ -105,6 +106,10 @@ struct Options {
             } else if (flag == "--probe-passes") {
                 probePasses = number(argv[i], 1, UINT32_MAX / ProbeSettings::rays_per_probe);
                 probes = compare = true;
+            } else if (flag == "--probe-focus") {
+                focus = argv[i];
+                if (focus != "surface" && focus != "camera")
+                    throw std::invalid_argument("Expected --probe-focus surface or camera");
             } else if (flag == "--probe-frames") {
                 probeFrames = number(argv[i]);
             } else if (flag == "--ray-pass") {
@@ -135,7 +140,10 @@ struct Options {
             } else
                 throw std::invalid_argument(usage);
         }
+        if (!focus.empty() && !motion)
+            throw std::invalid_argument("--probe-focus requires --probe-motion");
         if (motion) {
+            if (focus.empty()) focus = "surface";
             if (probeRays || liveProbes || probes || decodeAlpha || checkpoints)
                 throw std::invalid_argument(
                     "Use --probe-motion independently from other probe modes and checkpoints");
@@ -329,7 +337,10 @@ int run(const Options& o) {
     if (o.probeRays) return probeRayStudy(o, std::move(scene), info, lighting, panorama);
 #endif
     const auto& camera = info.views[o.view - 1].camera;
-    const auto& s      = o.settings;
+    auto s             = o.settings;
+#ifdef PATH_VULKAN
+    if (o.states) s.sky_visibility_start = fitProbes(info, o.probeResolution).spacing;
+#endif
     std::cout << "Scene " << o.scene << "   view " << o.view << "   " << s.width << "x" << s.height
               << "   samples " << o.samples << "   bounces " << s.bounces << "   seed " << s.seed
               << (s.pixel_grid ? "   grid " + std::to_string(s.pixel_grid) + "x" +
@@ -354,7 +365,7 @@ int run(const Options& o) {
                 << " --samples " << o.samples << " --bounces " << s.bounces << " --seed " << s.seed
                 << " --batch " << o.batch << " --exposure " << o.exposure << " --grid "
                 << s.pixel_grid << " --probe-resolution " << o.probeResolution << " --probe-frames "
-                << o.probeFrames;
+                << o.probeFrames << " --probe-focus " << o.focus;
         if (o.workers) command << " --threads " << o.workers;
         if (o.studio) command << " --studio";
         if (!o.validation) command << " --no-validation";
@@ -367,8 +378,13 @@ int run(const Options& o) {
         std::cout << "Output " << root.string() << std::endl;
         reference::motion::Study benchmark(raster, info, s, camera, lighting, o.probeResolution,
                                            o.probeFrames, o.workers, o.samples, o.batch, root);
-        if (o.scene == "bounce") benchmark.edits(scene);
-        benchmark.scroll(std::move(scene));
+        if (o.scene == "bounce") {
+            log << "Continuous motion controls\n";
+            benchmark.continuous();
+            benchmark.edits(scene);
+        }
+        const auto depth = benchmark.scroll(std::move(scene), o.focus == "surface");
+        log << "Focus depth " << depth << '\n';
         log << "Completed in " << seconds(start) << " s\n";
         return 0;
     }
@@ -532,7 +548,8 @@ int run(const Options& o) {
            std::to_string(mean(indirect)));
     if (gpu) compareImages(root, *gpu, tracer, lighting, beauty, direct, indirect);
 #ifdef PATH_VULKAN
-    if (measured) measured->compare(root, tracer, *gpu, beauty, lighting.exposure);
+    if (measured)
+        measured->compare(root, tracer, *gpu, beauty, lighting.exposure, s.sky_visibility_start);
 #endif
     report("Completed in " + std::to_string(seconds(start)) + " s");
     return 0;

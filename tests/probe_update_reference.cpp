@@ -279,6 +279,72 @@ int response() {
     return 0;
 }
 
+int scaledResponse() {
+    using Kind          = ProbeChange::Kind;
+    constexpr auto full = ProbeHistoryLength::limit;
+    ProbeChanges changes;
+    changes.illumination(Kind::moving_light, .01f);
+    CHECK(changes.global().light == full);
+    changes.illumination(Kind::moving_light, .25f);
+    CHECK(changes.global().light == 11 && changes.global().sources == full);
+    changes.include({{}, {}, Kind::moving_geometry, 0, 1.f / 32});
+    const auto fine = changes.limits({}, 1), coarse = changes.limits({}, 8);
+    CHECK(fine.light == 11 && fine.distance == 7 && fine.sources == 7);
+    CHECK(coarse.light == 11 && coarse.distance == full && coarse.sources == full);
+    CHECK(changes.limits({3, 0, 0}, 1).distance == full);
+    ProbeChanges blocker;
+    blocker.include({{}, {1, 1, 1}, Kind::moving_geometry, 0, .125f});
+    CHECK(blocker.limits({}, 1).light == 3);
+    CHECK(blocker.limits({3, 0, 0}, 1).light == 15);
+    CHECK(blocker.limits({}, 2).light == 15);
+    CHECK(blocker.limits({}, 4).light == full && blocker.limits({}, 4).distance == 7);
+    // A large luminous wall can be seen beyond the two-cell padding.
+    // Repainting it invalidates the old glow there. A light with the
+    // same bounds only changes the reflected signal.
+    ProbeChanges repaint, direct;
+    repaint.include({{}, {4, 3, 0}, Kind::shading});
+    direct.include({{}, {4, 3, 0}, Kind::direct_light});
+    const auto visible = repaint.limits({2, 2, 6}, 1);
+    CHECK(visible.light == 1 && visible.sources == 0 && visible.distance == full);
+    CHECK(repaint.limits({2, 2, 8}, 1).sources == full);
+    CHECK(direct.limits({2, 2, 6}, 1).sources == full);
+    ProbeChanges lamp;
+    lamp.include({{}, {}, Kind::moving_light, 0, 1.f / 32});
+    CHECK(lamp.limits({}, 1).light == 15 && lamp.limits({}, 2).light == 31 &&
+          lamp.limits({}, 4).light == full && lamp.limits({}, 1).sources == full);
+    lamp.include({{}, {}, Kind::moving_light, .5f});
+    CHECK(lamp.limits({}, 1).light == 5);
+    lamp.illumination(Kind::lighting, 1);
+    CHECK(lamp.limits({}, 1).light == 0 && lamp.limits({}, 1).sources == full);
+    CHECK(rejects([&] { changes.include({{}, {}, Kind::moving_light, -1}); }));
+    CHECK(rejects([&] { changes.everywhere(Kind::shading, 1.1f); }));
+    CHECK(rejects([&] {
+        changes.include(
+            {{}, {}, Kind::moving_geometry, 0, std::numeric_limits<float>::quiet_NaN()});
+    }));
+    // Constant speed across the entire capture. No settling interval or
+    // changing random directions can hide the expected sample weights.
+    ProbeRaySettings s;
+    s.grid = ProbeGrid::around({}, 1, {2, 2, 2}, 4);
+    std::vector<ProbeRadiance> rays(64 * s.grid.size(), {{}, .25f});
+    ProbeChanges moving;
+    moving.illumination(Kind::moving_light, 0, 1.f / 32);
+    std::shared_ptr<const ProbeVolume> prior;
+    for (unsigned i = 0; i < 80; ++i) {
+        for (auto& ray : rays)
+            ray.light = {float(i) / 80, 0, 0};
+        prior = blend_probe_rays(s, rays, {}, prior.get(), 1, {}, moving);
+        for (unsigned l = 0; l < 4; ++l) {
+            const auto& p  = prior->data()[l * s.grid.cells_per_level()];
+            const auto age = std::min(full, float(i + 1));
+            CHECK(close(p.samples.light, std::min(age, float(16u << l))));
+            CHECK(p.samples.sources == age && p.samples.distance == age);
+            CHECK(p.samples.recovery == (i && l < 2 ? ProbeHistoryLength::recovery_frames : 0));
+        }
+    }
+    return 0;
+}
+
 int blend() {
     ProbeRaySettings s;
     const size_t n = s.grid.size() * 64;
@@ -296,7 +362,7 @@ int blend() {
     for (const auto& probe : second->data()) {
         for (const auto& c : probe.light)
             CHECK(close(c.sky, {1.94f, 0, 0}) && close(c.bounce, {0, .03f, 0}) &&
-                  close(c.emitters, {0, 0, .09f}));
+                  close(c.emitters, {0, 0, .09f}) && close(c.sky_occlusion, .03f));
         for (const auto& d : probe.distance)
             CHECK(close(d.mean, 1.955f) && close(d.square, 3.8875f));
     }
@@ -313,5 +379,6 @@ int blend() {
 }
 }  // namespace
 int main() {
-    return lit() || grazing() || feedback() || response() || blend() || placement();
+    return lit() || grazing() || feedback() || response() || scaledResponse() || blend() ||
+           placement();
 }

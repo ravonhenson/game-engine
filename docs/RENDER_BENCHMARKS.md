@@ -11,7 +11,7 @@ Run these from the repository root in PowerShell. The three scenes and six mater
 
 Right-drag to look around, use WASD to move and Q/E to go down or up. Hold Shift for speed. C cycles the asset's cameras, R resets the current view, L compares clustered and all-lights shading, T switches between spatial and temporal AA, V cycles the [temporal diagnostics](#temporal-rendering-measurements) and Esc exits. Sponza has six cameras. The Bistro scenes each have one.
 
-See [reference path tracing measurements](#reference-path-tracing-measurements) for a fixed-camera HDR lighting comparison. See [GPU-driven geometry measurements](#gpu-driven-geometry-measurements) for camera and shadow comparisons against the unculled renderer. The [probe ray inspector](#probe-ray-measurements) compares intersections across the full scene without depending on camera visibility.
+See [reference path tracing measurements](#reference-path-tracing-measurements) for a fixed-camera HDR lighting comparison. See [GPU-driven geometry measurements](#gpu-driven-geometry-measurements) for camera and shadow comparisons against the unculled renderer. For current DDGI results see the [motion and visibility review](#ddgi-motion-and-visibility-review). The [probe ray inspector](#probe-ray-measurements) compares intersections across the full scene without depending on camera visibility.
 
 ## Compare builds
 
@@ -142,6 +142,139 @@ The following linear RGB errors use the same foreground mask. The last two colum
 
 The [renderer guide](../engine/renderer/README.md#scope-of-the-reference) lists the static-scene constraints. The offline tracer and comparison leave real-time lighting behavior unchanged.
 
+## DDGI motion and visibility review
+
+This review updates the original step 1–7 measurements below. The earlier captures document each implementation at the time it was measured. In particular, they used a fixed cut on movement, one copy of the ray streams per frame slot and an unoccluded environment reflection. Current [application integration](../engine/renderer/README.md#live-probes-in-applications) is opt-in. Run these from a Windows graphics build with the benchmark assets installed.
+
+```powershell
+.\build\win\battlefield.exe --play --players 256 --live-probes
+.\build\win\globe.exe --shelter --live-probes
+```
+
+### Uninterrupted motion
+
+The point room [motion study](#reproduce-the-motion-study) now writes `continuous.csv` in addition to the four stop-and-settle cases. It warms the volume at the starting pose, then moves on **every** measured update. All three runs use the same light motion and ray rotations. The fixed control keeps 97% history and the forced control requests the old maximum moving-light cut every frame. The adaptive run uses [measured changes](../engine/renderer/README.md#fast-changes).
+
+The percentages give the sum of consecutive mean absolute RGB changes in the visible diffuse bounce image divided by the sum of its mean luminance over 192 updates. They include genuine change in the signal. The test uses a 416×416 view, 8,000 probes, seed 156 and a 160-update warmup.
+
+| Motion | Fixed 97% | Forced 2/3 | Adaptive |
+| --- | ---: | ---: | ---: |
+| Sun, 24-minute cycle at 60 Hz | 0.473% | 5.726% | 0.473% |
+| Point light orbit, 1/32 cell per update | 0.350% | 3.719% | 0.671% |
+
+The sun moves 0.00417° per update. With a mature exponential filter the mean lag is about 32.3 updates or 0.135°. The continuous test keeps full history at this rate. For the moving lamp the finest level retains 15/16. At twice the spacing it retains 31/32. The [GPU regression](../tests/probe_update_rendering.cpp) also exercises a gradual sunrise, large changes, individual joints and a hard switch-off with CPU replay.
+
+The separate [settling tests](#lighting-response) still use large edits. With 512 samples per reference pixel, the filter settled in 17 updates for the lamp, 45 for a repainted emissive wall, 16 for a new blocker and one for switching the lamp off. Fixed history took 124, 157, 120 and 132 updates respectively. The wall test checks a case where a bright surface changes first-hit light beyond the immediate two-cell region.
+
+To measure the animated Siege scene, run the following without timing the synchronous readbacks.
+
+```powershell
+foreach ($n in 64,256) {
+    $rows = .\build\win\battlefield.exe --players $n --fps 60 --time 2 --warmup 48 --frames 120 --probe-history |
+        Where-Object { $_ -match '^(frame,|[0-9]+,)' } | ConvertFrom-Csv
+    if ($LASTEXITCODE -ne 0) { throw "Probe history exited with $LASTEXITCODE" }
+    $active = ($rows | Measure-Object active -Sum).Sum
+    $short = ($rows | Measure-Object short_history -Sum).Sum
+    "$n soldiers, {0:P3} short history" -f ($short / $active)
+}
+```
+
+For the control, link the same Release battlefield objects with the [change detector](../engine/renderer/vulkan/probe_changes.cpp) from `dad26f7` in place of the current one. This isolates the previous all-or-nothing limits and bounds while retaining the same application, grid, shaders and capture code. Active and inactive counts matched at each of the 960 frame and level combinations. Linking the current detector the same way reproduced the standard Release CSVs exactly.
+
+| Soldiers | Active probe-frames | Previous ≤ 2/3 | Current ≤ 2/3 | Current 97% | Reset | Current ≤ 2/3 on two coarsest levels |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 285,460 | 29.769% | 0.728% | 78.899% | 0.002% | 0 |
+| 256 | 284,385 | 42.069% | 3.200% | 64.258% | 0.013% | 0 |
+
+The denominator counts each valid or relocated cell once per frame across four 10×6×10 levels. Both short-history columns include resets. Cells recovering from an earlier change can have intermediate weights. The `limited` column in the CSV counts newly applied caps. Counting boxes touched by moving objects gives a different quantity. The [game regression](../tests/battlefield_probes.py) also checks the score and fallback image.
+
+### Animated geometry storage
+
+The Siege run above changes which poses are in use. The original slot cache assigned animated meshes in order of first use and dropped the unused tail. The [current cache](../engine/renderer/vulkan/probe_skin.cpp) orders the same mesh and pose combinations consistently and reuses space in each retired frame slot. The [regression test](../tests/probe_ray_rendering.cpp) changes submission order, drops a pose and brings it back with different joint matrices. Ray hits must match independently posed CPU triangles.
+
+The following pairs use the same live lighting and motion detector. Only the animated geometry cache and its storage sizing changed. The command below records the number of renderer device allocations after warmup and the total live allocation size at the end of the run. This includes scene assets and rendering resources. The probe array estimate below covers a smaller set of buffers.
+
+```powershell
+foreach ($n in 64,256) {
+    foreach ($slots in 1,2) {
+        .\build\win\battlefield.exe --players $n --fps 60 --time 2 --warmup 48 --frames 120 --benchmark --live-probes --no-validation --frames-in-flight $slots |
+            Where-Object { $_.StartsWith('{"event":"run"') } | ConvertFrom-Json |
+            Select-Object players, frames_in_flight, loop_allocations, device_bytes
+        if ($LASTEXITCODE -ne 0) { throw "Benchmark exited with $LASTEXITCODE" }
+    }
+}
+```
+
+| Soldiers | Frame slots | Allocation calls before → after | Device MiB before → after |
+| ---: | ---: | ---: | ---: |
+| 64 | 1 | 8 → 0 | 64.04 → 63.12 |
+| 64 | 2 | 15 → 0 | 90.30 → 88.65 |
+| 256 | 1 | 32 → 0 | 74.99 → 66.71 |
+| 256 | 2 | 55 → 0 | 112.02 → 95.84 |
+
+All 1,920 rows of history data and the four PNGs at 4.5 seconds matched before and after. With two slots, the mean number of rebuilt mesh hierarchies per frame fell from 24.85 to 13.38 for 64 soldiers and from 50.33 to 36.38 for 256. The device can still need larger allocations for larger scenes or new mesh sizes. These counts are specific to this replay and GPU.
+
+### Siege frame times
+
+The two-slot Siege replay ran at 800×450 on an RTX 4070 SUPER with spatial antialiasing. Use the [animated geometry command](#animated-geometry-storage) with two slots. Omit `--live-probes` for the standard run. The old cache uses the same lighting and change detection as the current live run. Each crowd size ran the three configurations in all six orders, then repeated the series in reverse. Each row pools 1,440 measured frames per configuration, after 48 warmup frames per run. The snapshot checksum, visibility, detail, draw and triangle counts agreed across configurations. Each pair gives the median and 95th percentile in milliseconds. GPU timing covers the whole frame. CPU preparation uses the renderer's `prepare_ms` field.
+
+| Soldiers | GPU standard | GPU live, old cache | GPU live, current cache | CPU prep standard | CPU prep live, current cache |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 0.142 / 0.143 | 0.999 / 1.218 | 0.949 / 1.111 | 0.011 / 0.020 | 0.115 / 0.175 |
+| 256 | 0.173 / 0.174 | 1.344 / 1.434 | 1.303 / 1.412 | 0.015 / 0.024 | 0.295 / 0.427 |
+
+These timings include the cost of shading and updating 2,400 probes in the live runs. The 60 Hz setting determines the simulation times sampled from the replay. GPU frequency and presentation waits can vary between runs. With 256 soldiers live probes added 1.13 ms to the median GPU frame time. The animation cache reduced the 95th percentile for CPU preparation from 1.107 to 0.427 ms.
+
+One of the 24 current live runs, five of the 24 old-cache runs and none of the standard runs showed alternating short and long frame-slot waits. In the affected current run with 64 soldiers, alternating CPU wall times had medians of 1.04 and 25.61 ms. The long frames spent a median 25.24 ms waiting on the slot fence. Pairs of submissions still took a median 26.69 ms. The benchmark measures CPU calls and GPU timestamps. Measuring actual display intervals would require presentation timestamps.
+
+### Reflections and feedback
+
+The [feedback study](#probe-feedback-measurements) still compares first-hit lighting with feedback under identical camera and grid conditions. Both now attenuate reflected sky by the directional fraction of probe rays escaping to the environment. Rough surfaces can also receive a broad scene reflection. `probe-reflections.csv` separates sky and surfaces on the same opaque mask, using the path tracer's environment contribution minus its diffuse sky response for the reflected sky reference.
+
+The table uses mean absolute error in scene-linear RGB. Each row uses the same CPU reference for all columns. The two **old** columns use the original feedback-enabled captures. The new on and off columns both have sky visibility enabled. Runs use 240 measured updates, seed 156 and the six scene settings in the feedback section.
+
+| Scene | Old full | Full off | Full on | Bounce off | Bounce on | Old specular | Specular on |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sponza | 0.012214 | 0.002485 | 0.002248 | 0.000889 | 0.000559 | 0.011415 | 0.000513 |
+| Bistro exterior | 0.013776 | 0.006740 | 0.008653 | 0.003247 | 0.002751 | 0.006178 | 0.001131 |
+| Bistro interior | 0.012496 | 0.012053 | 0.012273 | 0.004315 | 0.004202 | 0.004075 | 0.003278 |
+| Helmet | 0.017071 | 0.016028 | 0.015972 | 0.001266 | 0.001145 | 0.008344 | 0.007556 |
+| Point room | 0.038912 | 0.083107 | 0.034217 | 0.062286 | 0.014345 | 0.021935 | 0.015383 |
+| Panel room | 0.042747 | 0.086040 | 0.038451 | 0.062655 | 0.012781 | 0.021596 | 0.015085 |
+
+Feedback reduces diffuse bounce error in all six scenes. It improves the full image in four. Bistro exterior still gets 28.4% worse with feedback and interior gets 1.8% worse. Errors in different lighting components can offset one another. In Sponza, mean total reflected luminance changed from 11.39× to 0.63× the reference. The new result still misses light, particularly from sharp scene reflections. The [scene reflections priority](RENDERER_ROADMAP.md#3-scene-reflections) remains open.
+
+### One-spacing sky test
+
+Run the [placement comparison](#reproduce-the-placement-comparison) with `--probe-states`. It saves `probe-reference-distant-sky.pfm`, a matching PNG and `probe-sky-distance.csv`. In the viewer choose **Sky**, then **Classified / Skip one spacing** or **Path traced / Skip one spacing**. **Reflections** also has a **Reflected sky only** comparison. The extra path-traced layer starts both sky visibility queries one grid spacing from each camera-visible receiver. A farther intersection on the same ray still blocks sky. The environment and BSDF sampling strategies retain their MIS weights. A copy of the random stream leaves the ordinary image and its paths unchanged. The sky control was closest to the probes in Sponza (0.001951 versus 0.002000) and Helmet (0.022882 versus 0.023046).
+
+At Bistro exterior, 384×216, 256 samples per pixel, 6 bounces and resolution 32, there were 82,937 common opaque pixels. Mean diffuse sky luminance measured 0.005560 in the ordinary reference, 0.010528 in the classified volume and 0.013383 when ignoring the first 6.09648 world units. The classified probes received 1.89× the ordinary reference. Removing nearby blockers in the tracer **overshot the probes by 27.1%**. RGB MAE against the probes improved from 0.00534 to 0.00482. In luminance 35,389 pixels moved closer and 37,946 moved farther away. In HDR mode the viewer checks the error against the saved linear images and counts which pixels got closer or farther away.
+
+Nearby blockers explain part of the excess. The correlation between the extra luminance from skipping nearby blockers and the excess in the probes was 0.751. As a diagnostic, multiplying each probe sky pixel by the ratio of ordinary to distance-limited traced luminance lowered RGB MAE to about 0.0017. The ratio is clamped to [0, 1] and set to 1 where the denominator is at most 1e-7. This calculation uses the reference itself and cannot predict how well a screen-space approximation would work. Since removing one spacing of blockers did not reproduce the probe lighting, screen-space ambient occlusion remains deferred.
+
+### Probe storage and tracing
+
+[Shared scratch buffers](../engine/renderer/README.md#accumulation-and-lifetime) cut the steady active array footprint with two slots from `17,632 × cells + 32` to `11,744 × cells + 32` bytes. For the 9,044-cell Sponza grid that is 152.08 → 101.29 MiB. This excludes acceleration structures, allocator padding, retained capacity, material tables and optional readback. History still has two volumes. Each slot retains its own placement buffer.
+
+The classified Sponza run had 6,200 valid, 565 relocated and 2,279 inactive cells. Ordinary updates now issue 432,960 primary rays instead of 578,816, a 25.2% reduction. `primary_rays` is derived from the dispatch policy and delayed placement counts. It excludes classification and shadow rays. The survey continues on all cells so disabled probes can recover. Explicit diagnostic captures still record all 578,816 primary rays. Use the steady rows in `live-timing.csv` for performance comparisons.
+
+### Camera focus comparison
+
+The [motion study](#reproduce-the-motion-study) defaults to `--probe-focus surface`. It traces one center ray at the initial pose and projects the focus that far along the current view direction throughout the route. A fixed depth avoids jumping between nearby railings and distant walls. If that ray misses it uses the camera control, which centers each out-of-bounds coordinate on the subject. To repeat the comparison, run the same commands in a new output directory with `--probe-focus camera` added to the tracer arguments. Applications can select their own focus with `ProbeGrid::around`.
+
+Each measurement uses full-image scene-linear RGB mean absolute error against the **same** saved 256 or 512 sample per pixel reference for that pose. The camera and projected runs had identical uniform renders, matching poses, optics, seed, spacing and cell counts. Both focus modes ran for 192 updates. The initial paired comparison used 16 samples per pixel for preview images (4 for FlightHelmet) and the saved high-sample references for scoring. Replaying projected focus with the full reference counts reproduced all 22 CPU images and all 378 GPU route images byte for byte. The 278 large-edit images and 139 settled targets also matched the original HDR captures. Some replays overlapped other tasks, so use these for image comparisons only.
+
+| Zoom at update 96 | Uniform | Camera focus | Projected focus | Finest level, camera → projected |
+| --- | ---: | ---: | ---: | ---: |
+| Sponza | 0.0027878 | 0.0036301 | 0.0029457 | 0.0% → 2.0% |
+| Bistro exterior | 0.0107231 | 0.0155995 | 0.0088356 | 4.0% → 62.2% |
+| Bistro interior | 0.0083368 | 0.0085985 | 0.0071601 | 0.0% → 4.1% |
+| FlightHelmet | 0.0041354 | 0.0044121 | 0.0044172 | 0.0% → 0.9% |
+| Point room | 0.0445423 | 0.0460164 | 0.0453927 | 0.0% → 0.2% |
+| Panel room | 0.0417499 | 0.0452918 | 0.0428895 | 0.0% → 0.2% |
+
+The last column estimates the share of the frame dominated by the finest level using a green channel above 0.506 in the linear level map. Across the start, zoom and cut in six scenes, projecting the focus improved **13 of 18** views relative to camera focus. It beat uniform in 4 of 18. The camera control beat uniform in none with the current reflection model. Projection helped both Bistro views most. It still covered very little of the rooms at the smallest spacing. Uniform remains useful for a bounded scene.
+
 ## Diffuse probe measurements
 
 [DDGI step 1](../engine/renderer/README.md#diffuse-probe-lighting) uses the existing CPU path tracer to fill a static volume. Vulkan evaluates the eight-corner lookup in the scene pass. The comparison and the ordinary game path both work without hardware ray tracing. [GPU probe tracing](#probe-ray-measurements) is available separately. For GPU lighting and temporal blending, use the [live comparison](#live-probe-measurements).
@@ -171,7 +304,7 @@ Start-Process "$study/review.html"
 
 `probe-comparison.csv` reports mean absolute error (MAE), root mean square error (RMSE), maximum absolute error and mean luminance on common opaque pixels. Values are scene-linear. Each metric has separate `_off` and `_on` rows. `probe-coverage.csv` measures the same mask. The original `comparison.csv` remains the Stage 6 baseline.
 
-- `vulkan`, `probe-on-beauty` and `reference` are the three full images. `probe-{off,on,reference}-{primary,sky,bounce,emitters,specular}` split the first visible surface. `primary` includes visible glow and direct highlights. `diffuse` is sky plus bounce plus emitter light. `probe-error-{off,on}` measures absolute diffuse error. The primary and specular outputs should be identical across the two Vulkan modes.
+- `vulkan`, `probe-on-beauty` and `reference` are the three full images. `probe-{off,on,reference}-{primary,sky,bounce,emitters,specular}` split the first visible surface. `primary` includes visible glow and direct highlights. `diffuse` is sky plus bounce plus emitter light. `probe-error-{off,on}` measures absolute diffuse error. Primary lighting must match across modes. Specular now includes [blocked sky and rough surface lighting](#reflections-and-feedback).
 - `probe-{toon,zine}-{off,on}.png` are display captures at drawable resolution. `probe-coverage` encodes coverage, visible neighbors and weight. `run.txt` includes camera, grid origin, spacing, dimensions, bytes, primary rays per pass and CPU fill time. The tracer never samples the test volume to generate its reference.
 - `tests/probe_volume_test.cpp` checks energy against independent integration over a square. The emissive result was 0.32559 versus 0.32645 from quadrature. A rough conductor illuminated from the probe position gave 0.27155 versus 0.26806. The thin-wall test returned 1.94 on the lit side and zero behind the wall. [Pixel parity](../tests/probe_rendering.cpp) covers blocked, exterior and interpolated samples. [Tool tests](../tests/path_tool.py) also check colored light transfer and the review outputs.
 
@@ -195,7 +328,7 @@ Windows Release, Visual Studio 2022, Ryzen 7 3700X and RTX 4070 SUPER, driver 59
 Use the diffuse columns to assess the lookup. The full-image comparison includes other errors that can cancel or reinforce the diffuse discrepancy. Direct and reflected specular stayed bit-identical between the Vulkan captures in these runs.
 
 - **Room lighting.** The point room has zero sky and no emissive mesh. Mean bounce luminance rose from zero to 0.15751. The reference was 0.15394. In the panel room, direct diffuse illumination from the panel reached 0.08253 versus a reference of 0.08737, and bounced light reached 0.06895 versus 0.06754. The sharp peak near the panel still gives a large RMSE. A finite grid cannot reconstruct the exact panel shape or its specular reflection. The metal sphere also shows why scene reflections are a separate priority. The point lamp still shines through direct blockers in Vulkan.
-- **Imported scenes.** Sponza's mean diffuse sky term fell from 0.04617 to 0.00191, near the reference of 0.00165. Its real-time reflected specular term remains 0.01178 versus 0.00103. In Bistro the diffuse sky term is still too high at 0.01034 versus 0.00556. The interior also shows excess bounce light around bright fixtures.
+- **Imported scenes.** Sponza's mean diffuse sky term fell from 0.04617 to 0.00191, near the reference of 0.00165. Its original real-time reflected specular term was 0.01178 versus 0.00103. In Bistro the diffuse sky term is still too high at 0.01034 versus 0.00556. The interior also shows excess bounce light around bright fixtures.
 - **Grid spacing.** Flight Helmet is sensitive to spacing. At 14×24×14 centers, diffuse MAE fell from 0.003214 to 0.003152. Taking 16 passes at the same spacing reached 0.002888. One pass at 18×32×18 reached 0.002858, while 26×48×26 needed 89.12 MiB for 0.002676. These are scene-dependent results. The 32-center run still slightly increases full-image MAE.
 - **Sampling and placement.** One pass of 64 rays can produce bright or dark spots, especially next to small, intense sources. A probe surrounded by solid geometry can supply an incorrect estimate even when the receiver is inside the grid. The current fit adds exterior centers. The [live update](#live-probe-measurements) adds temporal accumulation. The [probe state comparison](#probe-state-measurements) isolates placement. The [motion study](#probe-motion-measurements) checks recovery and scrolling.
 
@@ -372,7 +505,7 @@ The 96 reference and baseline PFM files checked against [step 1](#diffuse-probe-
 
 ### GPU update costs
 
-GPU timestamps in ms over 240 warmed updates per scene. Trace, light and blend show individual medians. Total is computed per submission before taking percentiles, excluding scene shading. There were no hierarchy rebuilds, material writes, descriptor updates, asset transfers or diagnostic readbacks in the timed updates. MiB covers the two slots of hit, direction and radiance buffers plus both probe volumes. It excludes acceleration structures, materials, allocator overhead and optional readbacks.
+GPU timestamps in ms over 240 warmed updates per scene. Trace, light and blend show individual medians. Total is computed per submission before taking percentiles, excluding scene shading. There were no hierarchy rebuilds, material writes, descriptor updates, asset transfers or diagnostic readbacks in the timed updates. The original MiB column covers two slots of hit, direction and radiance buffers plus both probe volumes. Current runs [share those buffers](#probe-storage-and-tracing). It excludes acceleration structures, materials, allocator overhead and optional readbacks.
 
 | Scene | Grid | Rays/update | MiB | Trace | Light | Blend | Total median | p95 | Max |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -449,7 +582,7 @@ Windows Release, RTX 4070 SUPER, driver 596.49, two frame slots. Same 512-sample
 
 Bounce error fell on all six scenes. Total diffuse error fell on five. The full image improved by 55.3% in the point room and 52.6% in the panel room. It got worse by 0.34% on Flight Helmet, 5.55% in Sponza, 29.69% in Bistro and 1.91% in Bistro interior. The unchanged direct, sky, emission and reflection terms can already be too bright where feedback adds light.
 
-- In Sponza, 92.9% of the added RGB energy in the full image landed in channels that had already reached or exceeded their reference value. Mean reflected specular luminance was 0.01178 against 0.00103 traced. Subtracting each image's specular residual for analysis changed the full error comparison to 0.002111 → 0.002014. The renderer still uses environment reflections.
+- In Sponza, 92.9% of the added RGB energy in the full image landed in channels that had already reached or exceeded their reference value. Mean reflected specular luminance was 0.01178 against 0.00103 traced. Subtracting each image's specular residual for analysis changed the full error comparison to 0.002111 → 0.002014. The [current comparison](#reflections-and-feedback) measures sky visibility and the remaining shortfall in reflected scene light.
 - In Bistro, the camera's sky contribution was 0.01044 against 0.00556 traced. Mean bounce rose from 0.00722 to 0.01111 against 0.00943 traced. More than 82% of the additional energy went to channels already at or above the reference value. The 31×11×32 grid spaces probes 6.096 world units apart.
 - Grid check. Repeat Bistro with `--probe-resolution 64` instead of 32. The denser 61×19×64 grid reduced spacing to 2.963 world units. With feedback, diffuse MAE dropped from 0.007044 to 0.005659, still above 0.004767 without feedback on that grid. Mean bounce moved closer to the traced value at 0.00994. Memory for probe buffers rose from 182.5 to 1,240.5 MiB and median update time rose from 1.548 to 6.985 ms. Greater density helps in this scene but leaves substantial excess sky light.
 
@@ -493,7 +626,7 @@ To repeat the extended measurements, use `--probe-frames 997` for each room. The
 
 ## Probe state measurements
 
-[DDGI step 5](../engine/renderer/README.md#probe-states) checks each nominal center against geometry before tracing. **Regular grid** reproduces step 4 with feedback. **Classified** moves trapped probes out of solids, nudges surface contacts into free space and disables cells with no safe placement. Both runs trace 64 lighting rays per cell with the same seed, rotations, camera and history weight. Classification adds a fixed 14-ray survey at each center. A proposed move gets a reverse sweep and a second survey.
+[DDGI step 5](../engine/renderer/README.md#probe-states) checks each nominal center against geometry before tracing. **Regular grid** reproduces step 4 with feedback. **Classified** moves trapped probes out of solids, nudges surface contacts into free space and disables cells with no safe placement. Both runs use the same seed, ray rotations, camera and history weight. Each active cell traces 64 lighting rays. The original runs reported below traced all cells, including inactive ones. Classification adds a fixed 14-ray survey at each center. A proposed move gets a reverse sweep and a second survey.
 
 ### Reproduce the placement comparison
 
@@ -617,7 +750,7 @@ if ($LASTEXITCODE -ne 0) { throw "Review generation failed" }
 Start-Process "$study/review.html"
 ```
 
-`--probe-motion` takes 8 to 4,096 updates per mode and a grid resolution from 4 to 64, subject to device limits. It uses 64 lighting rays per cell and per update, in addition to placement and visibility queries. It runs separately from `--probe-rays`, `--live-probes`, `--probe-feedback`, `--probe-states` and `--probes`. These Windows Release measurements used an AMD Ryzen 7 3700X and a GeForce RTX 4070 SUPER with NVIDIA driver 596.49. All comparisons use view 1, seed 156, two frame slots and clustered shading. Both spatial and temporal camera AA are disabled. The renderer downsamples an enlarged drawable at the same subpixel positions as the CPU camera rays. The timed runs have Vulkan validation disabled.
+`--probe-motion` takes 8 to 4,096 updates per mode and a grid resolution from 4 to 64, subject to device limits. It uses 64 lighting rays per active cell and per update, in addition to placement and visibility queries. It runs separately from `--probe-rays`, `--live-probes`, `--probe-feedback`, `--probe-states` and `--probes`. These Windows Release measurements used an AMD Ryzen 7 3700X and a GeForce RTX 4070 SUPER with NVIDIA driver 596.49. All comparisons use view 1, seed 156, two frame slots and clustered shading. Both spatial and temporal camera AA are disabled. The renderer downsamples an enlarged drawable at the same subpixel positions as the CPU camera rays. The timed runs have Vulkan validation disabled.
 
 ### Lighting response
 
@@ -642,9 +775,9 @@ The adaptive filter reached the target sooner in all four edits. The first three
 
 ### Scrolling and zoom
 
-Both modes follow the same path. The uniform grid fits the scene. Both runs warm up for 160 updates before the first image at this frame count. The scrolling grid uses four cubic levels. The number of centers per side is `max(4, round(cbrt(uniform_count / 4.5)))`. The initial finest level spans about 30% of the longest scene axis. For cameras outside the subject, the focus uses the midpoint on each out-of-bounds axis. This keeps the coverage centered on the model during inspection.
+Both modes follow the same path. The uniform grid fits the scene. Both runs warm up for 160 updates before the first image at this frame count. The scrolling grid uses four cubic levels. The number of centers per side is `max(4, round(cbrt(uniform_count / 4.5)))`. The initial finest level spans about 30% of the longest scene axis. The original camera-centered runs used the midpoint on each out-of-bounds axis. Pass `--probe-focus camera` for this control. The current default is `--probe-focus surface`.
 
-At update 64 the focal length increases by 55% and a fifth, finer level halves the minimum spacing. The other four spacings stay in place. The blend follows the unsnapped focus and eases interpolation off a departing column at each scroll. The camera cuts at update 128. The study calls `reset_history` for screen history while the overlapping world cells remain available. It zooms out at 160. The study counts overlapping world cells before testing placements or scene changes. Every cell still traces 64 rays. CPU references at updates 0, 96 and 128 measure full-image RGB error, including direct and specular differences.
+At update 64 the focal length increases by 55% and a fifth, finer level halves the minimum spacing. The other four spacings stay in place. The blend follows the unsnapped focus and eases interpolation off a departing column at each scroll. The camera cuts at update 128. The study calls `reset_history` for screen history while the overlapping world cells remain available. It zooms out at 160. The study counts overlapping world cells before testing placements or scene changes. These original runs traced 64 rays per cell. Current runs [skip inactive cells](#probe-storage-and-tracing). CPU references at updates 0, 96 and 128 measure full-image RGB error, including direct and specular differences.
 
 The level map shows each pixel's blend. From fine to coarse the colors are mint, blue, amber, pink and purple. A zoom inserts a new mint level. The same spacing then has a different color because its index has changed. Use the spacing values in the legend to follow a level across zoom.
 
@@ -686,7 +819,7 @@ A separate timing sequence collects delayed timestamps and placement counts by s
 
 - **Update** adds classification, ray traversal, hit lighting and blending. **Frame** also includes hierarchy builds, rendering, uploads and GPU waits. The largest frame and the largest update can occur at different times.
 - **CPU prep** uses `frame.instances_ms`. It includes motion, instances, probe preparation and delayed query collection. `cpu_ms` in `timing.csv` measures the full polling and submission call, including blocking waits. Neither is a GPU duration.
-- **Active bytes** count both 2,912-byte volumes and each slot's hits, directions, radiance and placements. With two slots the total is `17,632 × cells + 32` bytes. Reserved space and storage retained after a zoom can exceed these counts. `allocated_bytes` tracks all renderer device allocations, including scene resources. `tracking_bytes` counts the CPU storage for one scene snapshot. These figures exclude the review images and offline CPU path tracer.
+- **Active bytes** in the original runs below included both 2,912-byte volumes and each slot's hits, directions, radiance and placements. The [shared streams](#probe-storage-and-tracing) now reduce the two-slot total from `17,632 × cells + 32` to `11,744 × cells + 32` bytes. Reserved space and storage retained after a zoom can exceed these counts. `allocated_bytes` tracks all renderer device allocations, including scene resources. `tracking_bytes` counts the CPU storage for one scene snapshot. These figures exclude the review images and offline CPU path tracer.
 
 The two values for each duration give the median / p95 in milliseconds. Active probe memory is the peak in MiB. Frame peak is the largest observed GPU frame in milliseconds.
 

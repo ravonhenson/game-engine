@@ -30,8 +30,9 @@ std::shared_ptr<const ProbeVolume> fixture(bool blocked) {
             p.distance[j]     = {range, range * range};
         }
         for (unsigned j = 0; j < p.light.size(); ++j) {
-            const auto d = ProbeVolume::direction(j, Probe::light_side);
-            p.light[j]   = {{.1f, 0, 0}, (white + d) * (.03f * (i + 1)), {0, 0, .25f}};
+            const auto d             = ProbeVolume::direction(j, Probe::light_side);
+            p.light[j]               = {{.1f, 0, 0}, (white + d) * (.03f * (i + 1)), {0, 0, .25f}};
+            p.light[j].sky_occlusion = .5f + .5f * d.x;
             // Poison inactive neighbors to catch any filtering of stale light.
             if (p.placement.state == ProbeState::inactive) p.light[j].sky = white * 10;
         }
@@ -43,9 +44,10 @@ int parity() {
     Engine app;
     CHECK(app.open(168, 112, "Probe sampling"));
     Scene scene;
-    auto& receiver     = add(scene, -2, 8);
-    receiver.object_id = ObjectId::create();
-    const auto draws   = app.upload_scene(scene);
+    auto& receiver              = add(scene, -2, 8);
+    receiver.object_id          = ObjectId::create();
+    receiver.material.roughness = .06f;
+    const auto draws            = app.upload_scene(scene);
     CHECK(draws.size() == 1);
     Camera camera{};
     Lighting l     = dark();
@@ -116,6 +118,44 @@ int parity() {
     CHECK(capture(LightingView::probe_coverage));
     CHECK(rgb(color, middle) == Vec3{1, 0, 0} && rgb(color, 0) == Vec3{});
     CHECK(app.stats().uploads.probe_volumes == 2);
+    // Check every pixel of a mirror and a rough receiver against the
+    // directional visibility in the volume. Include uncovered pixels and
+    // covered receivers with every probe blocked.
+    auto metal                 = draws;
+    metal[0].material.metallic = 1;
+    l.lighting_view            = LightingView::reflected_sky;
+    for (const float rough : {.06f, 1.f}) {
+        metal[0].material.roughness = rough;
+        l.probes.reset();
+        HdrImage open;
+        CHECK(app.render(camera, metal, {}, l, nullptr, {}, &open));
+        CHECK(rgb(open, middle).x > 0);
+        l.probes = first;
+        CHECK(app.render(camera, metal, {}, l, nullptr, {}, &color));
+        for (unsigned y = 0; y < color.height; ++y)
+            for (unsigned x = 0; x < color.width; ++x) {
+                const auto d =
+                    camera_direction(camera, color.width, color.height, x + .5f, y + .5f);
+                const Vec3 n{0, 0, 1}, reflected{d.x, d.y, -d.z};
+                const auto lobe   = reflected * (1 - rough * rough) + n * (rough * rough);
+                const auto sample = first->lookup(d * (-2 / d.z), lobe, n);
+                const auto i      = y * color.width + x;
+                CHECK(
+                    close(rgb(color, i), rgb(open, i) * (1 - sample.light.sky_occlusion), .0015f));
+            }
+        const auto reflectedSky = rgb(color, middle);
+        HdrImage total;
+        l.lighting_view = LightingView::reflected_specular;
+        CHECK(app.render(camera, metal, {}, l, nullptr, {}, &total));
+        if (rough < .1f)
+            CHECK(total.rgba == color.rgba);
+        else
+            CHECK(rgb(total, middle).z > reflectedSky.z + .02f);
+        l.lighting_view = LightingView::reflected_sky;
+        l.probes        = fixture(true);
+        CHECK(app.render(camera, metal, {}, l, nullptr, {}, &color));
+        CHECK(rgb(color, middle) == Vec3{} && rgb(color, 0) == rgb(open, 0));
+    }
     l.environment = 0;
     l.probes.reset();
     CHECK(capture(LightingView::beauty) && color.rgba == baseline && !inGraph(app));

@@ -16,6 +16,8 @@ Frame::Frame(const Camera& c, const Lighting& l, const Settings& options)
     require(settings.width && settings.height && settings.width <= 8192 &&
                 settings.height <= 8192 && settings.bounces <= 64,
             "Expected dimensions in [1,8192] and at most 64 indirect bounces");
+    require(std::isfinite(settings.sky_visibility_start) && settings.sky_visibility_start >= 0,
+            "Expected a finite nonnegative sky visibility distance");
     require(!settings.pixel_grid ||
                 (std::has_single_bit(settings.pixel_grid) && settings.pixel_grid <= 8),
             "Expected a 1, 2, 4 or 8 sample grid");
@@ -155,16 +157,28 @@ struct Path {
         if (diffuse) *diffuse += f.diffuseFraction() * result;
         return result;
     }
-    Vec3 sky(const Bsdf& bsdf, Vec3* hidden, Vec3* diffuse) const {
+    // The optional sky diagnostic uses the same two MIS directions and weights.
+    // Test the entire remaining ray, including any blocker behind the skipped
+    // interval. Alpha tests use a copy so the beauty path consumes no extra RNG.
+    bool distantSky(Vec3 origin, Vec3 wi) const {
+        auto copy = rng;
+        Hit hit;
+        ++counts.shadows;
+        return !world.intersect({origin, wi, frame.settings.sky_visibility_start}, infinity, copy,
+                                hit, Query::visibility);
+    }
+    Vec3 sky(const Bsdf& bsdf, Vec3* hidden, Vec3* diffuse, Vec3* distant) const {
         if (frame.sky == 0) return {};
         float pdf{};
         const auto wi = world.environment.choose(rng, pdf);
         const auto f  = bsdf.evaluate(wi);
         if (f.pdf <= 0 || pdf <= 0) return {};
+        const bool clear    = distant && distantSky(bsdf.s.origin(), wi);
         const bool occluded = blocked(bsdf.s.origin(), wi, infinity, Query::visibility);
         if (occluded && !hidden) return {};
         const auto value =
             f.weighted * world.environment.sky.sample(wi) * (frame.sky * power(pdf, f.pdf) / pdf);
+        if (clear) *distant += f.diffuseFraction() * value;
         if (!occluded) {
             if (diffuse) *diffuse += f.diffuseFraction() * value;
             return value;
@@ -278,6 +292,13 @@ Sample integrate(const World& world, const Frame& frame, const Ray& camera, floa
     for (uint32_t depth = 0;; ++depth) {
         // A probe starts at the receiver, one segment farther along the path.
         const uint32_t scattering = depth + uint32_t(probe != nullptr);
+        if (depth == 1 && !probe && frame.settings.sky_visibility_start > 0 && frame.sky > 0 &&
+            path.distantSky(ray.origin, ray.direction)) {
+            const float weight = power(pdf, world.environment.pdf(ray.direction));
+            const auto value =
+                throughput * world.environment.sky.sample(ray.direction) * (weight * frame.sky);
+            sample.distantSky += fraction * value;
+        }
         Hit hit;
         ++counts.rays;
         if (!world.intersect(ray, depth ? infinity : farT, rng, hit, Query::closest, nullptr,
@@ -337,7 +358,10 @@ Sample integrate(const World& world, const Frame& frame, const Ray& camera, floa
         (depth ? sample.indirect : sample.direct) += throughput * (delta + mesh);
         (depth ? sample.indirect : sample.environment) +=
             throughput * path.sky(bsdf, depth ? nullptr : &sample.blockedSky,
-                                  depth ? nullptr : &sample.diffuseSky);
+                                  depth ? nullptr : &sample.diffuseSky,
+                                  !depth && !probe && frame.settings.sky_visibility_start > 0
+                                      ? &sample.distantSky
+                                      : nullptr);
         if (scattering < frame.settings.bounces && !frame.locals.empty()) {
             const auto connected =
                 throughput * path.connect(s.point, s.origin(), &hit, evaluate,

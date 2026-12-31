@@ -18,11 +18,11 @@ def run(*args, failure=None):
         assert result.returncode == 0, result
         assert "player: " not in result.stderr and "[vulkan error]" not in result.stderr, result
         assert "VUID-" not in result.stderr and "SYNC-HAZARD" not in result.stderr, result
-    return result.stdout
+    return result
 
 
-def preview(output, *args, mode="--preview"):
-    run(*args, mode, output)
+def preview(output, *args, mode="--preview", baseline=None):
+    report = run(*args, mode, output)
     # Compare identical encoder paths without timestamps or ancillary metadata.
     png = output.read_bytes()
     assert png.startswith(b"\x89PNG\r\n\x1a\n")
@@ -34,7 +34,11 @@ def preview(output, *args, mode="--preview"):
             blocks.append(png[offset + 8:offset + 8 + size])
         offset += size + 12
     assert sum(map(len, blocks)) > 10000, "Unexpectedly empty capture"
-    return zlib.decompress(b"".join(blocks))
+    pixels = zlib.decompress(b"".join(blocks))
+    if baseline is not None:
+        fallback = "Ray queries unavailable" in report.stderr
+        assert (pixels == baseline) == fallback, "Probe preview did not match reported support"
+    return pixels
 
 
 def test(folder, export, player, tool, editor=None, viewer=None):
@@ -59,8 +63,11 @@ def test(folder, export, player, tool, editor=None, viewer=None):
         "end\n", 'entity 4 "Override"\n[Transform]\n[Mesh]\n'
         'Model = "armory.gltf"\nTexture = "ashlar.png"\nend\n'))
     source = preview(folder / "source.png", player, project)
+    indirect = preview(folder / "indirect.png", player, project, "--live-probes", baseline=source)
     if editor:
         assert preview(folder / "editor.png", editor, project, mode="--play-preview") == source
+        assert preview(folder / "lit_editor.png", editor, project, "--live-probes",
+                       mode="--play-preview") == indirect
     raw = folder / "Raw"
     run(export, project, raw)
     assert (raw / "scenes/main.scene").read_bytes() == original
@@ -77,9 +84,9 @@ def test(folder, export, player, tool, editor=None, viewer=None):
     if viewer:
         a = src / "armory.gltf"
         b = output / "assets/cooked/1.emodel"
-        report = run(viewer, a, "--compare", b, "--focus", "5", "--preview", folder / "focus.png")
+        report = run(viewer, a, "--compare", b, "--focus", "5", "--preview", folder / "focus.png").stdout
         assert "75 draws, 8622 triangles" in report and "66 meshes and 6 images in 1 transfer" in report
-        report = run(viewer, b, "--node", "6", "--preview", folder / "helmet.png")
+        report = run(viewer, b, "--node", "6", "--preview", folder / "helmet.png").stdout
         assert "8 draws" in report, report
     # Check arbitrary coverage against a fixed-color override independently
     # of both built-in shading and the clustered light-list helper.
@@ -117,12 +124,13 @@ void main() {
     project.rename(folder / "Hidden")
     relocated = folder / "Moved Player"
     output.rename(relocated)
-    summary = run(tool, "inspect", relocated / "assets/cooked/1.emodel")
+    summary = run(tool, "inspect", relocated / "assets/cooked/1.emodel").stdout
     assert "15 nodes, 33 unique primitives, 75 draws" in summary, summary
     assert "BC1" in summary and "BC5" in summary and "3 unique" in summary
     assert preview(folder / "exact.png", exact / player.name) == source
     preview(folder / "compressed.png", relocated / player.name)
     assert preview(folder / "plain.png", raw / player.name) == source
+    assert preview(folder / "lit_package.png", raw / player.name, "--live-probes") == indirect
     expected = preview(folder / "reference.png", reference / player.name)
     assert expected != source and preview(folder / "custom.png", custom / player.name) == expected
 

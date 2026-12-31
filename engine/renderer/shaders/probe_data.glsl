@@ -3,7 +3,7 @@
 struct ProbeLight {
     vec4 sky;
     vec4 bounce;
-    vec4 emitters;
+    vec4 emitters; // w stores directional sky occlusion, independent of emission.
 };
 // Mirrors ProbePlacement in engine/probe_volume.h. Offsets use cell units.
 const uint PROBE_VALID=0u, PROBE_RELOCATED=1u, PROBE_INACTIVE=2u;

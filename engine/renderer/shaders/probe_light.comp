@@ -109,7 +109,7 @@ Surface surfaceAt(RayHit hit,RayObject obj,vec3 outgoing,out vec3 glow) {
         }
     }
     if (dot(n,hit.normal)<0.) n=-n;
-    if (dot(n,outgoing)<=0.) n=hit.normal;
+    if ((obj.ids.w&64u)!=0u || dot(n,outgoing)<=0.) n=hit.normal;
 
     // Reconstruct from the actual triangle. Match the CPU tracer's bound on
     // interpolation and transform error even on large, sheared placements.
@@ -232,10 +232,12 @@ void main() {
     if (probe>=params.counts.x*params.counts.y*params.counts.z) return;
     probe+=levelBase();
     uint lane=gl_LocalInvocationIndex, i=probe*64u+lane;
+    ProbePlacement placement=placementOf(probe);
+    if (skipProbe(placement)) return;
     RayHit hit=hits[i];
     vec3 dir=rayDirection(i);
     Observation obs=Observation(vec3(0),hit.distance,vec3(0),0.);
-    if (placementOf(probe).state==PROBE_INACTIVE) {
+    if (placement.state==PROBE_INACTIVE) {
         params.observations.rays[i]=obs;
         return;
     }

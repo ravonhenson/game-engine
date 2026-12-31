@@ -203,6 +203,25 @@ int animated(Engine& app) {
     light.geometry       = GeometryMode::reference;
     CHECK(frame() && compare() && app.stats().probe_rays.built_top &&
           !app.stats().probe_rays.built_meshes);
+    // Reordering instances does not change the set of deformations. The
+    // cached geometry must still agree with freshly posed CPU triangles.
+    std::swap(people[0], people[2]);
+    for (int slot = 0; slot < 2; ++slot)
+        CHECK(frame() && compare() && !app.stats().probe_rays.built_meshes &&
+              !app.stats().probe_rays.skinned_vertices);
+    std::swap(people[0], people[2]);
+
+    // One pose temporarily disappears. Reintroduce it with different joint
+    // matrices and ensure a retired slot reuses storage, never stale vertices.
+    const auto allocations = app.stats().device_memory.count;
+    people[2].pose         = 0;
+    for (int slot = 0; slot < 2; ++slot)
+        CHECK(frame() && compare() && app.stats().probe_rays.posed_meshes == 1);
+    people[2].pose = 1;
+    matrices[6][14] += .25f;
+    for (int slot = 0; slot < 2; ++slot)
+        CHECK(frame() && compare() && app.stats().probe_rays.built_meshes == 1 &&
+              app.stats().device_memory.count == allocations);
     matrices[7][14] = std::numeric_limits<float>::quiet_NaN();
     const auto last = app.stats().submitted;
     CHECK(!frame() && app.stats().submitted == last);

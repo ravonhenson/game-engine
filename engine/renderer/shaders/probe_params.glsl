@@ -51,13 +51,18 @@ layout(push_constant) uniform Parameters {
     float historyWeight;
     uint analyticSky;
     Placements placements;
-    uint flags; // bit 0 placement, bit 1 counters, bit 2 absolute lattice indices
+    uint flags; // bit 0 placement, bit 1 counters, bit 2 absolute cells, bit 3 diagnostic rays
     uint level;
 } params;
 
 ProbePlacement placementOf(uint probe) {
     if((params.flags&1u)!=0u) return params.placements.entries[probe];
     return ProbePlacement(vec3(0),PROBE_VALID);
+}
+// Classification is always repeated so a previously inactive cell can recover.
+// A full diagnostic capture preserves all 64 ray records at their usual indices.
+bool skipProbe(ProbePlacement placement) {
+    return placement.state==PROBE_INACTIVE && (params.flags&8u)==0u;
 }
 uint levelBase() { return params.level*params.counts.x*params.counts.y*params.counts.z; }
 uvec3 probeCell(uint probe) {

@@ -79,6 +79,10 @@ def live_metrics(directory: Path, page: Path, passes: int, probes: int, control=
             raise ValueError(f"Invalid live update {i} in {directory}")
         if placements and any(int(row[k]) != count for k, count in placements["counts"].items()):
             raise ValueError(f"Probe state counters changed on update {i} in {directory}")
+        if "primary_rays" in row:
+            active = probes if phase == "capture" else probes - int(row["inactive"])
+            if int(row["primary_rays"]) != 64*active:
+                raise ValueError(f"Incorrect active ray count in {directory}")
         if phase != "steady":
             continue
         if int(row["upload_bytes"]) or float(row["build_ms"]):
@@ -108,7 +112,10 @@ def live_metrics(directory: Path, page: Path, passes: int, probes: int, control=
     slots = int(memory["slots"])
     if slots not in (1, 2):
         raise ValueError("Unexpected number of frame slots")
-    storage = slots*sum(int(memory[k]) for k in ("hit_bytes", "direction_bytes", "radiance_bytes"))
+    copies = int(memory.get("ray_copies", slots))
+    if "ray_copies" in memory and copies != 1:
+        raise ValueError("Unexpected ray buffer copy count")
+    storage = copies*sum(int(memory[k]) for k in ("hit_bytes", "direction_bytes", "radiance_bytes"))
     storage += 2*int(memory["volume_bytes"]) + slots*placement_bytes
     replay = read_csv(directory / "live-replay.csv")
     layers = ("hit_sky", "ray_sky", "ray_reflected", "ray_emission",
@@ -150,6 +157,7 @@ def live_metrics(directory: Path, page: Path, passes: int, probes: int, control=
 
 
     return {"timing": stats, "updates": times["update_ms"], "bytes": storage, "probes": probes,
+            "shared": "ray_copies" in memory, "primary": int(rows[26].get("primary_rays", probes*64)),
             "placements": placements, "placementBytes": slots*placement_bytes,
             "disagreements": sum(int(x["above"]) for x in replay if x["field"] == "hit_sky"),
             "filterMax": max(float(x["max_scaled"]) for x in replay if x["field"].startswith("filter_")),
@@ -159,12 +167,14 @@ def live_metrics(directory: Path, page: Path, passes: int, probes: int, control=
             "command": link("../run.txt" if control else "run.txt")}
 
 
-def feedback_metrics(directory, output, passes, probes, metrics, details):
+def feedback_metrics(directory, output, passes, probes, metrics, details, reflections):
     control = live_metrics(directory / "control", output, passes, probes, control=True)
     states = details["placements"] is not None
     if control["bytes"] + details["placementBytes"] != details["bytes"]:
         raise ValueError(f"Different feedback storage in {directory}")
-    fixed = ("primary", "specular") if states else ("primary", "sky", "emitters", "specular")
+    fixed = ("primary",) if states else ("primary", "sky", "emitters")
+    if not reflections:
+        fixed += ("specular",)
     for term in fixed:
         if metrics[term + "_control"] != metrics[term + "_on"]:
             raise ValueError(f"Feedback changed {term} in {directory}")
@@ -192,6 +202,68 @@ def feedback_metrics(directory, output, passes, probes, metrics, details):
                         raise ValueError(f"Feedback replay disagrees with {metric} in {directory}")
     details.update(control=control, convergence=rows,
                    convergenceFile=quote(Path(os.path.relpath(path, output.parent)).as_posix()))
+
+
+def sky_metrics(directory, metrics, count, spacing, image):
+    """Compare the additional reference layers on the same opaque mask."""
+    def check(rows):
+        if any(row["opaque_pixels"] != count or min(row.values()) < 0 for row in rows):
+            raise ValueError(f"Invalid diagnostic mask or measurement in {directory}")
+
+    distance = split = None
+    source = directory / "probe-sky-distance.csv"
+    if source.exists():
+        normal, distant = (values(r) for r in read_csv(source))
+        check((normal, distant))
+        sky = metrics["sky_on"]
+        if (normal["start"] != 0 or not math.isclose(distant["start"], spacing, rel_tol=1e-5)
+                or any(not math.isclose(normal[k], sky[k], rel_tol=1e-6)
+                       for k in ("reference_luminance", "mae_rgb", "rmse_rgb"))
+                or any(not math.isclose(r["probe_luminance"], sky["vulkan_luminance"], rel_tol=1e-6)
+                       for r in (normal, distant))):
+            raise ValueError(f"Unpaired sky measurements in {directory}")
+        distance = distant
+        image("sky_distant", "probe-reference-distant-sky")
+    source = directory / "probe-reflections.csv"
+    if source.exists():
+        rows = read_csv(source)
+        if [r["layer"] for r in rows] != ["sky", "surfaces"]:
+            raise ValueError(f"Missing reflection term in {directory}")
+        split = {r["layer"]: values(r) for r in rows}
+        check(split.values())
+        for field in ("reference_luminance", "vulkan_luminance"):
+            if not math.isclose(sum(r[field] for r in split.values()), metrics["specular_on"][field],
+                                rel_tol=1e-5, abs_tol=1e-7):
+                raise ValueError(f"Reflections do not sum to the measured total in {directory}")
+        image("reflected_sky", "probe-on-reflected-sky")
+    return distance, split
+
+
+def sky_pixels(directory, size, count, metrics, distant):
+    """Compare paired HDR pixels so a change of mean cannot hide spatial disagreement."""
+    def load(name):
+        return pfm(directory / (name + ".pfm"), size)[1]
+
+    mask = load("comparison-mask")
+    selected = [i for i in range(0, len(mask), 3) if mask[i] == 1]
+    if len(selected) != count:
+        raise ValueError(f"Sky mask disagrees with captures in {directory}")
+    probe = load("probe-on-sky")
+
+    def luminance(p, i):
+        return .2126*p[i] + .7152*p[i+1] + .0722*p[i+2]
+
+    def errors(stem, expected):
+        ref = load(stem)
+        mae = math.fsum(abs(ref[j]-probe[j]) for i in selected for j in range(i, i+3)) / (3*count)
+        if not math.isclose(mae, expected["mae_rgb"], rel_tol=1e-5, abs_tol=1e-8):
+            raise ValueError(f"Sky image and error disagree in {directory}: {stem}")
+        return [abs(luminance(ref, i) - luminance(probe, i)) for i in selected]
+
+    before = errors("probe-reference-sky", metrics["sky_on"])
+    after = errors("probe-reference-distant-sky", distant)
+    distant["closer"] = sum(b < a for a, b in zip(before, after))
+    distant["farther"] = sum(b > a for a, b in zip(before, after))
 
 
 def inspect(directory: Path, output: Path, hdr=False):
@@ -254,14 +326,22 @@ def inspect(directory: Path, output: Path, hdr=False):
         raise ValueError(f"Unexpected volume layout in {directory}")
     placements = read_placements(directory, output, size, fields) if states else None
     details = live_metrics(directory, output, passes, probes, placements=placements) if live else None
+    spacing = float(fields[fields.index("spacing")+1])
+    distance, reflections = sky_metrics(directory, metrics, count, spacing, image)
+    if hdr and distance:
+        sky_pixels(directory, (w, h), count, metrics, distance)
+    # Shared-stream runs always include the reflection split. Older studies
+    # predate both diagnostics and remain readable without these files.
+    if details and details["shared"] and (not reflections or (states and not distance)):
+        raise ValueError(f"Missing sky or reflection measurements in {directory}")
     if feedback:
-        feedback_metrics(directory, output, passes, probes, metrics, details)
+        feedback_metrics(directory, output, passes, probes, metrics, details, reflections)
     label = LABELS.get(scene, scene)
     if " --ray-decode-alpha" in info[1]:
         label += " · Decoded alpha"
     return {"label": label, "scene": scene, "live": details, "width": w, "height": h, "grid": grid,
             "spp": int(final["spp"]), "exposure": exposure, "metrics": metrics, "coverage": coverage,
-            "volume": fields[1], "spacing": float(fields[fields.index("spacing")+1]),
+            "volume": fields[1], "spacing": spacing, "distance": distance, "reflections": reflections,
             "passes": passes, "bytes": volume_bytes,
             "seconds": float(fields[fields.index("study" if live else "fill")+1]), "images": images}
 

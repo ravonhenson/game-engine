@@ -489,14 +489,16 @@ if(TARGET engine_vulkan)
         add_test(NAME battlefield_profile_test COMMAND Python3::Interpreter -B "${profile_test}"
                  $<TARGET_FILE:battlefield>)
         list(APPEND desktop_tests battlefield_profile_test)
-    endif()
-    if(TARGET battlefield AND TARGET battlefield_feed AND Python3_Interpreter_FOUND)
         if(TARGET engine_tools)
             set(demo_script "${PROJECT_SOURCE_DIR}/tools/cinder_demo.py")
         endif()
         add_test(NAME battlefield_play_test COMMAND Python3::Interpreter -B
                  "${CMAKE_CURRENT_SOURCE_DIR}/play_view.py" $<TARGET_FILE:battlefield> ${demo_script})
-        list(APPEND desktop_tests battlefield_play_test)
+        add_test(NAME battlefield_probes_test COMMAND Python3::Interpreter -B
+                 "${CMAKE_CURRENT_SOURCE_DIR}/battlefield_probes.py" $<TARGET_FILE:battlefield>)
+        list(APPEND desktop_tests battlefield_play_test battlefield_probes_test)
+    endif()
+    if(TARGET battlefield AND TARGET battlefield_feed AND Python3_Interpreter_FOUND)
         add_test(NAME battlefield_live_test COMMAND Python3::Interpreter -B
                  "${CMAKE_CURRENT_SOURCE_DIR}/live_view.py" $<TARGET_FILE_DIR:battlefield>)
         list(APPEND desktop_tests battlefield_live_test)
@@ -511,6 +513,9 @@ if(TARGET engine_vulkan)
     if(desktop_tests)
         set_tests_properties(${desktop_tests} PROPERTIES TIMEOUT 30 RESOURCE_LOCK desktop
             LABELS desktop FAIL_REGULAR_EXPRESSION "\\[vulkan error\\]")
+    endif()
+    if(TEST battlefield_probes_test)
+        set_tests_properties(battlefield_probes_test PROPERTIES TIMEOUT 120)
     endif()
     if(TEST probe_update_rendering_test)
         # Two 385-frame light-on and light-off sequences can be display paced.

@@ -56,8 +56,9 @@ struct Instance {
     float handedness;
     uint32_t draw_index{};
     ObjectId object_id{};
-    uint8_t ray_mask = 0xff;
-    uint32_t emitter = none;  // Base of per-triangle light probabilities.
+    uint8_t ray_mask     = 0xff;
+    bool ray_face_normal = false;
+    uint32_t emitter     = none;  // Base of per-triangle light probabilities.
 };
 // A per-candidate sample makes blended visibility independent of hierarchy order.
 struct ProbeQuery {

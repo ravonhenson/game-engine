@@ -68,7 +68,14 @@ struct MeshPage {
     void release(Iterator range);
 };
 struct Acceleration;
+struct JointBound {
+    engine::Vec3 center, extent;
+    uint32_t joint;
+    float share;  // Fraction of bind-pose surface area influenced by this joint.
+};
+using JointBounds = std::vector<JointBound>;
 struct Mesh {
+    std::shared_ptr<const JointBounds> jointBounds;
     // The cached bottom level dies with this revision, after outstanding submits.
     mutable std::shared_ptr<Acceleration> acceleration;
     engine::GeometryId geometry_id{};

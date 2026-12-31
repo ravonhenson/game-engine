@@ -125,6 +125,8 @@ The [registration API](../engine/project/include/engine/project.h) supports floa
 ./build/my-game/game_project run "$game" 120
 ```
 
+Pass `--live-probes` to the editor or player to enable [live indirect lighting](../engine/renderer/README.md#live-probes-in-applications) on supported Vulkan devices. Editor play previews and exported players use the same lighting. The preview flag warms the volume at a fixed simulation tick. With ray queries unavailable, both applications report the fallback and keep their standard lighting.
+
 The player runs the saved startup scene in a window. Escape exits. The headless runner can also create a project with `game_project create DIR`. It builds with `-DENGINE_BUILD_GRAPHICS=OFF` on Linux and macOS. The player builds with `-DENGINE_BUILD_TOOLS=OFF`. For a screenshot, append `--preview path.png` to the editor or player command and choose a new filename.
 
 To move a game outside the build tree, [export a macOS game](PACKAGING.md). Export compiles the saved project surface shader. An ordinary `player PROJECT` launch uses the built-in shader.

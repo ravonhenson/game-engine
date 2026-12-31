@@ -125,6 +125,8 @@ Run `./build/player "$HOME/Games/My Game"` to play a saved project directly. The
 
 ### Siege
 
+Try [live probe lighting](engine/renderer/README.md#live-probes-in-applications) with `./build/battlefield --play --players 256 --live-probes`. The same option works in the editor, player and on foot in `globe`. A Vulkan adapter without ray queries uses standard lighting.
+
 **Play** with `./build/battlefield --play`. Move the Coral captain with **WASD**, hold **Space** to strike, press **F** to spectate and **R** to restart. Each knockdown earns one point. Most points in 30 seconds wins. Combat runs locally. Run `python3 -B tools/cinder_demo.py` for a camera tour and the archived EC2 comparison, or `python3 -B tools/live_battlefield.py` for the live UDP movement test.
 
 **Breach** without flags opens a 2,048-soldier replay at [Cinder Gate](research/BATTLEFIELD.md#cinder-gate-at-dusk). Fly with **WASD**, drag to look and use **Q/E** to descend or ascend. **Space** pauses the armies, fires and sky while the camera stays free. **T** switches between toon and PBR. **O** toggles outlines.

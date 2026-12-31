@@ -22,11 +22,14 @@ vec3 texelDirection(uint index,uint side) {
 
 ProbeLight integrateLight(vec3 n) {
     vec4 sky=vec4(0), bounce=vec4(0), glow=vec4(0);
-    float weight=0.;
+    float weight=0., escaped=0., blocked=0.;
     for (uint i=0u;i<64u;++i) {
         vec4 ray=directionDistance[i];
         float w=max(dot(n,ray.xyz),0.);
         weight+=w;
+        float narrow=w*w; narrow*=narrow;
+        if (ray.w>=0.) blocked+=narrow;
+        else escaped+=narrow;
         if (ray.w<0.) sky+=reflected[i]*w;
         else {
             bounce+=reflected[i]*w;
@@ -34,7 +37,10 @@ ProbeLight integrateLight(vec3 n) {
         }
     }
     // Normalized cosine weights give irradiance / pi for the receiver.
-    return ProbeLight(sky/weight,bounce/weight,glow/weight);
+    // Separate sums make the fully blocked and open endpoints exact,
+    // including on devices that contract one accumulation into an FMA.
+    float occlusion=escaped==0. ? 1. : min(1.,blocked/(blocked+escaped));
+    return ProbeLight(sky/weight,bounce/weight,vec4(glow.rgb/weight,occlusion));
 }
 vec2 integrateDistance(vec3 n) {
     vec2 m=vec2(0);
@@ -64,16 +70,13 @@ void prepareHistory(uint probe,ProbePlacement location) {
     if(probeInfo.z!=0u) {
         if(valid) {
             vec4 prior=params.previous.data[j].samples;
-            vec2 caps=historyCaps(probe);
-            // Local light motion leaves the sky and visible emitters in
-            // place. A new emitter contributes on its very first update.
-            float sources=caps.x<=1. ? 0. : min(probeCaps.x,caps.y);
+            vec3 caps=historyCaps(probe);
             if(caps.x<probeCaps.z) recovery=probeCaps.w;
             else if(prior.z>0.) {
                 recovery=prior.z-1.;
                 caps.x=max(1.,prior.x-.5);
             }
-            age=min(probeCaps.zzz,1.+min(prior.xyw,vec3(caps,sources)));
+            age=min(probeCaps.zzz,1.+min(prior.xyw,caps));
         } else if(params.historyWeight>0. || probeInfo.x>1u || probeFocus.w>0.)
             age=vec3(1.);
     }
@@ -107,11 +110,13 @@ void main() {
     if (lane<36u) {
         float history=blendWeight.x;
         ProbeLight l=integrateLight(texelDirection(lane,6u));
-        if (history>0.) {
+        if (any(greaterThan(blendWeight,vec3(0)))) {
             ProbeLight prior=params.previous.data[priorIndex].light[lane];
             l.sky=mix(l.sky,prior.sky,blendWeight.z);
             l.bounce=mix(l.bounce,prior.bounce,history);
-            l.emitters=mix(l.emitters,prior.emitters,blendWeight.z);
+            l.emitters.rgb=mix(l.emitters.rgb,prior.emitters.rgb,blendWeight.z);
+            // Visibility follows geometry, including when lighting switches off.
+            l.emitters.w=clamp(mix(l.emitters.w,prior.emitters.w,blendWeight.y),0.,1.);
         }
         params.volume.data[probe].light[lane]=l;
     }

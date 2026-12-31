@@ -9,17 +9,36 @@ namespace gpu {
 VkResult RayFrame::prepareSkin(Resources& r, std::span<Source> sources,
                                const engine::InstanceScene& scene) {
     skinJobs_.clear();
-    posed_.resize(stats.posed_meshes);
-    if (posed_.empty()) {
+    if (!stats.posed_meshes) {
+        posed_.clear();
         positions.reset();
         return VK_SUCCESS;
     }
+    // A pose may disappear for a few frames. Keep its acceleration storage
+    // in this retired slot, but the compact position stream may overwrite
+    // its old vertices. Require fresh skinning on the next use.
+    if (posed_.size() < stats.posed_meshes) posed_.resize(stats.posed_meshes);
+    for (auto& spare : std::span(posed_).subspan(stats.posed_meshes))
+        spare.matrices.clear();
     static_assert(sizeof(assets::Vertex) == 76 && offsetof(assets::Vertex, joints) == 48 &&
                   offsetof(assets::Vertex, weights) == 56 && sizeof(engine::Vec3) == 12);
     if (!scene.joints || scene.poses.size() % scene.joints) return VK_ERROR_INITIALIZATION_FAILED;
+    // Source order follows the first soldier using each pose. Assign slots
+    // independently of submission order, with the largest meshes first so
+    // a shrinking population can reuse the larger allocations at the front.
+    std::vector<Source*> ordered;
+    ordered.reserve(stats.posed_meshes);
+    for (auto& src : sources)
+        if (src.animated()) ordered.push_back(&src);
+    std::ranges::sort(ordered, [](const Source* a, const Source* b) {
+        if (a->mesh->count != b->mesh->count) return a->mesh->count > b->mesh->count;
+        if (a->mesh->geometry_id != b->mesh->geometry_id)
+            return a->mesh->geometry_id < b->mesh->geometry_id;
+        return a->pose < b->pose;
+    });
     VkDeviceSize bytes = 0;
-    for (auto& src : sources) {
-        if (!src.animated()) continue;
+    for (auto* item : ordered) {
+        auto& src = *item;
         if (src.pose >= scene.poses.size() / scene.joints || src.mesh->maxJoint >= scene.joints)
             return VK_ERROR_INITIALIZATION_FAILED;
         src.vertexBase = uint32_t(bytes / sizeof(engine::Vec3));
@@ -40,13 +59,17 @@ VkResult RayFrame::prepareSkin(Resources& r, std::span<Source> sources,
     parameters_.positions = positions.address();
     const auto stride     = sizeof(engine::Vec3);
     size_t index          = 0;
-    for (auto& src : sources) {
-        if (!src.animated()) continue;
+    for (auto* item : ordered) {
+        auto& src        = *item;
         auto& entry      = posed_[index++];
         const auto& mesh = *src.mesh;
         src.cache        = &entry.target;
+        // A new mesh needs a full build. buildBottoms can still reuse the
+        // handle when its capacity covers the new build size.
         if (entry.id != mesh.geometry_id || entry.revision != mesh.revision) {
-            entry = {mesh.geometry_id, mesh.revision};
+            entry.id       = mesh.geometry_id;
+            entry.revision = mesh.revision;
+            entry.matrices.clear();
         }
         const auto first = size_t(src.pose) * scene.joints;
         const auto pose  = scene.poses.subspan(first, scene.joints);

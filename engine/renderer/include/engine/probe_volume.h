@@ -59,6 +59,9 @@ struct ProbeLight {
     alignas(16) Vec3 sky{};
     alignas(16) Vec3 bounce{};
     alignas(16) Vec3 emitters{};
+    // First-hit blocked fraction in a directional cosine^4 lobe. The final
+    // word of the existing texel is free. Hand-authored volumes default open.
+    float sky_occlusion{};
     Vec3 total() const { return sky + bounce + emitters; }
 };
 struct ProbeDistance {
@@ -88,30 +91,43 @@ struct alignas(16) ProbeHistoryLength {
     float light = limit, distance = limit, recovery = 0, sources = limit;
 };
 // Local changes use world-space bounds. Lighting changes leave visibility
-// history alone. Motion keeps a short tail and edits discard stale feedback.
+// history alone. Hard edits discard stale feedback.
 struct ProbeChange {
-    enum class Kind { moving_light, moving_geometry, shading, lighting, geometry };
+    // direct_light clears reflected light only. lighting can also invalidate
+    // first-hit sky or emitter radiance.
+    enum class Kind { moving_light, moving_geometry, shading, lighting, geometry, direct_light };
     Vec3 low{}, high{};
     Kind kind = Kind::geometry;
+    // Fraction of this kind's maximum incoming weight, in [0,1]. For pure
+    // motion use strength 0 and specify the world distance since the last
+    // accepted submission. Each grid level then sets its own response.
+    float strength = 1, displacement = 0;
 };
 class ProbeChanges {
 public:
     static constexpr uint32_t capacity = 16;
+    static constexpr float light_cells = .5f, distance_cells = .25f;
     struct Region {
         Vec3 low;
         float light;
         Vec3 high;
         float distance;
+        float sources, travel, geometry, span;  // Lamp travel, blocker travel and longest side.
     };
     bool adaptive{};
     void include(const ProbeChange& change);
-    void everywhere(ProbeChange::Kind kind);
+    void everywhere(ProbeChange::Kind kind, float strength = 1);
+    // Sun and unbounded lamps only change reflected light. First-hit sky
+    // and emission stay independent of their movement.
+    void illumination(ProbeChange::Kind kind, float strength, float travel = 0);
+    float global_travel() const { return travel_; }
     std::span<const Region> regions() const { return {regions_.data(), count_}; }
     ProbeHistoryLength global() const { return global_; }
     ProbeHistoryLength limits(Vec3 center, float spacing) const;
 
 private:
     ProbeHistoryLength global_{};
+    float travel_{};
     std::array<Region, capacity> regions_{};
     uint32_t count_{};
 };

@@ -51,8 +51,10 @@ public:
     // Optional clouds use the planet seed and stop at the nearest opaque surface.
     // Separate clocks in seconds keep cloud wind independent of wave and river motion.
     // Both default to zero for still previews.
+    // Near the surface a stable origin keeps world-space history stationary.
+    // Rebase it after a short walk and use origin->put for added objects.
     Frame frame(const Viewer& viewer, Direction sun, bool clouds = false, double cloud_seconds = 0,
-                double water_seconds = 0) const;
+                double water_seconds = 0, const Viewer* origin = nullptr) const;
 
 private:
     struct Impl;

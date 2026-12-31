@@ -105,6 +105,7 @@ inline void validate(std::ostream& output, std::ostream& worst, const trace::Pat
             lightMap.rgb(a.sky, b.sky, index);
             lightMap.rgb(a.bounce, b.bounce, index);
             lightMap.rgb(a.emitters, b.emitters, index);
+            lightMap.add(a.sky_occlusion, b.sky_occlusion, index);
         }
         const auto spacing = double(settings.grid.spacing);
         for (size_t k = 0; k < x.distance.size(); ++k) {
@@ -175,7 +176,7 @@ inline LiveProbes study(Raster& raster, Lighting lighting, const trace::PathTrac
     auto worst      = rays::file(root / "live-worst.csv");
     timings << "phase,submission,rotation,build_ms,trace_ms,light_ms,blend_ms,update_ms,scene_ms,"
                "frame_ms,upload_bytes";
-    if (update.classify) timings << ",classify_ms,valid,relocated,inactive";
+    if (update.classify) timings << ",classify_ms,valid,relocated,inactive,primary_rays";
     timings << '\n';
     validation << "rotation,field,samples,channels,mae,rmse,max_abs,max_scaled,above,worst_index\n";
     worst << "rotation,field,probe,lane,draw,primitive,cpu_distance,gpu_distance,cpu_r,cpu_g,cpu_b,"
@@ -227,7 +228,9 @@ inline LiveProbes study(Raster& raster, Lighting lighting, const trace::PathTrac
                 ProbeCounts{c->valid, c->relocated, c->inactive} != result.first->counts())
                 throw std::runtime_error("Probe counts disagree with captured volume");
             timings << ',' << classify << ',' << c->valid << ',' << c->relocated << ','
-                    << c->inactive;
+                    << c->inactive << ','
+                    << uint64_t(diagnostic ? grid.size() : c->valid + c->relocated) *
+                           ProbeRaySettings::rays_per_probe;
         }
         timings << '\n';
     };
@@ -266,10 +269,10 @@ inline LiveProbes study(Raster& raster, Lighting lighting, const trace::PathTrac
                 result.first = output.volume;
                 auto bytes   = rays::file(root / "live-memory.csv");
                 bytes << "probes,hit_bytes,direction_bytes,radiance_bytes,volume_bytes,slots,"
-                         "placement_bytes\n"
+                         "placement_bytes,ray_copies\n"
                       << r.probes << ',' << r.hit_bytes << ',' << r.direction_bytes << ','
                       << r.radiance_bytes << ',' << r.volume_bytes << ',' << stats.frames_in_flight
-                      << ',' << r.placement_bytes << '\n';
+                      << ',' << r.placement_bytes << ",1\n";
                 bytes.close();
             } else {
                 paths  = {};
@@ -304,7 +307,8 @@ inline void verifyPair(const ProbeVolume& a, const ProbeVolume& b, bool cold) {
         for (size_t k = 0; k < x.light.size(); ++k) {
             const auto& p = x.light[k];
             const auto& q = y.light[k];
-            if (p.sky != q.sky || p.emitters != q.emitters || (cold && p.bounce != q.bounce))
+            if (p.sky != q.sky || p.emitters != q.emitters || p.sky_occlusion != q.sky_occlusion ||
+                (cold && p.bounce != q.bounce))
                 throw std::runtime_error("Feedback changed the initial volume, sky or emission");
         }
         for (size_t k = 0; k < x.distance.size(); ++k)

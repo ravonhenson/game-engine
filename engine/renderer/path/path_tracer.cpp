@@ -98,6 +98,7 @@ struct PathTracer::Impl {
     unsigned workers;
     std::optional<Frame> current;
     std::vector<Pixel> film;
+    std::vector<Sum> distantSky;
     Impl(Scene&& scene, unsigned count)
         : world(std::move(scene), stats),
           workers(count ? count : std::max(1u, std::thread::hardware_concurrency())) {}
@@ -105,6 +106,7 @@ struct PathTracer::Impl {
     void clear() {
         current.reset();
         film.clear();
+        distantSky.clear();
         stats.samples = 0;
         stats.rays = stats.shadow_rays = 0;
     }
@@ -114,6 +116,7 @@ struct PathTracer::Impl {
         if (!current || frame != *current) {
             clear();
             film.resize(size_t(s.width) * s.height);
+            if (s.sky_visibility_start > 0) distantSky.resize(film.size());
             current = std::move(frame);
         }
         require(count <= UINT32_MAX - stats.samples, "Reference sample count overflow");
@@ -165,11 +168,13 @@ struct PathTracer::Impl {
                                           camera.farthest / z, rng, counters);
                             if (!positive(result.direct) || !positive(result.indirect) ||
                                 !positive(result.environment) || !positive(result.blockedSky) ||
+                                !positive(result.distantSky) ||
                                 !finite(result.direct + result.indirect + result.environment)) {
                                 invalid.store(true);
                                 return;
                             }
                             value.add(result);
+                            if (!distantSky.empty()) distantSky[pixel].add(result.distantSky);
                         }
                     }
             }
@@ -220,6 +225,15 @@ std::shared_ptr<const ProbeVolume> PathTracer::fill_probes(const ProbeGrid& grid
                                                            const ProbeSettings& settings) const {
     return detail::fill(impl_->world, impl_->workers, grid, lighting, settings);
 }
+std::optional<float> PathTracer::focus_distance(const Camera& camera) const {
+    const Frame frame(camera, {}, {});
+    const auto forward = camera_basis(frame.yaw, frame.pitch).forward;
+    Sampler rng{1};
+    Hit hit;
+    if (!impl_->world.intersect({frame.eye, forward, frame.nearPlane}, frame.farPlane, rng, hit))
+        return std::nullopt;
+    return hit.bary.t;
+}
 std::vector<ProbePlacement> PathTracer::place_probes(const ProbeRaySettings& settings) const {
     return detail::placeProbes(impl_->world, impl_->workers, settings);
 }
@@ -248,6 +262,11 @@ Image PathTracer::image(Layer layer) const {
             case Layer::environment: result.pixels.push_back(p.environment.mean(n)); break;
             case Layer::primary: result.pixels.push_back(p.primary.mean(n)); break;
             case Layer::diffuse_sky: result.pixels.push_back(p.diffuseSky.mean(n)); break;
+            case Layer::distant_diffuse_sky:
+                result.pixels.push_back(impl_->distantSky.empty()
+                                            ? p.diffuseSky.mean(n)
+                                            : impl_->distantSky[result.pixels.size()].mean(n));
+                break;
             case Layer::diffuse_bounce: result.pixels.push_back(p.diffuseBounce.mean(n)); break;
             case Layer::diffuse_emitters: result.pixels.push_back(p.diffuseEmitters.mean(n)); break;
             case Layer::reflected_specular:

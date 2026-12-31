@@ -2,11 +2,13 @@
 #extension GL_GOOGLE_include_directive : require
 #include "surface.glsl"
 #include "opacity.glsl"
+#define PROBE_REFLECTION
 #include "probes.glsl"
 
 // Same order as LightingView in engine/scene.h.
 const uint beautyView=0u, directView=1u, diffuseSkyView=2u, diffuseBounceView=3u,
-           diffuseEmittersView=4u, specularView=5u, probeCoverageView=6u, probeLevelsView=7u;
+           diffuseEmittersView=4u, specularView=5u, probeCoverageView=6u, probeLevelsView=7u,
+           reflectedSkyView=8u;
 
 float smith(float nd,float a2) {
     return 2.*nd/(nd+sqrt(a2+(1.-a2)*nd*nd));
@@ -64,10 +66,21 @@ void main() {
     vec4 r=rough*vec4(-1.,-.0275,-.572,.022)+vec4(1.,.0425,1.04,-.04);
     float a004=min(r.x*r.x,exp2(-9.28*nv))*r.x+r.y;
     vec2 ab=vec2(-1.04,1.04)*a004+r.zw;
-    vec3 spec=environment(reflect(-v,n),rough*5.)*max(f0*ab.x+ab.y,vec3(0));
-    ProbeResult probes=sampleProbes(world,n,geometric);
+    vec3 reflected=reflect(-v,n);
+    vec3 response=max(f0*ab.x+ab.y,vec3(0));
+    vec3 spec=environment(reflected,rough*5.)*response;
+    // The dominant direction shifts toward the normal as the lobe widens.
+    vec3 lobe=mix(reflected,n,rough*rough);
+    if(dot(lobe,lobe)<1.e-8) lobe=n;
+    ProbeResult probes=sampleRelativeProbes(world,vec3(0),n,geometric,lobe);
     bool covered=probes.weight>=0.;
     if(!covered) probes.sky=environment(n,6.);
+    else spec*=clamp(probes.skyVisibility,0.,1.);
+    vec3 skySpec=spec;
+    // Broad reflections can use the probe's cosine-filtered surface radiance.
+    // Exclude the sky (already sampled above) and fade out before the GGX
+    // lobe is sharp enough to require directional scene detail.
+    if(covered) spec+=response*(probes.bounce+probes.emitters)*smoothstep(.45,.9,rough);
     // Probe transport already includes geometric sky and surface visibility.
     // Keep baked AO on the prefiltered environment fallback and specular IBL.
     vec3 receiver=(1.-f0)*diffuse;
@@ -82,6 +95,7 @@ void main() {
     else if(view==diffuseBounceView) lit=indirectReceiver*probes.bounce;
     else if(view==diffuseEmittersView) lit=indirectReceiver*probes.emitters;
     else if(view==specularView) lit=ao*spec;
+    else if(view==reflectedSkyView) lit=ao*skySpec;
     else if(view==probeCoverageView)
         lit=vec3(float(covered),float(probes.weight>0.),clamp(probes.weight,0.,1.));
     else if(view==probeLevelsView) lit=probes.levelColor;

@@ -49,7 +49,7 @@ with tempfile.TemporaryDirectory() as temporary:
     folder = root / "camera run"
     page = root / "review.html"
     for args in (("--live-probes",), ("--probe-rays",), ("--probe-states",), ("--probe-frames", "7"),
-                 ("--probe-resolution", "3"), ("--checkpoints",), ("--probe-frames", "4097")):
+                 ("--probe-resolution", "3"), ("--probe-focus", "other"), ("--checkpoints",), ("--probe-frames", "4097")):
         capture(*args)
         assert not folder.exists()
     capture(success=True)
@@ -60,6 +60,11 @@ with tempfile.TemporaryDirectory() as temporary:
     assert (folder / "move-fast-4-ev2.png").read_bytes() != (folder / "move-fast-4.png").read_bytes()
     assert (folder / "route-path-4-ev4.png").exists()
     assert not (folder / "route-levels-4-ev4.png").exists()
+    assert 4.17 < result["focus_depth"] < 4.19
+    study = result["continuous"]
+    assert study["count"] == 64
+    assert study["sun"]["fixed"] == study["sun"]["adaptive"] < study["sun"]["flagged"]
+    assert study["orbit"]["fixed"] < study["orbit"]["adaptive"] < study["orbit"]["flagged"]
     case = result["changes"]["off"]
     assert case["fast"]["settle"] == 1 and case["fixed"]["settle"] is None
     assert case["fast"]["error"][1:] == [0.] * 8
@@ -78,9 +83,13 @@ with tempfile.TemporaryDirectory() as temporary:
     embedded = html.split('<script type="application/json" id="data">')[1].split("</script>")[0]
     assert json.loads(embedded) == [result] and "MOTION_DATA" not in html
     assert subprocess.run(cmd, cwd=root, capture_output=True).returncode != 0
+    reject_edit("timing.csv", "primary_rays", "0")
+    reject_edit("timing.csv", "ray_copies", "2")
     reject_edit("timing.csv", "submission", "100000")
     reject_edit("timing.csv", "update_ms", "nan")
     reject_edit("timing.csv", "before_graph_ms", "100000")
+    reject_edit("continuous.csv", "step", "0")
+    reject_edit("continuous.csv", "global", "0")
     reject_edit("route.csv", "retained", "-1")
     reject_edit("changes.csv", "mae", ".75")
     path = folder / "route-levels-0.png"

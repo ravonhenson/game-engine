@@ -111,6 +111,7 @@ bool VulkanState::releaseAssets() {
     graph.clear();
     stats.probe_rays = {};
     probeHistory     = {};
+    probeScratch     = {};
     motion           = {};
     for (auto& slot : frames) {
         slot.data.targets = {};
@@ -250,7 +251,7 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
     gpu::RayFrame* rays = nullptr;
     if (lighting.probe_rays) {
         engine::profile::Scope timer(timing, frame.instances_ms);
-        if (!rayStorage) rayStorage = std::make_unique<gpu::RayFrame>(rayPipeline);
+        if (!rayStorage) rayStorage = std::make_unique<gpu::RayFrame>(rayPipeline, probeScratch);
         rays = rayStorage.get();
         // Reject unsupported geometry and oversized grids before acquiring an image.
         VK_TRY(rays->prepare(resources, rayDraws, population, *request, probeHistory, light,

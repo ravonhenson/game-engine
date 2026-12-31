@@ -97,7 +97,8 @@ World::World(Scene&& scene, Stats& stats) : environment(scene.panorama) {
             dot(affine::column(m, 0), cross(affine::column(m, 1), affine::column(m, 2)));
         boxes.push_back(transformed(mesh.hierarchy.nodes[0].box, m));
         placements.push_back({&mesh, m, *inv, mat, sets[mat.texture.id], d.cast_shadows,
-                              det < 0 ? -1.f : 1.f, index, d.object_id, d.ray_mask});
+                              det < 0 ? -1.f : 1.f, index, d.object_id, d.ray_mask,
+                              d.ray_face_normal});
         stats.triangles += mesh.triangles.size();
         if (mat.alpha.mode == AlphaMode::blend)
             note(stats,

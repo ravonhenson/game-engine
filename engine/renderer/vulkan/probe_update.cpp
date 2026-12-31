@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <type_traits>
 
@@ -16,6 +17,14 @@ static_assert(sizeof(engine::ProbeRadiance) == 32 &&
               std::is_trivially_copyable_v<engine::ProbeRadiance>);
 static_assert(std::is_trivially_copyable_v<engine::Probe> && sizeof(engine::Probe) == 2912);
 }  // namespace
+
+VkResult ProbeScratch::reserve(Resources& r, std::shared_ptr<Buffer>& stream, VkDeviceSize bytes) {
+    if (stream && stream->capacity >= bytes) return VK_SUCCESS;
+    auto next = std::make_shared<Buffer>();
+    VK_TRY(r.makeStorage(*next, bytes, deviceUsage));
+    stream = std::move(next);
+    return VK_SUCCESS;
+}
 
 void RayFrame::releaseUpdate() {
     tracked_.reset();
@@ -60,11 +69,8 @@ VkResult RayFrame::prepareUpdate(Resources& r, const engine::ProbeRayRequest& re
         lightingTable_ = std::move(table);
         stats.surface_bytes_written += bytes;
     }
-    if (radianceCapacity > radiance.capacity) {
-        Buffer next;
-        VK_TRY(r.makeStorage(next, radianceCapacity, deviceUsage));
-        radiance.swap(next);
-    }
+    VK_TRY(ProbeScratch::reserve(r, streams_.radiance, radianceCapacity));
+    radiance = streams_.radiance;
     if (!stats.update_readback)
         updateReadback.reset();
     else if (stats.volume_bytes + stats.radiance_bytes > updateReadback.capacity) {
@@ -85,6 +91,8 @@ VkResult RayFrame::prepareUpdate(Resources& r, const engine::ProbeRayRequest& re
         }
         parameters_.locations = locations.address();
         parameters_.flags |= 1u;
+        // Only explicit ray diagnostics need complete inactive observations.
+        if (stats.readback || stats.update_readback) parameters_.flags |= 8u;
     } else
         locations.reset();
 
@@ -108,7 +116,7 @@ VkResult RayFrame::prepareUpdate(Resources& r, const engine::ProbeRayRequest& re
 
     parameters_.analyticSky   = r.analyticSky;
     parameters_.materials     = materials.address();
-    parameters_.observations  = radiance.address();
+    parameters_.observations  = radiance->address();
     parameters_.previous      = previous ? previous->buffer.address() : 0;
     parameters_.volume        = volume->buffer.address();
     parameters_.historyWeight = previous ? engine::ProbeUpdate::history_weight : 0.f;
@@ -177,7 +185,7 @@ VkResult FrameResources::collectProbeCounts(engine::profile::Frame& frame) const
 void RayFrame::copyUpdate(VkCommandBuffer cmd) const {
     const VkBufferCopy samples{0, 0, stats.radiance_bytes};
     const VkBufferCopy grid{0, stats.radiance_bytes, stats.volume_bytes};
-    vkCmdCopyBuffer(cmd, radiance.handle, updateReadback.handle, 1, &samples);
+    vkCmdCopyBuffer(cmd, radiance->handle, updateReadback.handle, 1, &samples);
     vkCmdCopyBuffer(cmd, volume->buffer.handle, updateReadback.handle, 1, &grid);
 }
 VkResult RayFrame::readUpdate(engine::ProbeUpdateCapture& output) const {
@@ -195,7 +203,8 @@ VkResult RayFrame::readUpdate(engine::ProbeUpdateCapture& output) const {
     try {
         result.volume =
             std::make_shared<const engine::ProbeVolume>(settings_.grid, std::move(data));
-    } catch (const std::invalid_argument&) {
+    } catch (const std::invalid_argument& error) {
+        std::fprintf(stderr, "Invalid probe readback: %s\n", error.what());
         return VK_ERROR_UNKNOWN;
     }
     output = std::move(result);

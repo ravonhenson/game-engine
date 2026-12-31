@@ -116,6 +116,10 @@ VkResult RayFrame::buildBottoms(Resources& r, std::span<const Source> meshes) {
             .indexData    = {.deviceAddress = base + mesh->indexOffset}};
         b.range.primitiveCount = mesh->count / 3;
         b.measure(pipeline_);
+        // Nearby animated mesh sizes often alternate in the same slot. Give
+        // them a common 4 KiB size class with at most 12.5% padding. Keep
+        // small and immutable meshes at their exact build sizes.
+        if (b.animated && b.size >= 32 * 1024) b.size = alignUp(b.size, 4096);
         // Rebuild changed poses into the retired slot's existing allocation.
         if (cache && cache->bytes >= b.size)
             b.target = cache;
@@ -319,7 +323,7 @@ VkResult RayFrame::prepare(Resources& r, std::span<const engine::Draw> draws,
                 (pose != UINT32_MAX && uint64_t(pose) * population.joints >= UINT32_MAX))
                 return false;
             flags |= (skipShadow ? 8u : 0u) | (mat.unlit ? 16u : 0u) |
-                     (r.normalXY(mat.texture.id) ? 32u : 0u);
+                     (r.normalXY(mat.texture.id) ? 32u : 0u) | (draw.ray_face_normal ? 64u : 0u);
             // The visibility query replaces the baked occlusion map (slot 3).
             shading.push_back({m, mat.tint, mat.emission, mat.emissive, mat.metallic, mat.roughness,
                                mat.normal_scale, map(1), map(2), map(4),
@@ -372,9 +376,11 @@ VkResult RayFrame::prepare(Resources& r, std::span<const engine::Draw> draws,
         hitCapacity + (stats.direction_bytes ? capacity * engine::ProbeRaySettings::rays_per_probe *
                                                    sizeof(engine::Vec3)
                                              : 0);
-    if (hitStorage > hits.capacity) boundBytes_ = 0;
-    VK_TRY(grow(r, hits, hitStorage, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | addressable));
-    if (stats.direction_bytes) parameters_.directions = hits.address() + stats.hit_bytes;
+    VK_TRY(ProbeScratch::reserve(r, streams_.hits, hitStorage));
+    // A different slot may have grown this buffer without changing our range.
+    if (hits != streams_.hits) boundBytes_ = 0;
+    hits = streams_.hits;
+    if (stats.direction_bytes) parameters_.directions = hits->address() + stats.hit_bytes;
     if (stats.readback && readback.capacity < captureBytes()) {
         Buffer next;
         VK_TRY(r.makeReadback(next, captureBytes()));

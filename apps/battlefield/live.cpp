@@ -8,6 +8,7 @@
 #include "client.h"
 #include "common.h"
 #include "field.h"
+#include "field_probes.h"
 #include "live_controls.h"
 #include "live_stats.h"
 #include "siege/replay.h"
@@ -28,13 +29,20 @@ struct Options {
     unsigned player = 1, buffer = 2, players = 0, ticks = 0;
     std::string trace, capture, metrics;
     double capture_time = 0;
+    bool probes         = false;
 };
 
 Options parse(int argc, char** argv) {
     Options opt;
-    for (int i = 0; i < argc; i += 2) {
+    for (int i = 0; i < argc;) {
+        if (std::string_view(argv[i]) == "--live-probes") {
+            opt.probes = true;
+            ++i;
+            continue;
+        }
         if (i + 1 >= argc) throw std::invalid_argument("missing live argument value");
         const std::string_view key = argv[i], value = argv[i + 1];
+        i += 2;
         if (key == "--replay")
             opt.client.replay = value;
         else if (key == "--players")
@@ -157,10 +165,11 @@ int run_live(int argc, char** argv) {
             single ? "Breach Live   /   Arrows move  •  Space idle  •  WASD fly  •  F follow"
                    : "Breach Live   /   Arrows move  •  Space auto  •  WASD fly  •  F follow  •  "
                      "P predict  •  I smooth  •  H HUD",
-            programs, ASSET_DIR))
+            programs, ASSET_DIR, nullptr, {.probe_rays = opt.probes}))
         return 1;
     const bool profiling = app.enable_profiling();
     if (!profiling) std::cerr << "GPU timing unavailable\n";
+    FieldProbes probes(app, opt.probes);
     const Field assets(app);
     std::vector<Instance> units(opt.players);
     auto scene = assets.scene(units);
@@ -222,7 +231,8 @@ int run_live(int argc, char** argv) {
         if (controls.follow)
             eye.position =
                 unit.position + Vec3{0, 1, 0} + camera_basis(eye.yaw, eye.pitch).forward * (-8.f);
-        const auto lighting = diagnostics(frame, controls, feed.manual(), unit, time);
+        auto lighting = diagnostics(frame, controls, feed.manual(), unit, time);
+        probes.apply(lighting, eye);
         stats.update(time, frame.session, opt.players);
         const auto before = app.stats();
 #ifdef ENGINE_TOOLS
@@ -246,6 +256,7 @@ int run_live(int argc, char** argv) {
         if (!app.render(eye, assets.field, {}, lighting, take ? opt.capture.c_str() : nullptr,
                         scene))
             throw std::runtime_error("live frame failed");
+        probes.submitted();
         captured |= take;
         const auto after = app.stats();
         if (!opt.trace.empty()) record(after.frame);

@@ -91,9 +91,11 @@ def probes(root):
         assert metrics["bounce_on"]["vulkan_luminance"] > .025
         assert metrics["sky_on"]["vulkan_luminance"] == 0
         assert (metrics["emitters_on"]["vulkan_luminance"] > 0) == (scene == "room")
-        for term in ("primary", "specular"):
-            assert (folder / f"probe-off-{term}.pfm").read_bytes() == (
-                folder / f"probe-on-{term}.pfm").read_bytes()
+        assert (folder / "probe-off-primary.pfm").read_bytes() == (
+            folder / "probe-on-primary.pfm").read_bytes()
+        assert (folder / "probe-off-specular.pfm").read_bytes() == (
+            folder / "probe-on-reflected-sky.pfm").read_bytes()
+        assert data["reflections"]["surfaces"]["vulkan_luminance"] > 0
         for style in ("toon", "zine"):
             assert (folder / f"probe-{style}-off.png").read_bytes() != (
                 folder / f"probe-{style}-on.png").read_bytes()

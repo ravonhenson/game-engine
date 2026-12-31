@@ -1,0 +1,229 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+#include "probe_trace.glsl"
+#define FRAME_SET 1
+#include "frame.glsl"
+#include "punctual.glsl"
+
+layout(local_size_x=64) in;
+layout(set=0,binding=2,std430) readonly buffer Results { RayHit hits[]; };
+
+// Trace from the geometric surface, never the camera. A receiver outside the
+// frustum can see a light (or a blocker) absent from every screen cluster.
+bool blocked(vec3 origin,vec3 wi,float limit,uint key) {
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q,objects,gl_RayFlagsTerminateOnFirstHitEXT,
+                          params.visibilityMask,origin,0.,wi,limit);
+    while (rayQueryProceedEXT(q)) {
+        if (rayQueryGetIntersectionTypeEXT(q,false)!=gl_RayQueryCandidateIntersectionTriangleEXT)
+            continue;
+        uint index=rayQueryGetIntersectionInstanceCustomIndexEXT(q,false);
+        if ((table[index].ids.w&8u)!=0u) continue;
+        if (accepts(index,rayQueryGetIntersectionPrimitiveIndexEXT(q,false),
+                    rayQueryGetIntersectionBarycentricsEXT(q,false),key))
+            rayQueryConfirmIntersectionEXT(q);
+    }
+    return rayQueryGetIntersectionTypeEXT(q,true)==gl_RayQueryCommittedIntersectionTriangleEXT;
+}
+
+vec3 unitOr(vec3 d,vec3 fallback) {
+    float m=dot(d,d);
+    return m>1.e-30 && !isinf(m) ? d*inversesqrt(m) : fallback;
+}
+struct Vertex {
+    vec3 n;
+    vec4 t;
+    vec2 uv;
+    vec3 rgb;
+};
+Vertex attributes(Words v,uint index,uint jointBase) {
+    uint i=index*19u;
+    vec3 n=uintBitsToFloat(uvec3(v.data[i+3u],v.data[i+4u],v.data[i+5u]));
+    vec4 t=uintBitsToFloat(uvec4(v.data[i+8u],v.data[i+9u],v.data[i+10u],v.data[i+11u]));
+    if (jointBase!=0xffffffffu) {
+        uvec2 ids=uvec2(v.data[i+12u],v.data[i+13u]);
+        uvec4 j=jointBase+uvec4(ids.x&65535u,ids.x>>16u,ids.y&65535u,ids.y>>16u);
+        vec4 w=uintBitsToFloat(uvec4(v.data[i+14u],v.data[i+15u],v.data[i+16u],v.data[i+17u]));
+        mat3 skin=w.x*mat3(params.palette.joints[j.x]);
+        if (w.y>0.) skin+=w.y*mat3(params.palette.joints[j.y]);
+        if (w.z>0.) skin+=w.z*mat3(params.palette.joints[j.z]);
+        if (w.w>0.) skin+=w.w*mat3(params.palette.joints[j.w]);
+        float det=determinant(skin);
+        n=abs(det)>1.e-20 ? transpose(inverse(skin))*n : vec3(0);
+        t=vec4(skin*t.xyz,t.w*sign(det));
+    }
+    return Vertex(n,t,uintBitsToFloat(uvec2(v.data[i+6u],v.data[i+7u])),
+                  unpackUnorm4x8(v.data[i+18u]).rgb);
+}
+
+struct Surface {
+    vec3 point;
+    vec3 origin;
+    vec3 face;
+    vec3 normal;
+    vec3 diffuse;
+    vec3 f0;
+    float roughness;
+};
+Surface surfaceAt(RayHit hit,RayObject obj,vec3 outgoing,out vec3 glow) {
+    HitMaterial m=params.materials.entries[hit.ids.x];
+    uvec3 v=verticesOf(obj.indices,hit.ids.y);
+    Vertex a=attributes(obj.vertices,v.x,m.jointBase);
+    Vertex b=attributes(obj.vertices,v.y,m.jointBase);
+    Vertex c=attributes(obj.vertices,v.z,m.jointBase);
+    vec3 w=vec3(1.-hit.bary.x-hit.bary.y,hit.bary);
+    vec2 uv=(a.uv*w.x+b.uv*w.y+c.uv*w.z)*obj.alpha.x;
+    vec3 base=sampleMap(obj.ids.z,uv).rgb*m.tint;
+    if ((obj.ids.w&4u)!=0u) base*=a.rgb*w.x+b.rgb*w.y+c.rgb*w.z;
+    glow=m.glow*sampleMap(m.emissiveMap,uv).rgb+base*m.emission;
+    vec2 mr=sampleMap(m.metalRough,uv).bg;
+    float metal=clamp(mr.x*m.metallic,0.,1.);
+    mat3 linear=mat3(m.model);
+    vec3 p=position(obj,v.x), x=position(obj,v.y)-p, y=position(obj,v.z)-p;
+    vec3 n=unitOr(transpose(inverse(linear))*(a.n*w.x+b.n*w.y+c.n*w.z),hit.normal);
+    if (m.normalMap!=0u && m.normalScale!=0.) {
+        vec4 t=a.t*w.x+b.t*w.y+c.t*w.z;
+        vec3 tangent=linear*t.xyz;
+        float hand=t.w*sign(determinant(linear));
+        if (hand==0.) {
+            vec2 u=b.uv-a.uv, z=c.uv-a.uv;
+            float det=u.x*z.y-u.y*z.x;
+            if (det!=0.) {
+                vec3 e1=linear*x, e2=linear*y;
+                tangent=(e1*z.y-e2*u.y)*(det*obj.alpha.x<0. ? -1. : 1.);
+                hand=dot(cross(e1,e2),n)*det<0. ? -1. : 1.;
+            }
+        }
+        tangent=unitOr(tangent-n*dot(n,tangent),vec3(0));
+        if (hand!=0. && dot(tangent,tangent)>0.) {
+            vec3 tex=sampleMap(m.normalMap,uv).rgb*2.-1.;
+            if ((obj.ids.w&32u)!=0u) tex.z=sqrt(max(0.,1.-dot(tex.xy,tex.xy)));
+            n=unitOr(n*tex.z+(tangent*tex.x+cross(n,tangent)*(hand*tex.y))*m.normalScale,n);
+        }
+    }
+    if (dot(n,hit.normal)<0.) n=-n;
+    if (dot(n,outgoing)<=0.) n=hit.normal;
+
+    // Reconstruct from the actual triangle. Match the CPU tracer's bound on
+    // interpolation and transform error even on large, sheared placements.
+    vec3 point=linear*(p+(x*w.y+y*w.z))+m.model[3].xyz;
+    vec3 extent=abs(p)+abs(x)+abs(y);
+    vec3 error=abs(m.model[3].xyz)+abs(linear[0])*extent.x+
+               abs(linear[1])*extent.y+abs(linear[2])*extent.z;
+    float bias=max(1.e-7,dot(error,abs(hit.normal))*7.2e-7);
+    return Surface(point,point+hit.normal*bias,hit.normal,n,base*(1.-metal),
+                   mix(vec3(.04),base,metal),clamp(m.roughness*mr.y,.06,1.));
+}
+
+float smith(float n,float a2) {
+    return 2.*n/(n+sqrt(a2+(1.-a2)*n*n));
+}
+// Cosine-weighted GGX and diffuse, matching path/bsdf.cpp. The probe is the
+// outgoing direction. The next receiver applies its own diffuse BRDF at lookup.
+vec3 directResponse(Surface s,vec3 wo,vec3 wi) {
+    float nl=dot(s.normal,wi);
+    if (nl<=0. || dot(s.face,wi)<=0.) return vec3(0);
+    float nv=max(dot(s.normal,wo),1.e-6);
+    vec3 h=unitOr(wi+wo,vec3(0));
+    float nh=clamp(dot(s.normal,h),0.,1.);
+    float a=s.roughness*s.roughness, a2=a*a;
+    float d=nh*nh*a2+(1.-nh*nh);
+    float specular=a2/(PI*d*d)*smith(nv,a2)*smith(nl,a2)/(4.*nv);
+    float x=1.-clamp(dot(wo,h),0.,1.);
+    vec3 f=s.f0+(1.-s.f0)*(x*x*x*x*x);
+    return (1.-f)*s.diffuse*(nl/PI)+f*specular;
+}
+vec3 response(Surface s,vec3 wo,vec3 wi) {
+    // Fade to the geometric response at grazing angles. Mixing radiance
+    // bounds the result by the two lobes and avoids a new specular peak.
+    const float band=.025;
+    float nv=dot(s.normal,wo);
+    vec3 mapped=directResponse(s,wo,wi);
+    if (nv>=band || all(equal(s.normal,s.face))) return mapped;
+    s.normal=s.face;
+    return mix(directResponse(s,wo,wi),mapped,smoothstep(0.,band,nv));
+}
+vec3 localLight(Surface s,vec3 wo,vec3 source,vec3 wi,vec3 incoming,uint key) {
+    vec3 value=response(s,wo,wi)*incoming;
+    if (!any(greaterThan(value,vec3(0)))) return vec3(0);
+    vec3 delta=source-s.origin;
+    float limit=length(delta);
+    if (limit<=0. || blocked(s.origin,delta/limit,limit,key)) return vec3(0);
+    return value;
+}
+vec3 illuminate(Surface s,vec3 wo,uint key) {
+    vec3 result=vec3(0);
+    if (any(greaterThan(radiance.rgb,vec3(0)))) {
+        vec3 wi=normalize(sun.xyz);
+        vec3 value=response(s,wo,wi)*radiance.rgb;
+        if (any(greaterThan(value,vec3(0))) &&
+            (options.x==0. || !blocked(s.origin,wi,3.402823466e38,key))) result=value;
+    }
+    if (any(greaterThan(intensity.rgb,vec3(0)))) {
+        vec3 offset=lightPosition.xyz-s.point;
+        float d2=dot(offset,offset);
+        if (d2>0.) {
+            float weight=rangeWeight(d2,lightPosition.w)/max(d2+shadowCenter.w,.0001);
+            result+=localLight(s,wo,lightPosition.xyz,offset*inversesqrt(d2),intensity.rgb*weight,key);
+        }
+    }
+    for (uint j=0u;j<frameInfo.w;++j) {
+        vec3 wi;
+        float weight=lightWeight(j,s.point,wi);
+        if (weight>0.)
+            result+=localLight(s,wo,pointLights[2u*j].xyz,wi,pointLights[2u*j+1u].rgb*weight,key);
+    }
+    return result;
+}
+
+// Band zero stores the input panorama. For the procedural sky the CPU tracer
+// evaluates the function directly. Filtering a low-resolution lat-long atlas
+// would smear its discontinuity across the horizon and leak sky below it.
+vec3 incidentSky(vec3 d) {
+    if (sun.w==0.) return vec3(0);
+    if (params.analyticSky!=0u) {
+        // assets/sky.cpp, analytic_sky. Direct sunlight is evaluated separately.
+        if (d.y<0.) return sun.w*vec3(.16,.115,.085)*(1.+.45*d.y);
+        float haze=pow(max(0.,1.-d.y),4.);
+        float glow=max(0.,dot(d,normalize(vec3(-.75,.35,-.5))));
+        return sun.w*(mix(vec3(.16,.34,.65),vec3(1.1,.85,.59),haze)+
+                      vec3(4.8,3.,1.4)*pow(glow,32.));
+    }
+    // Match SkyMap::sample's repeat in longitude and clamp in latitude.
+    ivec2 size=textureSize(sky,0)/ivec2(1,7);
+    float longitude=d.x==0. && d.z==0. ? 0. : atan(d.z,d.x);
+    vec2 uv=vec2(longitude/(2.*PI),asin(clamp(d.y,-1.,1.))/PI)+.5;
+    vec2 p=uv*vec2(size)-.5;
+    p.y=clamp(p.y,0.,float(size.y-1));
+    ivec2 a=ivec2(floor(p));
+    a.x=(a.x+size.x)%size.x;
+    ivec2 b=ivec2((a.x+1)%size.x,min(a.y+1,size.y-1));
+    vec2 t=fract(p);
+    vec3 row0=mix(texelFetch(sky,a,0).rgb,texelFetch(sky,ivec2(b.x,a.y),0).rgb,t.x);
+    vec3 row1=mix(texelFetch(sky,ivec2(a.x,b.y),0).rgb,texelFetch(sky,b,0).rgb,t.x);
+    return sun.w*mix(row0,row1,t.y);
+}
+
+void main() {
+    uint probe=gl_WorkGroupID.x+gl_NumWorkGroups.x*gl_WorkGroupID.y;
+    if (probe>=params.counts.x*params.counts.y*params.counts.z) return;
+    uint lane=gl_LocalInvocationIndex, i=probe*64u+lane;
+    RayHit hit=hits[i];
+    vec3 dir=rayDirection(i);
+    Observation obs=Observation(vec3(0),hit.distance,vec3(0),0.);
+    if (hit.distance<0.) {
+        obs.light=incidentSky(dir);
+    } else {
+        RayObject obj=table[hit.ids.x];
+        // Unlit surfaces block rays but do not illuminate their neighbors.
+        if ((obj.ids.w&16u)==0u) {
+            uint key=rayKey(scramble(probe^scramble(params.seed)),lane);
+            Surface s=surfaceAt(hit,obj,-dir,obs.emission);
+            obs.light=illuminate(s,-dir,scramble(key^0x5831d9a1u));
+        }
+    }
+    params.observations.rays[i]=obs;
+}

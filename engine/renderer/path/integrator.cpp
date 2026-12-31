@@ -59,12 +59,13 @@ struct Path {
     const Frame& frame;
     Sampler& rng;
     Counts& counts;
+    const ProbeQuery* shadowQuery{};
 
     bool blocked(Vec3 origin, Vec3 wi, float end = infinity, Query query = Query::deltaShadow,
                  const Hit* target = nullptr) const {
         ++counts.shadows;
         Hit h;
-        return world.intersect({origin, wi}, end, rng, h, query, target);
+        return world.intersect({origin, wi}, end, rng, h, query, target, shadowQuery);
     }
     // A local light can be centimeters from a reflective fixture. A random
     // camera path then has a tiny chance of hitting an extremely bright spot.
@@ -196,6 +197,37 @@ struct Path {
     }
 };
 }  // namespace
+
+ProbeRadiance lightProbeHit(const World& world, const Frame& frame, const Ray& ray, float farT,
+                            ProbeQuery query) {
+    Sampler rng{query.key};
+    Hit hit;
+    if (!world.intersect(ray, farT, rng, hit, Query::closest, nullptr, &query))
+        return {world.environment.sky.sample(ray.direction) * frame.sky, -1};
+    ProbeRadiance result{{}, hit.bary.t};
+    if (hit.object->material.unlit) return result;
+    result.emission = emitted(hit);
+    const auto s    = shade(hit, -ray.direction);
+    const Bsdf bsdf(s, -ray.direction);
+    Counts counts{};
+    // A distinct per-triangle sample for secondary visibility, shared by
+    // the light sources at this hit. No competing technique requires MIS.
+    query.key = scramble(query.key ^ 0x5831d9a1u);
+    const Path path{world, frame, rng, counts, &query};
+    result.light = path.punctual(bsdf, {}, 0);
+    // A normal map near the probe's tangent plane can switch hemispheres
+    // on a tiny decode or interpolation difference. Blend the two responses
+    // to avoid creating a new specular highlight on an intermediate normal.
+    constexpr float band = .025f;
+    if (bsdf.nv < band && s.normal != s.geometric) {
+        auto face     = s;
+        face.normal   = s.geometric;
+        const float a = bsdf.nv / band;
+        result.light  = mix(path.punctual(Bsdf(face, -ray.direction), {}, 0), result.light,
+                            a * a * (3 - 2 * a));
+    }
+    return result;
+}
 
 Sample integrate(const World& world, const Frame& frame, const Ray& camera, float farT,
                  Sampler& rng, Counts& counts, ProbeHit* probe) {

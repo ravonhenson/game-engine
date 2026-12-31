@@ -10,7 +10,7 @@
 #include <utility>
 
 #include "assets/mesh.h"
-#include "engine/probe_volume.h"
+#include "engine/probe_rays.h"
 #include "vulkan/check.h"
 #include "vulkan/environment.h"
 
@@ -196,6 +196,10 @@ VkResult Resources::init(VkCommandBuffer cmd, uint32_t frameCount, const assets:
     layoutInfo.bindingCount = std::size(bindings);
     bindings[0]             = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
                                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    // Probe hit lighting reads the frame, sky and complete point/spot table.
+    if (rayQueries)
+        for (uint32_t i : {0u, 2u, 7u})
+            bindings[i].stageFlags |= VK_SHADER_STAGE_COMPUTE_BIT;
     VK_TRY(vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &frameLayout));
     const VkDescriptorPoolSize sizes[] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, frameCount},
@@ -234,7 +238,8 @@ VkResult Resources::init(VkCommandBuffer cmd, uint32_t frameCount, const assets:
     const uint32_t pixel = 0xffffffff;
     VK_TRY(stageImage(cmd, whiteSource, white, {1, 1}, VK_FORMAT_R8G8B8A8_UNORM, &pixel,
                       sizeof(pixel)));
-    auto sky = bake_environment(panorama);
+    analyticSky = panorama == nullptr;
+    auto sky    = bake_environment(panorama);
     VK_TRY(stageImage(cmd, skySource, environment,
                       {skyWidth(panorama), skyWidth(panorama) / 2 * skyBands}, hdrFormat,
                       sky.data(), sky.size() * sizeof(uint16_t)));
@@ -270,14 +275,18 @@ VkResult Resources::initFrame(FrameResources& frame) {
 }
 
 VkResult Resources::bindProbes(FrameResources& frame,
-                               const std::shared_ptr<const engine::ProbeVolume>& volume) {
+                               const std::shared_ptr<const engine::ProbeVolume>& volume,
+                               const std::shared_ptr<ProbeUpload>& live) {
     // Only the owner of this retired slot changes its descriptor. Both slots
     // can reference the same immutable, device-local upload while in flight.
-    if (frame.probeDescriptor && (frame.probes ? frame.probes->source == volume : !volume)) {
+    if (volume && live) return VK_ERROR_INITIALIZATION_FAILED;
+    const bool same =
+        volume ? frame.probes && frame.probes->source == volume : frame.probes == live;
+    if (frame.probeDescriptor && same) {
         if (frame.probes && frame.probes->pending) uploadsPending = true;
         return VK_SUCCESS;
     }
-    std::shared_ptr<ProbeUpload> next;
+    std::shared_ptr<ProbeUpload> next = live;
     if (volume) {
         next = latestProbes.lock();
         if (!next || next->source != volume) {
@@ -891,8 +900,9 @@ VkResult Resources::updateCamera(Buffer& camera, const engine::Camera& eye, floa
         temporal,
         {},
         {}};
-    if (lighting.probes) {
-        const auto& grid     = lighting.probes->grid();
+    const auto* rays = lighting.probe_rays;
+    if (lighting.probes || (rays && rays->update)) {
+        const auto& grid     = lighting.probes ? lighting.probes->grid() : rays->settings.grid;
         frame.probeOrigin[0] = grid.origin.x;
         frame.probeOrigin[1] = grid.origin.y;
         frame.probeOrigin[2] = grid.origin.z;

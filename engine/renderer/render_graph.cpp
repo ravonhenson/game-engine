@@ -20,7 +20,8 @@ bool supports(const Resource& r, Access a) {
                    f == Format::mask;
         case depthRead:
         case depthWrite: return f == Format::depth;
-        case sample: return f != Format::buffer;
+        case sample:
+        case computeSample: return f != Format::buffer;
         case transferRead: return true;
         case present:
         case acquired: return f == Format::surface && r.lifetime == Lifetime::external;

@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <vector>
 
 #include "engine/probe_volume.h"
@@ -28,6 +29,11 @@ struct ProbeRaySettings {
     uint32_t seed = 1, pass = 0;  // pass selects a fresh rotation. Zero is the first CPU fill.
     float max_distance = std::numeric_limits<float>::max();
     uint8_t mask       = 0xff;  // Intersect an object only when (mask & draw.ray_mask) != 0.
+    // Each pass can rotate the same sampling sequence without changing the volume.
+    bool compatible(const ProbeRaySettings& other) const {
+        return grid == other.grid && mask == other.mask && seed == other.seed &&
+               max_distance == other.max_distance;
+    }
 };
 
 // Same layout as the compute output. Probe-major, then lane within the probe.
@@ -50,9 +56,31 @@ struct ProbeRayCapture {
     // Exact normalized input to each GPU query, for independent CPU replay.
     std::vector<Vec3> directions;
 };
+// Radiance reaching the probe along one ray, before convolution and blending.
+// A negative distance denotes sky. On a hit, light is reflected sunlight and
+// local light. The surface's own radiance is kept separate from that reflection.
+struct alignas(16) ProbeRadiance {
+    Vec3 light{};
+    float distance = -1;
+    Vec3 emission{};
+    float padding{};
+    bool operator==(const ProbeRadiance&) const = default;
+};
+struct ProbeUpdateCapture {
+    std::vector<ProbeRadiance> rays;
+    std::shared_ptr<const ProbeVolume> volume;  // After blending, as used for this frame.
+};
+struct ProbeUpdate {
+    static constexpr float history_weight = .97f;
+    bool reset_history{};            // First observation of a new scene on the same grid.
+    ProbeUpdateCapture* readback{};  // Optional synchronous diagnostics only.
+};
 struct ProbeRayRequest {
     ProbeRaySettings settings;
     // Null keeps the results on the GPU. Diagnostic readback waits for this submission.
     ProbeRayCapture* readback{};
+    // Null traces intersections only. An update lights them and supplies the
+    // live volume to the current frame. Do not also supply Lighting::probes.
+    const ProbeUpdate* update{};
 };
 }  // namespace engine

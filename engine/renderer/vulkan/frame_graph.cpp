@@ -55,7 +55,10 @@ State state(Access a, bool depth) {
                 VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
                 VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
         case sample:
-            return {VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+        case computeSample:
+            return {a == sample ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+                                : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
                     depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
                           : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         case transferRead:
@@ -155,6 +158,16 @@ FrameGraph::Program FrameGraph::compile(Key key, const Image& env) const {
     const auto output = resource(window, "Swapchain", external, display, acquired);
     std::vector<Use> finish{{output, Access::present}};
     if (key.scene) {
+        const auto frame = input(camera, "Camera and lights", uniformRead);
+        const auto sky   = resource(Source::environment, "Environment", persistent,
+                                    {Format::hdr, env.extent.width, env.extent.height}, sample);
+        const auto table =
+            key.lights ? input(lightTable, "Local lights", fragmentRead) : ResourceId::invalid;
+        // The previous submission can still be reading the alternate volume.
+        // The slot wait covers earlier uses, including the preceding fragment pass.
+        const auto probes = key.probes ? input(probeVolume, "Diffuse probes",
+                                               key.update ? computeRead : fragmentRead)
+                                       : ResourceId::invalid;
         const auto joints =
             key.poses ? input(poses, "Joint palette", vertexRead) : ResourceId::invalid;
         if (key.rayDispatch) {
@@ -181,7 +194,34 @@ FrameGraph::Program FrameGraph::compile(Key key, const Image& env) const {
             std::vector<Use> trace{
                 {top, rayQueryRead}, {materials, computeRead}, {hits, computeWrite}};
             if (key.poses) trace.push_back({deformed, computeRead});
-            pass(Operation::traceProbes, "Trace probe rays", std::move(trace), !key.rayReadback);
+            pass(Operation::traceProbes, "Trace probe rays", std::move(trace),
+                 !key.rayReadback && !key.update);
+            if (key.update) {
+                const auto maps     = input(rayMaterials, "Probe materials", computeRead);
+                const auto radiance = input(rayRadiance, "Probe radiance", undefined);
+                std::vector<Use> shade{{top, rayQueryRead},     {materials, computeRead},
+                                       {maps, computeRead},     {hits, computeRead},
+                                       {frame, uniformRead},    {sky, computeSample},
+                                       {radiance, computeWrite}};
+                if (key.lights) shade.push_back({table, computeRead});
+                if (key.poses) {
+                    shade.push_back({joints, computeRead});
+                    shade.push_back({deformed, computeRead});
+                }
+                pass(Operation::lightProbes, "Light probe hits", std::move(shade));
+                std::vector<Use> blend{
+                    {hits, computeRead}, {radiance, computeRead}, {probes, computeWrite}};
+                if (key.probeHistory)
+                    blend.push_back({input(previousVolume, "Previous diffuse probes", computeWrite),
+                                     computeRead});
+                pass(Operation::blendProbes, "Blend probe volume", std::move(blend));
+                if (key.updateReadback) {
+                    const auto out = input(volumeCapture, "Probe lighting diagnostics", undefined);
+                    pass(Operation::readUpdate, "Read probe lighting",
+                         {{radiance, transferRead}, {probes, transferRead}, {out, transferWrite}});
+                    finish.push_back({out, hostRead});
+                }
+            }
             if (key.rayReadback) {
                 const auto out = input(rayCapture, "Probe diagnostics", undefined);
                 pass(Operation::readRays, "Read probe hits",
@@ -189,9 +229,6 @@ FrameGraph::Program FrameGraph::compile(Key key, const Image& env) const {
                 finish.push_back({out, hostRead});
             }
         }
-        const auto frame = input(camera, "Camera and lights", uniformRead);
-        const auto sky   = resource(Source::environment, "Environment", persistent,
-                                    {Format::hdr, env.extent.width, env.extent.height}, sample);
         const auto atlas =
             resource(shadow, "Shadow atlas", transient, {Format::depth, shadowSize, shadowSize});
         const auto z =
@@ -301,8 +338,6 @@ FrameGraph::Program FrameGraph::compile(Key key, const Image& env) const {
             geometry.push_back({pre, depthWrite});
             pass(Operation::depth, "Depth prepass", std::move(geometry));
         }
-        const auto table =
-            key.lights ? input(lightTable, "Local lights", fragmentRead) : ResourceId::invalid;
         auto hz = ResourceId::invalid;
         if (key.clustered || key.occlusion) {
             hz = input(pyramid, "Depth pyramid", undefined);
@@ -349,8 +384,7 @@ FrameGraph::Program FrameGraph::compile(Key key, const Image& env) const {
             }
         }
         if (key.lights) inputs.push_back({table, fragmentRead});
-        if (key.probes)
-            inputs.push_back({input(probeVolume, "Diffuse probes", fragmentRead), fragmentRead});
+        if (key.probes) inputs.push_back({probes, fragmentRead});
         if (key.shadows) inputs.push_back({atlas, sample});
         inputs.push_back({sky, sample});
         inputs.push_back({target, colorWrite});
@@ -500,19 +534,21 @@ VkResult FrameGraph::prepare(Resources& r, FrameResources& frame, const Instanci
                                 .priorDepth    = geometry.usesHistory(),
                                 .geometryStats = geometry.enabled && geometry.measured,
                                 .history       = history,
-                                .previous      = history && historySubmission_ && currentShading_ == previousShading_ &&
-                                            matches(prior),
-                                .recycled         = history && dest.written && matches(dest),
-                                .lights           = !lighting.points.empty() || !lighting.spots.empty(),
-                                .probes           = bool(lighting.probes),
-                                .reuseDepth       = clusters.reuseDepth,
-                                .clustered        = clusters.active(),
-                                .clusterStats     = clusters.measured,
-                                .linear           = linear.handle != VK_NULL_HANDLE,
-                                .rayDispatch      = rays != nullptr,
-                                .raySkin          = rays && rays->stats.skinned_vertices,
-                                .acceleration     = rays && rays->stats.built_top,
-                                .rayReadback      = rays && rays->stats.readback,
+                                .previous     = history && historySubmission_ && continuous(lighting) && matches(prior),
+                                .recycled     = history && dest.written && matches(dest),
+                                .lights       = !lighting.points.empty() || !lighting.spots.empty(),
+                                .probes       = bool(lighting.probes) || (rays && rays->stats.updated),
+                                .reuseDepth   = clusters.reuseDepth,
+                                .clustered    = clusters.active(),
+                                .clusterStats = clusters.measured,
+                                .linear       = linear.handle != VK_NULL_HANDLE,
+                                .rayDispatch  = rays != nullptr,
+                                .raySkin      = rays && rays->stats.skinned_vertices,
+                                .acceleration = rays && rays->stats.built_top,
+                                .rayReadback  = rays && rays->stats.readback,
+                                .update       = rays && rays->stats.updated,
+                                .probeHistory = rays && rays->stats.history_submission,
+                                .updateReadback   = rays && rays->stats.update_readback,
                                 .taa              = taa,
                                 .temporalPrevious = taa && temporal.has(TemporalUniforms::hasHistory),
                                 .temporalRecycled = taa && nextTemporal.written,
@@ -590,6 +626,10 @@ VkResult FrameGraph::prepare(Resources& r, FrameResources& frame, const Instanci
             case Source::rayObjects: stream = &rays->objects; break;
             case Source::rayHits: stream = &rays->hits; break;
             case Source::rayCapture: stream = &rays->readback; break;
+            case Source::rayMaterials: stream = &rays->materials; break;
+            case Source::rayRadiance: stream = &rays->radiance; break;
+            case Source::previousVolume: stream = &rays->previous->buffer; break;
+            case Source::volumeCapture: stream = &rays->updateReadback; break;
             case Source::probeVolume: stream = &frame.probes->buffer; break;
             case Source::pyramid: stream = &clusters.hierarchy; break;
             case Source::clusterLists: stream = &clusters.lists; break;

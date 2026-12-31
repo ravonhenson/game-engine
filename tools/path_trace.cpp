@@ -17,6 +17,7 @@
 #ifdef PATH_VULKAN
 #include "probe_compare.h"
 #include "probe_ray_compare.h"
+#include "probe_update_compare.h"
 #endif
 
 namespace {
@@ -32,7 +33,7 @@ constexpr auto usage =
     "[--size 320x180] [--view 1] [--samples 64] [--bounces 4] [--batch 16] [--seed 1] "
     "[--threads N] [--grid 1|2|4|8] [--exposure 1] [--studio] [--compare] [--no-validation] "
     "[--probes] [--probe-passes 1] [--probe-resolution 10] [--probe-frames N] [--checkpoints] "
-    "[--probe-rays] [--ray-pass 0] [--ray-decode-alpha] [--output NEW_DIR]";
+    "[--live-probes] [--probe-rays] [--ray-pass 0] [--ray-decode-alpha] [--output NEW_DIR]";
 uint32_t number(std::string_view str, uint32_t min = 1, uint32_t max = UINT32_MAX) {
     uint32_t n{};
     const auto end    = str.data() + str.size();
@@ -46,7 +47,7 @@ struct Options {
     Settings settings;
     unsigned workers = 0, samples = 64, batch = 16, view = 1;
     bool studio = false, compare = false, checkpoints = false, validation = true;
-    bool probes = false, probeRays = false, decodeAlpha = false;
+    bool probes = false, probeRays = false, decodeAlpha = false, liveProbes = false;
     uint32_t rayPass     = 0;
     uint32_t probePasses = 1, probeResolution = 10, probeFrames = 0;
     float exposure = 1;
@@ -63,7 +64,9 @@ struct Options {
             else if (flag == "--compare")
                 compare = true;
             else if (flag == "--ray-decode-alpha")
-                decodeAlpha = probeRays = true;
+                decodeAlpha = true;
+            else if (flag == "--live-probes")
+                liveProbes = true;
             else if (flag == "--probe-rays")
                 probeRays = true;
             else if (flag == "--probes")
@@ -121,7 +124,16 @@ struct Options {
             } else
                 throw std::invalid_argument(usage);
         }
-        if (!probeRays && (resolutionGiven || probeFrames)) probes = compare = true;
+        if (decodeAlpha && !liveProbes) probeRays = true;
+        if (liveProbes) {
+            if (probeRays || probes)
+                throw std::invalid_argument(
+                    "Use --live-probes separately from --probes, --probe-passes and --probe-rays");
+            if (probeFrames > UINT32_MAX - 27) throw std::invalid_argument("Too many probe frames");
+            if (!probeFrames) probeFrames = 120;
+            probes = compare = true;
+        } else if (!probeRays && (resolutionGiven || probeFrames))
+            probes = compare = true;
         if (probeRays && (compare || checkpoints || settings.pixel_grid))
             throw std::invalid_argument(
                 "--probe-rays compares intersections. Run --probes or camera comparisons "
@@ -131,7 +143,8 @@ struct Options {
         if (!compare && !probeRays && !validation)
             throw std::invalid_argument("--no-validation requires --compare or --probe-rays");
 #ifndef PATH_VULKAN
-        if (probeRays) throw std::invalid_argument("--probe-rays requires a graphics build");
+        if (probeRays || liveProbes)
+            throw std::invalid_argument("GPU probe rays require a graphics build");
         if (compare) throw std::invalid_argument("--compare requires a graphics build");
 #endif
         if (compare && !settings.pixel_grid) settings.pixel_grid = 1;
@@ -147,7 +160,9 @@ struct Options {
                 throw std::runtime_error("Output directory already exists");
             return output;
         }
-        const fs::path root = probeRays ? "build/benchmarks/probe-rays" : "build/benchmarks/path";
+        const fs::path root = liveProbes  ? "build/benchmarks/probe-lighting"
+                              : probeRays ? "build/benchmarks/probe-rays"
+                                          : "build/benchmarks/path";
         fs::create_directories(root);
         for (unsigned i = 1; i < 100000; ++i) {
             const auto next = root / ("run-" + std::to_string(i));
@@ -296,6 +311,10 @@ int run(const Options& o) {
                                : "   jittered")
               << "\n"
               << std::flush;
+    size_t decodedAlpha = 0;
+#ifdef PATH_VULKAN
+    if (o.decodeAlpha) decodedAlpha = rays::decodeAlpha(scene);
+#endif
     const auto loaded = seconds(start);
     std::optional<Capture> gpu;
 #ifdef PATH_VULKAN
@@ -307,7 +326,13 @@ int run(const Options& o) {
             programs            = sandbox::programs;
             lighting.light_mode = LightMode::clustered;
         }
-        renderer.emplace(scene, panorama, camera, s, o.validation, programs, o.probeFrames != 0);
+        renderer.emplace(scene, panorama, camera, s, o.validation, programs, o.probeFrames != 0,
+                         o.liveProbes);
+        if (o.liveProbes && !renderer->stats().ray_queries) {
+            std::cerr << "Vulkan ray queries unavailable. Ordinary rendering and --probes remain "
+                         "available.\n";
+            return 77;
+        }
         gpu = renderer->baseline(lighting);
         if (!o.probes) renderer.reset();
     }
@@ -333,7 +358,10 @@ int run(const Options& o) {
     if (o.workers) command << " --threads " << o.workers;
     if (o.studio) command << " --studio";
     if (o.compare) command << " --compare";
-    if (o.probes)
+    if (o.decodeAlpha) command << " --ray-decode-alpha";
+    if (o.liveProbes)
+        command << " --live-probes --probe-resolution " << o.probeResolution;
+    else if (o.probes)
         command << " --probes --probe-passes " << o.probePasses << " --probe-resolution "
                 << o.probeResolution;
     if (o.probeFrames) command << " --probe-frames " << o.probeFrames;
@@ -351,11 +379,15 @@ int run(const Options& o) {
            std::to_string(stats.textures) + " textures   " + std::to_string(stats.texture_bytes) +
            " texture bytes   " + std::to_string(stats.skipped_degenerate) +
            " degenerate triangles skipped");
+    if (o.decodeAlpha)
+        report("Decoded BC3 alpha maps for CPU and GPU " + std::to_string(decodedAlpha));
     report("Load " + std::to_string(loaded) + " s   build " + std::to_string(built) + " s");
     for (const auto& note : stats.notes)
         report("Note: " + note);
     if (!lighting.points.empty() || !lighting.spots.empty())
-        report("Note: the tracer checks local light shadows. Vulkan local lights are unshadowed.");
+        report(
+            "The tracer and GPU probe hits check local shadows. Camera surfaces still receive "
+            "unshadowed local lights.");
     if (stats.light_triangles)
         report("Note: the baseline Vulkan renderer has no illumination from emissive triangles.");
     if (gpu)
@@ -366,18 +398,27 @@ int run(const Options& o) {
     if (o.probes) {
         const auto grid = fitProbes(info, o.probeResolution);
         const ProbeSettings fill{o.probePasses, s.seed, s.bounces};
-        const auto begin   = Clock::now();
-        auto volume        = tracer.fill_probes(grid, lighting, fill);
+        const auto begin = Clock::now();
+        LiveProbes live;
+        if (o.liveProbes)
+            live = reference::live::study(*renderer, lighting, tracer, grid, s.seed, o.probeFrames,
+                                          o.workers, root);
+        auto volume        = o.liveProbes ? live.last : tracer.fill_probes(grid, lighting, fill);
         const auto elapsed = seconds(begin);
         std::ostringstream summary;
         summary << std::setprecision(9) << "Probes " << grid.counts[0] << "x" << grid.counts[1]
                 << "x" << grid.counts[2] << "   origin " << grid.origin.x << " " << grid.origin.y
                 << " " << grid.origin.z << "   spacing " << grid.spacing << "   bytes "
-                << volume->data().size_bytes() << "   passes " << fill.passes << "   rays/pass "
-                << uint64_t(grid.size()) * ProbeSettings::rays_per_probe << "   fill " << elapsed
-                << " s";
+                << volume->data().size_bytes() << "   passes "
+                << (o.liveProbes ? live.updates : fill.passes) << "   rays/pass "
+                << uint64_t(grid.size()) * ProbeSettings::rays_per_probe
+                << (o.liveProbes ? "   study " : "   fill ") << elapsed << " s";
         report(summary.str());
-        measured.emplace().capture(*renderer, lighting, std::move(volume), root, o.probeFrames);
+        measured.emplace().capture(*renderer, lighting, std::move(volume), root,
+                                   o.liveProbes ? 0 : o.probeFrames,
+                                   o.liveProbes ? &live : nullptr);
+        if (o.liveProbes)
+            report("Live HDR matched both captured volumes exactly. Timings exclude diagnostics.");
         renderer.reset();
     }
 #endif

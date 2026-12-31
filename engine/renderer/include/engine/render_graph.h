@@ -33,6 +33,7 @@ enum class Access {
     depthWrite,
     depthRead,  // Read-only attachment tests and shader reads, including compute.
     sample,
+    computeSample,
     transferRead,
     present,
     uniformRead,

@@ -144,6 +144,9 @@ struct ProbeRayStats {
     uint64_t
         surface_bytes_written{};  // Host writes to the probe direction basis and surface table.
     uint64_t bottom_bytes{}, top_bytes{}, scratch_bytes{}, hit_bytes{};
+    bool updated{}, update_readback{};
+    uint64_t history_submission{};  // Zero initializes directly from this observation.
+    uint64_t direction_bytes{}, radiance_bytes{}, volume_bytes{};  // Per active buffer.
 };
 struct RendererStats {
     bool ray_queries = false;

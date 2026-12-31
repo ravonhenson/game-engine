@@ -36,7 +36,8 @@ class Raster {
 public:
     Raster(const engine::trace::Scene& scene, const char* panorama, const engine::Camera& eye,
            const engine::trace::Settings& s, bool validation,
-           std::span<const engine::EffectProgram> styles = {}, bool timing = false)
+           std::span<const engine::EffectProgram> styles = {}, bool timing = false,
+           bool live = false)
         : camera(eye),
           settings(s),
           sky(scene.panorama.pixels.empty() ? nullptr : &scene.panorama),
@@ -44,15 +45,29 @@ public:
           height(s.height * s.pixel_grid) {
         engine::RendererOptions options;
         options.validation = validation;
+        options.probe_rays = live;
         if (!app.open(int(width), int(height), "Reference lighting comparison", styles, nullptr,
                       panorama, options))
             throw std::runtime_error("Cannot open the Vulkan comparison renderer");
+        if (live && !app.stats().ray_queries) return;
         if (timing && !app.enable_profiling(engine::profile::Detail::graph))
             throw std::runtime_error("GPU graph timestamps unavailable");
         const auto device = app.stats();
         checkSize(device.width, device.height);
         draws = app.upload_scene(scene);
         if (draws.empty()) throw std::runtime_error(app.asset_error());
+    }
+    engine::profile::RendererStats stats() const { return app.stats(); }
+    std::vector<engine::profile::Frame> drain() {
+        std::vector<engine::profile::Frame> frames;
+        if (!app.drain_profiles(frames)) throw std::runtime_error("GPU timing drain failed");
+        return frames;
+    }
+    void submit(engine::Lighting lighting, engine::Input& input) {
+        if (!app.poll(input) || !app.render(camera, draws, {}, lighting))
+            throw std::runtime_error("Probe timing interrupted");
+        const auto device = app.stats();
+        checkSize(device.width, device.height);
     }
     void preview(engine::Lighting lighting, const std::string& file) {
         if (!app.render(camera, draws, {}, lighting, file.c_str()))
@@ -123,17 +138,13 @@ public:
         engine::Input input;
         for (uint64_t i = 0; i < warm + uint64_t(frames) * 2; ++i) {
             lighting.probes = (i & 1) ? probes : nullptr;
-            if (!app.poll(input) || !app.render(camera, draws, {}, lighting))
-                throw std::runtime_error("Probe timing interrupted");
+            submit(lighting, input);
             const auto stats = app.stats();
-            checkSize(stats.width, stats.height);
             if (stats.submitted != start + i + 1)
                 throw std::runtime_error("Missed probe timing frame");
             collect(stats.frame);
         }
-        std::vector<engine::profile::Frame> pending;
-        if (!app.drain_profiles(pending)) throw std::runtime_error("GPU timing drain failed");
-        for (const auto& result : pending)
+        for (const auto& result : drain())
             collect(result);
         if (accepted != uint64_t(frames) * 2)
             throw std::runtime_error("Incomplete probe timing sequence");

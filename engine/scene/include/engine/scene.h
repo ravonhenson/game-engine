@@ -125,7 +125,7 @@ struct Lighting {
     // Optional static, scene-linear indirect light. Reuse this snapshot until the next fill.
     std::shared_ptr<const ProbeVolume> probes{};
     LightingView lighting_view = LightingView::beauty;
-    // Borrowed through render(). Optional ray traversal, independent of the static volume.
+    // Borrowed through render(). Trace only, or update a live volume instead of probes.
     const ProbeRayRequest* probe_rays{};
     uint32_t shadow_passes() const { return shadows ? (cascaded_shadows ? 3u : 1u) : 0u; }
 };

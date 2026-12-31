@@ -76,6 +76,12 @@ public:
     // to isolate traversal error from differences in shader math.
     std::vector<ProbeRayHit> trace_probe_rays(const ProbeRaySettings& settings,
                                               std::span<const Vec3> directions = {}) const;
+    // CPU reference for the live first-hit lighting pass. No feedback, extra
+    // emitter samples or camera effects. Accepts the renderer's optional primary.
+    std::vector<ProbeRadiance> light_probe_rays(const ProbeRaySettings& settings,
+                                                const Lighting& lighting,
+                                                std::span<const Vec3> directions = {},
+                                                PointLight primary               = {}) const;
     // Offline ground truth input for the real-time lookup. Each pass traces
     // 64 directions at every center without reading or modifying the film.
     std::shared_ptr<const ProbeVolume> fill_probes(const ProbeGrid& grid, const Lighting& lighting,
@@ -85,6 +91,14 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// Replay one live convolution and temporal update independently of traversal.
+// Pass a previous snapshot only for matching history. Null starts a cold volume.
+std::shared_ptr<const ProbeVolume> blend_probe_rays(const ProbeRaySettings& settings,
+                                                    std::span<const ProbeRadiance> observations,
+                                                    std::span<const Vec3> directions = {},
+                                                    const ProbeVolume* previous      = nullptr,
+                                                    unsigned workers                 = 1);
 
 // Use the same world directions as trace_probe_rays and the offline fill.
 std::array<Vec3, ProbeRaySettings::rays_per_probe> probe_directions(

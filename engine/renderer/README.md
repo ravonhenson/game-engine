@@ -317,7 +317,7 @@ Use [the six-scene comparison](../../docs/RENDER_BENCHMARKS.md#diffuse-probe-mea
 
 ## GPU probe rays
 
-[DDGI step 2](../../docs/RENDERER_ROADMAP.md#ddgi-build-order) traces first intersections. It leaves the lit frame and any supplied `ProbeVolume` unchanged. Hit lighting, the 0.97 history blend and feedback are subsequent steps. The [ray inspector](../../docs/RENDER_BENCHMARKS.md#probe-ray-measurements) compares the actual query records with the CPU tracer.
+[DDGI step 2](../../docs/RENDERER_ROADMAP.md#ddgi-build-order) traces first intersections. By default this leaves the lit frame and any supplied `ProbeVolume` unchanged. Attach a [live update](#live-probe-lighting) for hit lighting and the 0.97 history blend. The [ray inspector](../../docs/RENDER_BENCHMARKS.md#probe-ray-measurements) compares the actual query records with the CPU tracer.
 
 ### Opting in
 
@@ -357,7 +357,53 @@ The [compute shader](shaders/probe_rays.comp) runs one group of 64 lanes for eve
 
 [ProbeRayHit](include/engine/probe_rays.h) is 48 bytes. Index `probe * 64 + lane` uses the grid's X-fastest order. A negative distance is a miss within the requested range. A hit contains world distance, the world geometric normal facing the probe, original winding, ray mask, draw and source triangle indices, object and material IDs and weights for vertices 1 and 2. The remaining weight is `1 - u - v`. Population entries follow ordinary draws. Repeated placements retain their own object IDs. Assign stable IDs in application data when identity must survive submission reordering.
 
-The hit buffer costs 3,072 bytes per probe per active slot and must fit the device's storage buffer range. Capture adds 12 bytes per ray for directions plus staging and CPU copies. Inspect `stats().probe_rays` for the last submitted counts, builds, buffer sizes, skinned vertices, surface writes and descriptor updates. `PathTracer::trace_probe_rays` accepts the same settings and optional captured directions. It leaves the camera film unchanged. For animated comparisons, freeze the CPU snapshot to the submitted pose as in the [GPU tests](../../tests/probe_ray_rendering.cpp).
+The hit buffer costs 3,072 bytes per probe per active slot and must fit the device's storage buffer range. Capture or a live update adds 12 bytes per ray for directions. Only capture also needs staging and CPU copies. Inspect `stats().probe_rays` for the last submitted counts, builds, buffer sizes, skinned vertices, surface writes and descriptor updates. `PathTracer::trace_probe_rays` accepts the same settings and optional captured directions. It leaves the camera film unchanged. For animated comparisons, freeze the CPU snapshot to the submitted pose as in the [GPU tests](../../tests/probe_ray_rendering.cpp).
+
+## Live probe lighting
+
+[DDGI step 3](../../docs/RENDERER_ROADMAP.md#ddgi-build-order) adds two compute passes after [tracing](#gpu-probe-rays). The current frame reads the resulting volume directly. [Measurements and reproduction commands](../../docs/RENDER_BENCHMARKS.md#live-probe-measurements) compare the first update, accumulated lighting and the path tracer.
+
+### Requesting a live update
+
+Open with `RendererOptions::probe_rays = true` as [above](#opting-in). A caller can pass an optional fixed volume in `light.probes` for machines without ray queries. A null fallback keeps the usual diffuse sky.
+
+```cpp
+bool drawLive(engine::Engine& app, const engine::Camera& camera,
+              std::span<const engine::Draw> draws, const engine::InstanceScene& actors,
+              engine::Lighting light, engine::ProbeGrid grid, uint32_t rotation,
+              bool newScene) {
+    engine::ProbeUpdate update;
+    update.reset_history = newScene;
+    engine::ProbeRayRequest query{{grid, 156, rotation}, nullptr, &update};
+    light.probe_rays = nullptr;
+    if (app.stats().ray_queries) {
+        light.probes.reset();
+        light.probe_rays = &query;
+    }
+    return app.render(camera, draws, {}, light, nullptr, actors);
+}
+```
+
+Advance the rotation after each accepted update. Omitting `query.update` keeps the intersection-only behavior. Supplying both a live update and a fixed volume fails before drawing. The two optional output pointers have independent costs. `query.readback` returns intersections and directions. `update.readback` returns the 64 [radiance records](include/engine/probe_rays.h) per probe and an immutable snapshot of the blended volume. Leave both null during play to avoid copies and CPU waits.
+
+### Light the hit points
+
+[Light probe hits](shaders/probe_light.comp) uses the first intersection and the original ray direction. It interpolates attributes on the source triangle, transforms the normal and tangent including skinning, and samples the base color, metallic-roughness, normal and emissive maps at mip zero. The outgoing direction points back to the probe. The surface returns its own emission and the diffuse and GGX response to direct illumination. Unlit geometry occludes without contributing radiance. Misses sample the analytic sky or the source panorama at the requested environment strength.
+
+The live hit shader and its CPU replay soften the transition to the geometric normal near grazing angles. A tiny interpolation or texture decode difference can otherwise flip the sign of the dot product between the shading normal and the direction back to the probe. Between 0 and 0.025, the two direct-light evaluations blend with a smoothstep weight. Blending responses keeps each channel between the two endpoint values. The independent camera path tracer retains its original shading.
+
+The shader considers the sun, the single point light and all submitted points and spots. A hit can be behind the camera or outside every screen cluster. [Local attenuation and cone weights](shaders/punctual.glsl) are shared with raster shading. Each contributing local light gets a visibility query ending at the light. Sun queries obey `Lighting::shadows`. A geometric-normal offset limits self-intersection. Masked, blended and non-shadow-casting surfaces remain [ray query candidates](https://docs.vulkan.org/spec/latest/chapters/raytraversal.html) so a shadow ray can reject them. The visibility tests affect probe lighting only. The camera still uses the existing direct-light and reflection paths.
+
+### Accumulation and lifetime
+
+[Blend probe volume](shaders/probe_blend.comp) stages the 64 observations in workgroup memory. One group writes each probe. The 6×6 map stores normalized cosine-weighted sky, reflected light and emission separately. The 12×12 map stores mean distance and mean squared distance with cosine-to-the-32nd weights. Misses and longer paths use twice the grid spacing for distance. The shader clamps the second moment to at least the squared mean to avoid negative variance from rounding.
+
+Each field starts at its first observation. Subsequent updates use `0.97 × previous + 0.03 × observation`. The [frame graph](vulkan/frame_graph.cpp) orders tracing, shading and blending before the [shared lookup](shaders/probes.glsl) in realistic, toon and zine materials. History participates in the blend only. Illumination from previous probes at the ray hit is [step 4](../../docs/RENDERER_ROADMAP.md#ddgi-build-order).
+
+- The renderer [alternates two volumes](vulkan/probe_update.cpp) even with one frame in flight. Queue acceptance advances history. A rejected submission leaves it intact. Slot ownership and compute barriers protect buffers still in use.
+- A different origin, spacing, dimensions, seed, mask or ray limit starts fresh. A successfully submitted frame without a live update breaks the sequence. Camera cuts affect screen history only. For a new scene on the same grid, set `update.reset_history` for its first accepted update.
+- `stats().probe_rays.history_submission` identifies the source submission, or zero on initialization. Each active slot uses 64 × (48 hit + 12 direction + 32 radiance) bytes per probe. Each of the two volumes adds 2,880 bytes per probe. These figures exclude acceleration structures, material data, allocation overhead and optional diagnostics.
+- [CPU replay](path/probe_fill.cpp) can shade the captured directions independently with `PathTracer::light_probe_rays`. Passing the GPU observations to `trace::blend_probe_rays` instead isolates convolution and history errors from material and intersection differences. See the [CPU](../../tests/probe_update_reference.cpp) and [Vulkan](../../tests/probe_update_rendering.cpp) tests.
 
 ## Directional shadows
 

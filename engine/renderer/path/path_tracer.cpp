@@ -224,6 +224,13 @@ std::vector<ProbeRayHit> PathTracer::trace_probe_rays(const ProbeRaySettings& se
                                                       std::span<const Vec3> directions) const {
     return detail::traceProbes(impl_->world, impl_->workers, settings, directions);
 }
+std::vector<ProbeRadiance> PathTracer::light_probe_rays(const ProbeRaySettings& settings,
+                                                        const Lighting& lighting,
+                                                        std::span<const Vec3> directions,
+                                                        PointLight primary) const {
+    return detail::lightProbes(impl_->world, impl_->workers, settings, lighting, directions,
+                               primary);
+}
 Image PathTracer::image(Layer layer) const {
     const uint32_t n = stats().samples;
     if (!n) return {};

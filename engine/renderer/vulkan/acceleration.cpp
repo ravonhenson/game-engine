@@ -213,7 +213,7 @@ VkResult RayFrame::prepareTop(Resources& r,
 
 VkResult RayFrame::prepare(Resources& r, std::span<const engine::Draw> draws,
                            const engine::InstanceScene& population,
-                           const engine::ProbeRayRequest& request) {
+                           const engine::ProbeRayRequest& request, const ProbeHistory& history) {
     const auto& config = request.settings;
     const auto& grid   = config.grid;
     stats              = {};
@@ -229,8 +229,10 @@ VkResult RayFrame::prepare(Resources& r, std::span<const engine::Draw> draws,
         return VK_ERROR_FEATURE_NOT_PRESENT;
     stats.instances = uint32_t(draws.size() + population.instances.size());
     static_assert(engine::ProbeRaySettings::rays_per_probe == 64);
-    stats.hit_bytes   = VkDeviceSize(stats.probes) * 64 * sizeof(engine::ProbeRayHit);
-    stats.readback    = request.readback != nullptr;
+    stats.hit_bytes = VkDeviceSize(stats.probes) * 64 * sizeof(engine::ProbeRayHit);
+    stats.readback  = request.readback != nullptr;
+    stats.updated   = request.update != nullptr;
+    if (stats.readback || stats.updated) stats.direction_bytes = captureBytes() - stats.hit_bytes;
     const auto& basis = engine::ProbeRaySettings::basis();
     static_assert(sizeof(basis) == 64 * 3 * sizeof(float));
     const auto bytes = sizeof(basis) + stats.instances * sizeof(RayObject);
@@ -243,25 +245,27 @@ VkResult RayFrame::prepare(Resources& r, std::span<const engine::Draw> draws,
                    config.pass,
                    config.max_distance,
                    config.mask,
-                   uint32_t(stats.readback),
+                   uint32_t(stats.direction_bytes != 0),
                    0};
 
     std::vector<Source> unique;
     std::unordered_map<uint64_t, uint32_t> meshIndex;
-    std::unordered_map<VkImageView, uint32_t> maskIndex;
+    std::unordered_map<VkImageView, uint32_t> imageIndex;
     std::vector<VkDescriptorImageInfo> textures;
     std::vector<VkAccelerationStructureInstanceKHR> instances;
     std::vector<RayObject> table;
+    std::vector<HitMaterial> shading;
+    if (stats.updated) shading.reserve(stats.instances);
     std::vector<uint32_t> refs;
     instances.reserve(stats.instances);
     table.reserve(stats.instances);
     refs.reserve(stats.instances);
-    auto maskTexture = [&](VkImageView view) {
-        const auto [it, added] = maskIndex.try_emplace(view, uint32_t(textures.size()));
+    auto imageSlot = [&](VkImageView view) {
+        const auto [it, added] = imageIndex.try_emplace(view, uint32_t(textures.size()));
         if (added) textures.push_back({r.nearest, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
         return it->second;
     };
-    maskTexture(r.white.view);
+    imageSlot(r.white.view);
     auto place = [&](const engine::Draw& draw, const engine::Mat4& m, engine::ObjectId object,
                      uint32_t pose = UINT32_MAX) -> bool {
         const auto& mesh = r.mesh(draw.mesh);
@@ -285,10 +289,31 @@ VkResult RayFrame::prepare(Resources& r, std::span<const engine::Draw> draws,
         instance.instanceCustomIndex = uint32_t(table.size());
         instance.mask                = draw.ray_mask;
         const bool opaque            = mat.alpha.mode == engine::AlphaMode::opaque;
-        instance.flags               = opaque ? VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR : 0;
-        const auto texture           = opaque ? 0u : maskTexture(r.baseColor(mat.texture.id));
-        const uint32_t flags         = uint32_t(mat.alpha.mode) | (mat.vertex_colors ? 4u : 0u) |
-                               (uint32_t(draw.ray_mask) << 8u);
+        // Primary rays see every surface. Leave non-casters as candidates
+        // so a shadow query can skip them without slowing opaque casters.
+        const bool skipShadow = stats.updated && !draw.cast_shadows;
+        instance.flags = opaque && !skipShadow ? VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR : 0;
+        auto map = [&](uint32_t slot) { return imageSlot(r.materialMap(mat.texture.id, slot)); };
+        const auto texture = (stats.updated || !opaque) ? map(0) : 0u;
+        uint32_t flags     = uint32_t(mat.alpha.mode) | (mat.vertex_colors ? 4u : 0u) |
+                         (uint32_t(draw.ray_mask) << 8u);
+        if (stats.updated) {
+            auto positive = [](engine::Vec3 c) {
+                return c.x >= 0 && c.y >= 0 && c.z >= 0 && std::isfinite(c.x) &&
+                       std::isfinite(c.y) && std::isfinite(c.z);
+            };
+            if (!positive(mat.tint) || !positive(mat.emissive) || mat.emission < 0 ||
+                !std::isfinite(mat.emission) || !std::isfinite(mat.metallic) ||
+                !std::isfinite(mat.roughness) || !std::isfinite(mat.normal_scale) ||
+                (pose != UINT32_MAX && uint64_t(pose) * population.joints >= UINT32_MAX))
+                return false;
+            flags |= (skipShadow ? 8u : 0u) | (mat.unlit ? 16u : 0u) |
+                     (r.normalXY(mat.texture.id) ? 32u : 0u);
+            // The visibility query replaces the baked occlusion map (slot 3).
+            shading.push_back({m, mat.tint, mat.emission, mat.emissive, mat.metallic, mat.roughness,
+                               mat.normal_scale, map(1), map(2), map(4),
+                               pose == UINT32_MAX ? UINT32_MAX : pose * population.joints});
+        }
         const auto base = mesh.page->rayAddress;
         auto quantize = [](float v) { return v > 1 ? 4095.f / 4094 : std::round(v * 4094) / 4094; };
         table.push_back({base + mesh.range->start, base + mesh.indexOffset, object.value,
@@ -329,17 +354,18 @@ VkResult RayFrame::prepare(Resources& r, std::span<const engine::Draw> draws,
         surfaces_                   = std::move(table);
         surfacesValid_              = true;
     }
-    // Only diagnostic submissions append directions. Keep the live record at 48 bytes.
-    const auto hitStorage = stats.readback ? captureBytes() : stats.hit_bytes;
+    // Keep the original hit ABI. Live updates and captures share an exact direction tail.
+    const auto hitStorage = stats.hit_bytes + stats.direction_bytes;
     if (hitStorage > hits.capacity) boundBytes_ = 0;
     VK_TRY(grow(r, hits, hitStorage, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | addressable));
-    if (stats.readback) parameters_.directions = hits.address() + stats.hit_bytes;
+    if (stats.direction_bytes) parameters_.directions = hits.address() + stats.hit_bytes;
     if (stats.readback && readback.capacity < captureBytes()) {
         Buffer next;
         VK_TRY(r.makeReadback(next, captureBytes()));
         readback.swap(next);
     }
     if (!stats.readback) readback.reset();
+    VK_TRY(prepareUpdate(r, request, history, std::move(shading)));
     return bind(textures);
 }
 

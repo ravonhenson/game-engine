@@ -39,6 +39,9 @@ struct Bsdf {
 
 std::vector<ProbeRayHit> traceProbes(const World&, unsigned workers, const ProbeRaySettings&,
                                      std::span<const Vec3>);
+std::vector<ProbeRadiance> lightProbes(const World&, unsigned workers, const ProbeRaySettings&,
+                                       const Lighting&, std::span<const Vec3>, PointLight primary);
+ProbeRadiance lightProbeHit(const World&, const Frame&, const Ray&, float farT, ProbeQuery);
 struct ProbeHit {
     ProbeQuery query{};
     float distance = infinity;

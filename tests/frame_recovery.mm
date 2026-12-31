@@ -89,7 +89,9 @@ int rejectedRays(VulkanState& state, const engine::Draw& draw) {
     const auto& stats = state.stats;
     const auto before = stats.submitted;
     ProbeRayCapture output;
-    ProbeRayRequest request{{}, &output};
+    ProbeUpdateCapture volume;
+    ProbeUpdate update{false,&volume};
+    ProbeRayRequest request{{}, &output, &update};
     Lighting light;
     light.probe_rays = &request;
     auto frame = [&] { return state.drawFrame({}, {&draw, 1}, {}, light); };
@@ -99,9 +101,11 @@ int rejectedRays(VulkanState& state, const engine::Draw& draw) {
     CHECK(frame() == VK_ERROR_OUT_OF_HOST_MEMORY);
     CHECK(output.hits.empty() && output.directions.empty() && stats.submitted == before);
     CHECK(!stats.probe_rays.probes && (!mesh.acceleration || !mesh.acceleration->ready));
+    CHECK(!volume.volume && !state.probeHistory.current);
     state.context.submit = submit;
     CHECK(frame() == VK_SUCCESS && stats.submitted == before + 1);
     CHECK(stats.probe_rays.built_meshes == 1 && stats.probe_rays.built_top);
+    CHECK(volume.volume && !stats.probe_rays.history_submission);
     CHECK(mesh.acceleration && mesh.acceleration->ready && output.hits.size() == 8 * 64);
     CHECK(frame() == VK_SUCCESS && !stats.probe_rays.built_meshes);
     if (stats.frames_in_flight == 2) {
@@ -113,6 +117,19 @@ int rejectedRays(VulkanState& state, const engine::Draw& draw) {
               a.readback.handle != b.readback.handle);
     }
     CHECK(frame() == VK_SUCCESS && !stats.probe_rays.built_top);
+    const auto saved=volume.volume;
+    const auto accepted=stats.submitted;
+    const auto current=state.probeHistory.current;
+    CHECK(stats.probe_rays.history_submission==accepted-1);
+    ++request.settings.grid.counts[0];
+    state.context.submit=reject;
+    CHECK(frame()==VK_ERROR_OUT_OF_HOST_MEMORY);
+    CHECK(stats.submitted==accepted && state.probeHistory.current==current &&
+          volume.volume==saved && state.probeHistory.submission==accepted);
+    state.context.submit=submit;
+    --request.settings.grid.counts[0];
+    CHECK(frame()==VK_SUCCESS && stats.probe_rays.history_submission==accepted);
+    CHECK(state.probeHistory.current!=current && state.probeHistory.spare==current);
     return 0;
 }
 

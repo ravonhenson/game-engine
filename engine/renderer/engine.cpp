@@ -8,7 +8,7 @@
 
 #include "assets/mesh.h"
 #include "assets/panorama.h"
-#include "engine/probe_volume.h"
+#include "engine/probe_rays.h"
 #include "implementation.h"
 
 namespace engine {
@@ -192,12 +192,20 @@ bool Engine::render(const Camera& camera, std::span<const Draw> objects, PointLi
         return finite(p.position) && finite(p.intensity) && std::isfinite(p.range) &&
                p.range >= 0 && std::isfinite(p.radius) && p.radius >= 0;
     };
+    const bool live  = lighting.probe_rays && lighting.probe_rays->update;
+    auto nonnegative = [&](Vec3 v) { return finite(v) && v.x >= 0 && v.y >= 0 && v.z >= 0; };
+    if (live && (lighting.probes || !nonnegative(lighting.sun_radiance) ||
+                 !std::isfinite(dot(lighting.sun_direction, lighting.sun_direction)) ||
+                 !std::isfinite(lighting.environment) || lighting.environment < 0 ||
+                 !nonnegative(light.intensity)))
+        return false;
     if (!validLight(light)) return false;
     for (const auto& p : lighting.points)
-        if (!validLight(p)) return false;
+        if (!validLight(p) || (live && !nonnegative(p.intensity))) return false;
     for (const auto& p : lighting.spots) {
         const auto length2 = dot(p.direction, p.direction);
-        if (!validLight(p) || !(length2 > 0 && std::isfinite(length2)) ||
+        if (!validLight(p) || (live && !nonnegative(p.intensity)) ||
+            !(length2 > 0 && std::isfinite(length2)) ||
             !(p.inner_angle >= 0 && p.inner_angle < p.outer_angle && p.outer_angle <= 1.57079633f))
             return false;
     }

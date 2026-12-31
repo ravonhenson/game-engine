@@ -15,6 +15,7 @@ struct ProbeGrid {
     float spacing = 1;
     std::array<uint32_t, 3> counts{2, 2, 2};
 
+    bool operator==(const ProbeGrid&) const = default;
     uint32_t size() const;              // Checked before allocation.
     Vec3 center(uint32_t index) const;  // X changes fastest, then Y, then Z.
 };

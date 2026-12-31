@@ -33,32 +33,52 @@ button[aria-pressed=true]{background:var(--green);color:#12241c;border-color:var
 #left{left:10px}#right{right:10px}
 #slider{width:100%;margin:12px 0 3px}
 .controls{margin:12px 0}#exposure{display:flex;align-items:center;gap:8px}
-#exposure input{width:115px}
+#exposure input{width:100px}
+#exposure{flex-wrap:wrap}#exposure button{font-size:13px;padding:6px 10px}
+@media(max-width:480px){#exposure input{width:77px}.controls select{max-width:100%}.controls>div{display:flex;flex-wrap:wrap;gap:5px}#exposure{gap:5px}#exposure .sub{display:none}}
 [hidden]{display:none!important}
 aside{background:var(--card);border-radius:8px;padding:19px;border:1px solid var(--edge)}
 h2{font-size:19px;font-weight:600}
 #change{font-size:26px;letter-spacing:-.03em;margin-top:4px;font-weight:620}
 .good{color:var(--green)}.warm{color:var(--gold)}
 .stats{font-size:19px;font-weight:560;margin:12px 0}
-.stats div{flex:1}.stats small{display:block;font-weight:400}
+.stats div{flex:1}
+#gpu{display:flex;gap:18px;align-items:center;font-variant-numeric:tabular-nums}
+#gpu strong{display:block;color:var(--green);font-size:19px;font-weight:570}
+#gpu>div{border-left:1px solid var(--edge);padding-left:15px}
+#replay{border-top:1px solid var(--edge);margin-top:15px;padding-top:14px}
+#replay a{color:var(--green);text-decoration:underline;text-underline-offset:3px}
+#replay summary{cursor:pointer;font-size:14px;font-weight:620;color:#e8f1ed}
+#tracePlot{display:block;width:100%;height:80px;cursor:crosshair;margin:10px 0 5px;touch-action:none}
+#tracePoint,#traceSummary{font-variant-numeric:tabular-nums}
+#replay p{margin-top:6px}#replay table{margin-bottom:4px}
+@media(max-width:640px){#gpu{width:100%;gap:10px;justify-content:space-between}#gpu>div{padding-left:7px}#gpu strong{font-size:16px}}
+.stats small{display:block;font-weight:400}
 table{border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:13px;width:100%;margin:12px 0}
 td,th{padding:6px 4px;text-align:right;border-bottom:1px solid var(--edge)}
 td:first-child,th:first-child{text-align:left}
 th{font-size:12px;color:var(--dim);font-weight:500}
 tr.active{background:#27353b;font-weight:650}
-tbody tr:hover{background:#283b41;cursor:pointer}
+#rows tr:hover{background:#283b41;cursor:pointer}
 #detail,#sample{border-top:1px solid var(--edge);margin-top:15px;padding-top:14px}
 #sample{font-variant-numeric:tabular-nums}
 #readout{white-space:pre;font:13px/1.6 Consolas,monospace;color:#dce7ea;overflow:auto}
 #detail p{margin-top:6px}
 #note{margin:12px 0;color:#ccd5d9;max-width:90ch}
 #meta{color:var(--dim);font-variant-numeric:tabular-nums}
-@media(max-width:940px){.layout{grid-template-columns:1fr}aside{padding:14px}main{width:95%;margin-top:14px}}
+@media(min-width:941px) and (min-height:720px){.layout>section{position:sticky;top:14px}}
+@media(max-width:940px){.layout{grid-template-columns:minmax(0,1fr)}aside{padding:14px}main{width:95%;margin-top:14px}}
+@media(max-width:440px){aside{padding:10px}td,th{padding:5px 2px;font-size:11px}#gpu{flex-wrap:wrap}}
 </style>
 </head>
 <body>
 <main>
-<header><div><div class="eyebrow">Renderer &nbsp; / &nbsp; DDGI &nbsp; · &nbsp; Step 1</div><h1>Diffuse lighting</h1></div>
+<header><div><div class="eyebrow">Renderer &nbsp; / &nbsp; DDGI &nbsp; · &nbsp; <span id="step">Step 1</span></div><h1 id="title">Diffuse lighting</h1></div>
+<div id="gpu" hidden>
+<div><small>Rays per update</small><strong id="rays"></strong></div>
+<div><small>Update median</small><strong id="median"></strong></div>
+<div><small>Update p95</small><strong id="p95"></strong></div>
+</div>
 </header>
 <div id="scenes" role="group" aria-label="Scene" style="margin-top:14px"></div>
 <nav><div id="modes" role="group" aria-label="Style"></div><div id="meta"></div></nav>
@@ -72,18 +92,27 @@ tbody tr:hover{background:#283b41;cursor:pointer}
 <div class="controls">
 <div><select id="pair" aria-label="Comparison">
 <option value="0">GI off / GI on</option><option value="1">GI on / Path traced</option><option value="2">GI off / Path traced</option></select> <button id="swap">Swap sides</button></div>
-<label id="exposure"><span class="sub">Exposure</span><input type="range" id="ev" min="-4" max="6" step=".25" value="0"><output id="stops"></output><button id="reset" type="button">Reset</button></label>
+<label id="exposure"><span class="sub">Exposure</span><input type="range" id="ev" min="-4" max="6" step=".25" value="0"><output id="stops"></output><button type="button" id="autoEV" title="Lift dark layers using the reference mean. Both images use the same exposure.">Auto</button><button id="reset" type="button">Reset</button></label>
 </div>
 <p id="note"></p><p class="hint">Drag the divider or focus the slider and use the arrow keys. Select a row to inspect a lighting contribution.</p>
 </section>
 <aside>
 <div class="eyebrow">Realistic shading &nbsp; / &nbsp; Linear HDR</div>
 <div id="change"></div><p id="metric" class="sub"></p>
-<div class="stats"><div><small>GI off</small><span id="off"></span></div><div><small>GI on</small><span id="on"></span></div></div>
+<div class="stats"><div><small id="baseLabel">GI off</small><span id="off"></span></div><div><small id="resultLabel">GI on</small><span id="on"></span></div></div>
 <div class="line"><h2>RGB error</h2><select id="measure" aria-label="Error metric"><option value="mae_rgb">MAE</option><option value="rmse_rgb">RMSE</option></select></div>
-<table><thead><tr><th>Contribution</th><th>GI off</th><th>GI on</th></tr></thead><tbody id="rows"></tbody></table>
+<table><thead><tr><th>Contribution</th><th>GI off</th><th id="coldHead" hidden>First</th><th id="resultHead">GI on</th></tr></thead><tbody id="rows"></tbody></table>
 <p id="mask" class="sub"></p>
-<div id="detail"><h2>CPU probe fill</h2><p id="grid"></p><p id="timing" class="sub"></p><p id="visibility" class="sub"></p></div>
+<div id="detail"><h2 id="source">CPU probe fill</h2><p id="grid"></p><p id="timing" class="sub"></p><p id="visibility" class="sub"></p></div>
+<details id="replay" hidden open>
+<summary>GPU time and CPU checks</summary>
+<table><thead><tr><th>Pass</th><th>Median</th><th>p95</th></tr></thead><tbody id="costs"></tbody></table>
+<canvas id="tracePlot" width="720" height="160" tabindex="0" aria-label="GPU time per update. Move the pointer or use arrow keys to inspect a frame."></canvas>
+<div class="sub" id="tracePoint"></div>
+<p class="sub" id="traceSummary"></p><p class="sub" id="replayText"></p>
+<table><thead><tr><th>Ray lighting</th><th>RGB MAE</th><th>Peak</th></tr></thead><tbody id="rayErrors"></tbody></table>
+<p class="sub"><a id="times">Timings</a> &nbsp; <a id="comparison">CPU checks</a> &nbsp; <a id="worst">Worst rays</a> &nbsp; <a id="command">Run details</a></p>
+</details>
 <div id="sample"><h2>Pixel luminance</h2><p class="hint">Move over the image to compare linear values.</p><div id="readout"></div></div>
 </aside>
 </div>
@@ -108,7 +137,24 @@ coverage:'Yellow and white indicate coverage with at least one visible probe. Re
 toon:'Probe light enters the toon shading as diffuse fill. These are resolved frames with the same direct lights and style settings. The error table measures the realistic shader.',
 zine:'Probe lighting changes the printed tone. Ink, print layer and depth stay independent. The error table measures the realistic shader.'};
 const styles={pbr:'Realistic',toon:'Toon',zine:'Zine'},sides={off:'GI off',on:'GI on',reference:'Path traced'};
-const pairs=[['off','on'],['on','reference'],['off','reference']];
+const pairs=[['off','on'],['on','reference'],['off','reference'],['cold','on'],['cold','reference']];
+const liveNotes={
+  beauty:'The live volume adds visible sky, emissive surfaces and one reflection of sun or local light. Camera shading still uses environment reflections and unshadowed local lights.',
+  bounce:'This layer shows light from the sun, point lights and spotlights reflected at the first ray hit. Further reflections, including bounced sky and panel light, require probe feedback.',
+  emitters:'Direct light from visible emissive surfaces. A small ceiling panel can fall between the first 64 directions. A new rotation on each update fills in the estimate.',
+  diffuse:'Diffuse sky, one reflection of sun and local lights, and visible emitters. The path tracer also includes further bounces.',
+  sky:'Incoming sky at the receiver. Probe visibility darkens sheltered surfaces. Bounced sky is a later step.'
+};
+let traceIndex=0;
+function configurePairs(run,noReference){
+  const selector=$('pair'), active=Number(selector.value);
+  const choices=pairs.flatMap((p,i)=>{
+    if(!run.live&&i>=3 || noReference&&p.includes('reference'))return [];
+    return [new Option(p.map(k=>sides[k]).join(' / '),i)];
+  });
+  selector.replaceChildren(...choices);
+  selector.value=choices.some(o=>Number(o.value)===active)?active:0;
+}
 let scene=0,style='pbr',term='beauty',flip=false,cut=48,channels=new Map(),spot=[.5,.5];
 const fmt=n=>n===0?'0':n>=.0001&&n<1000?Number(n.toPrecision(4)).toString():n.toExponential(2);
 const pct=v=>(100*v).toFixed(1)+'%';
@@ -163,34 +209,57 @@ function meter(u,v){
   const i=3*((h-1-y)*w+x);
   const lines=['x '+x+'   y '+y];
   for(const [side,label] of Object.entries(sides)){
+    if(!runs[scene].images[term+'_'+side])continue;
     const src=channel(term+'_'+side);
     const l=.2126*src[i]+.7152*src[i+1]+.0722*src[i+2];
     lines.push(label.padEnd(15)+fmt(l));
   }
   $('readout').textContent=lines.join('\n');
 }
+let autoExposure=Boolean(runs[0].live);
 function images(){
   const run=runs[scene],mode=style==='pbr'?term:style;
   const single=mode==='coverage',noReference=single||mode==='error'||style!=='pbr';
-  $('pair').hidden=noReference;$('slider').hidden=$('divider').hidden=$('swap').hidden=$('right').hidden=single;
-  const pair=pairs[noReference?0:Number($('pair').value)].slice();
+  configurePairs(run,noReference);
+  $('pair').hidden=single || (noReference&&!run.live);
+  $('slider').hidden=$('divider').hidden=$('swap').hidden=$('right').hidden=single;
+  const pair=pairs[Number($('pair').value)].slice();
   if(flip)pair.reverse();
   const [a,b]=pair.map(s=>single?'coverage':mode+'_'+s);
   $('sample').hidden=noReference||!run.images[a].rgb;
   $('exposure').hidden=single||!run.images[a].rgb;
+  $('autoEV').setAttribute('aria-pressed',String(autoExposure));
+  if(autoExposure){
+    const m=run.metrics[(mode==='error'?'diffuse':mode)+'_on'];
+    const gain=m&&m.reference_luminance*run.exposure;
+    const lift=gain>0 ? Math.round(4*Math.log2(.12/gain))/4 : 0;
+    $('ev').value=Math.min(6,Math.max(0,lift));
+  }
   $('stops').textContent=Number($('ev').value).toFixed(2)+' EV';
   $('left').textContent=single?'Probe coverage':sides[pair[0]];
   $('right').textContent=sides[pair[1]];
   $('a').hidden=single;
   if(!single)show('a',a);
   show('b',b);
-  $('note').textContent=notes[mode];
+  let note=run.live&&liveNotes[mode]||notes[mode];
+  if(run.live && mode==='bounce' && run.scene==='room')
+    note='The ceiling panel contributes under Emitters. This room has no sun or punctual lights. Reflected panel light needs the next feedback step, so the live bounce layer is black.';
+  if(run.live && pair.includes('cold') && !single)
+    note+=' The first update uses all 64 rays at full weight. Later updates keep 97% of the previous volume.';
+  if(autoExposure && !$('exposure').hidden && Number($('ev').value)>0)
+    note+=' Auto exposure lifts both images equally. Error and pixel values stay scene-linear.';
+  $('note').textContent=note;
   meter(...spot);
 }
 function metrics(){
   const run=runs[scene],m=run.metrics,key=$('measure').value;
   const which=style!=='pbr'||term==='error'||term==='coverage'?'diffuse':term;
-  const change=$('change'),a=m[which+'_off'][key],b=m[which+'_on'][key];
+  const first=run.live&&Number($('pair').value)>=3;
+  const change=$('change'),a=m[which+(first?'_cold':'_off')][key],b=m[which+'_on'][key];
+  $('baseLabel').textContent=first?'First update':'GI off';
+  $('resultHead').textContent=run.live?'Live':'GI on';
+  $('resultLabel').textContent=sides.on;
+  $('coldHead').hidden=!run.live;
   change.className=a===b?'':b<a?'good':'warm';
   change.textContent=a===b?'Unchanged':a===0?'New error':pct(Math.abs(1-b/a))+(b<a?' lower':' higher');
   $('metric').textContent=terms[which]+' · '+(key==='mae_rgb'?'Mean absolute error':'Root mean square error');
@@ -201,10 +270,76 @@ function metrics(){
     const row=document.createElement('tr'),base=m[k+'_off'][key],measured=m[k+'_on'][key];
     row.className=k===which?'active':'';
     row.insertCell().textContent=title;row.insertCell().textContent=fmt(base);
-    const cell=row.insertCell();cell.textContent=fmt(measured);cell.className=base===measured?'':measured<base?'good':'warm';
+    if(run.live)row.insertCell().textContent=fmt(m[k+'_cold'][key]);
+    const prior=first?m[k+'_cold'][key]:base;
+    const cell=row.insertCell();cell.textContent=fmt(measured);cell.className=prior===measured?'':measured<prior?'good':'warm';
     row.addEventListener('click',()=>showTerm(k));$('rows').append(row);
   }
   $('mask').textContent=run.coverage.opaque_pixels.toLocaleString()+' common opaque pixels. Lower is better.';
+}
+function tracePlot(index){
+  const live=runs[scene].live;
+  if(!live)return;
+  const list=live.updates,n=list.length;
+  traceIndex=Math.max(0,Math.min(n-1,Math.round(index)));
+  const canvas=$('tracePlot'),ctx=canvas.getContext('2d');
+  const w=canvas.width,h=canvas.height;
+  const peak=list.reduce((a,b)=>Math.max(a,b),.001);
+  const x=i=>6+(w-12)*i/Math.max(1,n-1);
+  const y=t=>h-4-(h-16)*t/peak;
+  ctx.fillStyle='#0d1418';ctx.fillRect(0,0,w,h);
+  const guide=(t,color)=>{
+    ctx.strokeStyle=color;ctx.lineWidth=1.5;
+    ctx.beginPath();ctx.moveTo(0,y(t));ctx.lineTo(w,y(t));ctx.stroke();
+  };
+  guide(live.timing.update_ms.median,'#42675b');guide(live.timing.update_ms.p95,'#775931');
+  ctx.strokeStyle='#87ddbb';ctx.lineWidth=2;
+  ctx.beginPath();for(let i=0;i<n;i++)ctx.lineTo(x(i),y(list[i]));ctx.stroke();
+  ctx.strokeStyle='#ffffff80';ctx.beginPath();ctx.moveTo(x(traceIndex),0);ctx.lineTo(x(traceIndex),h);ctx.stroke();
+  ctx.fillStyle='#ffcc86';ctx.beginPath();ctx.arc(x(traceIndex),y(list[traceIndex]),6,0,Math.PI*2);ctx.fill();
+  $('tracePoint').textContent='Frame '+(traceIndex+1)+' of '+n+' · '+fmt(list[traceIndex])+' ms · peak '+fmt(peak)+' ms';
+}
+$('tracePlot').onpointermove=e=>{
+  const box=e.target.getBoundingClientRect();
+  tracePlot((e.clientX-box.left)/box.width*(runs[scene].live.updates.length-1));
+};
+$('tracePlot').onkeydown=e=>{
+  if(!['ArrowLeft','ArrowRight'].includes(e.key))return;
+  e.preventDefault();tracePlot(traceIndex+(e.key==='ArrowLeft'?-1:1));
+};
+function performancePanel(run){
+  const live=run.live;
+  $('step').textContent=live?'Step 3':'Step 1';
+  $('title').textContent=live?'Live probe lighting':'Diffuse lighting';
+  document.title=$('title').textContent+' · Renderer';
+  $('source').textContent=live?'GPU probe volume':'CPU probe fill';
+  $('replay').hidden=$('gpu').hidden=!live;
+  sides.on=live?'Accumulated':'GI on';
+  if(!live){delete sides.cold;return}
+  sides.cold='First update';
+  $('rays').textContent=(live.probes*64).toLocaleString();
+  $('median').textContent=fmt(live.timing.update_ms.median)+' ms';
+  $('p95').textContent=fmt(live.timing.update_ms.p95)+' ms';
+  $('costs').replaceChildren();
+  for(const [k,label] of Object.entries({trace_ms:'Trace',light_ms:'Light hits',blend_ms:'Blend',update_ms:'Update total',scene_ms:'Scene pass',frame_ms:'GPU frame'})){
+    const row=document.createElement('tr'),data=live.timing[k];
+    if(k==='update_ms')row.className='active';
+    for(const text of [label,fmt(data.median)+' ms',fmt(data.p95)+' ms'])row.insertCell().textContent=text;
+    $('costs').append(row);
+  }
+  const peak=live.updates.reduce((a,b,i,arr)=>b>arr[a]?i:a,0);
+  tracePlot(peak);
+  $('traceSummary').textContent='Steady updates without readback. Ray buffers and both volumes use '+(live.bytes/1048576).toFixed(1)+' MiB across frame slots. Excludes geometry and materials.';
+  $('replayText').textContent='CPU replay of the first two rotations found '+live.disagreements.toLocaleString()+' hit or sky disagreements across '+(live.probes*128).toLocaleString()+' rays. Peak scaled filter error was '+fmt(live.filterMax)+'.';
+  $('rayErrors').replaceChildren();
+  for(const [k,label] of Object.entries({sky:'Sky',reflected:'Reflected',emission:'Emitted'})){
+    const row=document.createElement('tr'),values=live.rays[k];
+    row.insertCell().textContent=label;
+    for(let i=0;i<2;i++)row.insertCell().textContent=values?fmt(values[i]):'—';
+    $('rayErrors').append(row);
+  }
+  $('worst').href=live.worstFile;
+  $('times').href=live.timingFile;$('comparison').href=live.replayFile;$('command').href=live.command;
 }
 function render(){
   const run=runs[scene];
@@ -215,14 +350,17 @@ function render(){
   $('frame').style.aspectRatio=run.width+'/'+run.height;
   const ratio=run.width/run.height;
   $('frame').style.width='min(100%, max(320px, calc('+ratio+' * (100vh - 390px))))';
-  $('grid').textContent=run.volume.replaceAll('x',' × ')+' · '+(run.bytes/1048576).toFixed(2)+' MiB · '+fmt(run.spacing)+' spacing';
-  $('timing').textContent=run.passes+' × 64 rays per probe · '+fmt(run.seconds)+' s offline fill';
+  $('grid').textContent=run.volume.replaceAll('x',' × ')+' · '+(run.bytes/1048576).toFixed(2)+' MiB'+(run.live?' per volume':'')+' · '+fmt(run.spacing)+' spacing';
+  $('timing').textContent=run.live ? run.passes+' updates · 64 rays per probe · 97% history' :
+    run.passes+' × 64 rays per probe · '+fmt(run.seconds)+' s offline fill';
   $('visibility').textContent=pct(run.coverage.inside_fraction)+' in volume · '+ (run.coverage.blocked_fraction*100).toFixed(3)+'% fully blocked';
-  metrics();images();
+  performancePanel(run);images();metrics();
 }
-$('pair').onchange=images;$('measure').onchange=metrics;
+$('pair').onchange=()=>{images();metrics()};$('measure').onchange=metrics;
 $('swap').onclick=()=>{flip=!flip;images()};
-$('ev').oninput=images;$('reset').onclick=()=>{$('ev').value=0;images()};
+$('ev').oninput=()=>{autoExposure=false;images()};
+$('autoEV').onclick=()=>{autoExposure=!autoExposure;images()};
+$('reset').onclick=()=>{autoExposure=false;$('ev').value=0;images()};
 $('slider').oninput=e=>wipe(e.target.value);
 const frame=$('frame');
 function pointer(e){
@@ -232,6 +370,11 @@ function pointer(e){
 }
 frame.onpointerdown=e=>{frame.setPointerCapture(e.pointerId);pointer(e)};
 frame.onpointermove=pointer;
+if(runs[0].live){
+  $('pair').add(new Option('First update / Accumulated',3));
+  $('pair').value='3';
+  term='diffuse';
+}
 render();
 </script>
 </body>

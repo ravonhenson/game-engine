@@ -1,4 +1,7 @@
-layout(set=0,binding=0) uniform Frame {
+#ifndef FRAME_SET
+#define FRAME_SET 0
+#endif
+layout(set=FRAME_SET,binding=0) uniform Frame {
     mat4 viewProjection;
     vec4 eye, lightPosition, intensity;
     vec4 sun;       // direction to source, environment gain
@@ -25,7 +28,7 @@ bool frameFlag(uint flag) { return (temporalFrame.w&flag)!=0u; }
 // Two vec4s per light preserve pointLights[2*i] and pointLights[2*i+1].rgb.
 // The second half of the buffer stores direction and cone data in the same order.
 // Points precede spots. intensity.w retains the point count for older surfaces.
-layout(std430,set=0,binding=7) readonly buffer LightTable { vec4 pointLights[]; };
+layout(std430,set=FRAME_SET,binding=7) readonly buffer LightTable { vec4 pointLights[]; };
 uint pointLightId(uint i) { return floatBitsToUint(pointLights[2u*i+1u].w); }
 vec4 lightCone(uint i) { return pointLights[2u*(frameInfo.w+i)]; }
 vec4 lightShape(uint i) { return pointLights[2u*(frameInfo.w+i)+1u]; }
@@ -57,7 +60,7 @@ vec3 splitSpace(vec3 p, uint split) {
     return p;
 }
 
-layout(set=0,binding=2) uniform sampler2D sky;
+layout(set=FRAME_SET,binding=2) uniform sampler2D sky;
 vec3 bandColor(vec2 uv,float band) {
     float h=textureSize(sky,0).y/7.;
     return textureLod(sky,vec2(uv.x,(band+clamp(uv.y,.5/h,1.-.5/h))/7.),0.).rgb;

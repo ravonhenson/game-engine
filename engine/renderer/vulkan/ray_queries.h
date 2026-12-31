@@ -14,7 +14,7 @@ struct RayPipeline {
     VkDevice device{};
     VkDescriptorSetLayout setLayout{};
     VkPipelineLayout layout{};
-    VkPipeline pipeline{}, skin{};
+    VkPipeline pipeline{}, skin{}, light{}, blend{};
     uint32_t textureLimit{}, instanceLimit{}, primitiveLimit{}, scratchAlignment{};
     PFN_vkCreateAccelerationStructureKHR create{};
     PFN_vkDestroyAccelerationStructureKHR destroy{};
@@ -25,7 +25,7 @@ struct RayPipeline {
     RayPipeline(const RayPipeline&)            = delete;
     RayPipeline& operator=(const RayPipeline&) = delete;
     ~RayPipeline();
-    VkResult init(VkDevice logical, VkPhysicalDevice physical);
+    VkResult init(VkDevice logical, VkPhysicalDevice physical, VkDescriptorSetLayout frame);
 };
 
 // Multiple bottom levels can share one allocation. The handles must be
@@ -43,7 +43,15 @@ struct Acceleration {
     ~Acceleration();
 };
 
-// All writable resources belong to a retired frame slot. Bottom levels are
+// Submission order, independent of frame slots. Writers never overwrite the
+// previous volume. Each active slot also retains any storage it still reads.
+struct ProbeHistory {
+    engine::ProbeRaySettings settings;
+    std::shared_ptr<ProbeUpload> current, spare;
+    uint64_t submission{};
+};
+
+// Scratch resources belong to a retired frame slot. Bottom levels are
 // shared across slots through the immutable mesh revision in Resources.
 class RayFrame {
 public:
@@ -53,15 +61,23 @@ public:
     RayFrame& operator=(const RayFrame&) = delete;
 
     VkResult prepare(Resources&, std::span<const engine::Draw>, const engine::InstanceScene&,
-                     const engine::ProbeRayRequest&);
+                     const engine::ProbeRayRequest&, const ProbeHistory&);
     void recordSkin(VkCommandBuffer, const Buffer& palette) const;
     void recordBuild(VkCommandBuffer) const;
     void trace(VkCommandBuffer) const;
+    void illuminate(VkCommandBuffer, VkDescriptorSet frame, const Buffer& palette) const;
+    void blend(VkCommandBuffer) const;
     void copy(VkCommandBuffer) const;
+    void copyUpdate(VkCommandBuffer) const;
+    VkResult readUpdate(engine::ProbeUpdateCapture&) const;
+    void publish(ProbeHistory&, uint64_t submission) const;
+    void releaseUpdate();
     void submitted();
     VkResult read(engine::ProbeRayCapture&) const;
     const Buffer& topBuffer() const { return *top_->storage; }
     Buffer placements, objects, hits, readback, positions;
+    Buffer materials, radiance, updateReadback;
+    std::shared_ptr<ProbeUpload> previous, volume;
     engine::profile::ProbeRayStats stats;
 
 private:
@@ -74,6 +90,19 @@ private:
     };
     static_assert(sizeof(RayObject) == 48 && offsetof(RayObject, object) == 16 &&
                   offsetof(RayObject, tiling) == 32);
+    struct HitMaterial {
+        engine::Mat4 model;
+        engine::Vec3 tint;
+        float emission;
+        engine::Vec3 glow;
+        float metallic, roughness, normalScale;
+        uint32_t normalMap, metalRough, emissiveMap, jointBase;
+        uint32_t padding[2]{};
+        bool operator==(const HitMaterial&) const = default;
+    };
+    static_assert(sizeof(HitMaterial) == 128 && offsetof(HitMaterial, tint) == 64 &&
+                  offsetof(HitMaterial, normalMap) == 104 &&
+                  offsetof(HitMaterial, jointBase) == 116);
     struct Source {
         const Mesh* mesh;
         uint32_t pose, vertexBase;
@@ -107,14 +136,21 @@ private:
         std::array<uint32_t, 3> counts;
         uint32_t seed, pass;
         float maxDistance;
-        uint32_t mask, capture;
-        VkDeviceAddress directions, positions;
+        uint32_t mask, storeDirections;
+        VkDeviceAddress directions, positions, materials, palette, observations, previous, volume;
+        float historyWeight;
+        uint32_t analyticSky;
     };
     VkDeviceSize captureBytes() const {
         return stats.hit_bytes + VkDeviceSize(stats.probes) *
                                      engine::ProbeRaySettings::rays_per_probe *
                                      sizeof(engine::Vec3);
     }
+    engine::ProbeRaySettings settings_{};
+    std::vector<HitMaterial> lightingTable_;
+    VkResult prepareUpdate(Resources&, const engine::ProbeRayRequest&, const ProbeHistory&,
+                           std::vector<HitMaterial>&&);
+    void dispatch(VkCommandBuffer, VkPipeline, const Parameters&, VkDescriptorSet frame = {}) const;
     const RayPipeline& pipeline_;
     Parameters parameters_{};
     VkDescriptorPool pool_{};

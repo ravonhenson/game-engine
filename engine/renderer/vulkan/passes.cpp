@@ -366,6 +366,11 @@ void Passes::record(const FrameGraph& graph, uint32_t imageIndex,
             case Op::skinProbes: rays->recordSkin(commandBuffer, instances.palette()); break;
             case Op::buildAcceleration: rays->recordBuild(commandBuffer); break;
             case Op::traceProbes: rays->trace(commandBuffer); break;
+            case Op::lightProbes:
+                rays->illuminate(commandBuffer, frame.frameSet, instances.palette());
+                break;
+            case Op::blendProbes: rays->blend(commandBuffer); break;
+            case Op::readUpdate: rays->copyUpdate(commandBuffer); break;
             case Op::readRays: rays->copy(commandBuffer); break;
             case Op::cull: instances.dispatch(commandBuffer); break;
             case Op::visibility: geometry.cull(commandBuffer, false); break;

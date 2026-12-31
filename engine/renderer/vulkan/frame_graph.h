@@ -4,6 +4,7 @@
 #include <compare>
 #include <map>
 
+#include "engine/probe_rays.h"
 #include "engine/render_graph.h"
 #include "vulkan/clusters.h"
 #include "vulkan/geometry.h"
@@ -58,6 +59,9 @@ public:
         skinProbes,
         buildAcceleration,
         traceProbes,
+        lightProbes,
+        blendProbes,
+        readUpdate,
         readRays,
         cull,
         visibility,
@@ -94,7 +98,7 @@ public:
     }
     const DepthHistory& prediction() const { return prediction_; }
     uint64_t temporalPrevious(const engine::Lighting& lighting) const {
-        return previousShading_ == shading(lighting) ? temporalSubmission_ : 0;
+        return continuous(lighting) ? temporalSubmission_ : 0;
     }
 
     VkResult prepare(Resources& resources, FrameResources& frame, const Instancing& instances,
@@ -119,7 +123,7 @@ private:
         bool driven, occlusion, predict, priorDepth, geometryStats;
         bool history, previous, recycled;
         bool lights, probes, reuseDepth, clustered, clusterStats, linear;
-        bool rayDispatch, raySkin, acceleration, rayReadback;
+        bool rayDispatch, raySkin, acceleration, rayReadback, update, probeHistory, updateReadback;
         bool taa, temporalPrevious, temporalRecycled, diagnostics, transparency;
         uint32_t width, height;
         auto operator<=>(const Key&) const = default;
@@ -137,6 +141,10 @@ private:
         rayObjects,
         rayHits,
         rayCapture,
+        rayMaterials,
+        rayRadiance,
+        previousVolume,
+        volumeCapture,
         pyramid,
         clusterLists,
         clusterCounts,
@@ -208,10 +216,25 @@ private:
         engine::EffectId effect;
         engine::LightingView view;
         std::shared_ptr<const engine::ProbeVolume> probes;
-        bool operator==(const Shading&) const = default;
+        bool live{};
+        engine::ProbeRaySettings settings{};
+        bool operator==(const Shading& other) const {
+            return effect == other.effect && view == other.view && probes == other.probes &&
+                   live == other.live && (!live || settings.compatible(other.settings));
+        }
     };
     static Shading shading(const engine::Lighting& lighting) {
-        return {lighting.effect, lighting.lighting_view, lighting.probes};
+        Shading result{lighting.effect, lighting.lighting_view, lighting.probes};
+        if (const auto* rays = lighting.probe_rays; rays && rays->update) {
+            result.live     = true;
+            result.settings = rays->settings;
+        }
+        return result;
+    }
+    bool continuous(const engine::Lighting& lighting) const {
+        const auto* rays = lighting.probe_rays;
+        return !(rays && rays->update && rays->update->reset_history) &&
+               previousShading_ == shading(lighting);
     }
     Shading previousShading_{}, currentShading_{};
     float jitterX_{}, jitterY_{};

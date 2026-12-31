@@ -1,0 +1,79 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+#include "probe_params.glsl"
+
+// One group owns a complete octahedral probe. Stage the 64 observations once,
+// then give each texel a single writer. No atomics or ordering between probes.
+layout(local_size_x=64) in;
+shared vec4 directionDistance[64];
+shared vec4 reflected[64];
+shared vec4 emitted[64];
+
+vec3 texelDirection(uint index,uint side) {
+    vec2 p=2.*(vec2(index%side,index/side)+.5)/float(side)-1.;
+    float z=1.-abs(p.x)-abs(p.y);
+    if (z<0.) p=(1.-abs(p.yx))*mix(vec2(-1),vec2(1),greaterThanEqual(p,vec2(0)));
+    return normalize(vec3(p,z));
+}
+
+ProbeLight integrateLight(vec3 n) {
+    vec4 sky=vec4(0), bounce=vec4(0), glow=vec4(0);
+    float weight=0.;
+    for (uint i=0u;i<64u;++i) {
+        vec4 ray=directionDistance[i];
+        float w=max(dot(n,ray.xyz),0.);
+        weight+=w;
+        if (ray.w<0.) sky+=reflected[i]*w;
+        else {
+            bounce+=reflected[i]*w;
+            glow+=emitted[i]*w;
+        }
+    }
+    // Normalized cosine weights give irradiance / pi for the receiver.
+    return ProbeLight(sky/weight,bounce/weight,glow/weight);
+}
+vec2 integrateDistance(vec3 n) {
+    vec2 m=vec2(0);
+    float weight=0.;
+    float limit=2.*params.spacing;
+    for (uint i=0u;i<64u;++i) {
+        vec4 ray=directionDistance[i];
+        float w=max(dot(n,ray.xyz),0.);
+        w*=w; w*=w; w*=w; w*=w; w*=w; // cos^32 as in path/probe_fill.cpp.
+        float d=ray.w<0. ? limit : min(ray.w,limit);
+        m+=w*vec2(d,d*d);
+        weight+=w;
+    }
+    return m/weight;
+}
+
+void main() {
+    uint probe=gl_WorkGroupID.x+gl_NumWorkGroups.x*gl_WorkGroupID.y;
+    if (probe>=params.counts.x*params.counts.y*params.counts.z) return;
+    uint lane=gl_LocalInvocationIndex, index=64u*probe+lane;
+    Observation obs=params.observations.rays[index];
+    directionDistance[lane]=vec4(rayDirection(index),obs.distance);
+    reflected[lane]=vec4(obs.light,0.);
+    emitted[lane]=vec4(obs.emission,0.);
+    barrier();
+
+    float history=params.historyWeight;
+    if (lane<36u) {
+        ProbeLight l=integrateLight(texelDirection(lane,6u));
+        if (history>0.) {
+            ProbeLight prior=params.previous.data[probe].light[lane];
+            l.sky=mix(l.sky,prior.sky,history);
+            l.bounce=mix(l.bounce,prior.bounce,history);
+            l.emitters=mix(l.emitters,prior.emitters,history);
+        }
+        params.volume.data[probe].light[lane]=l;
+    }
+    for (uint k=lane;k<144u;k+=64u) {
+        vec2 m=integrateDistance(texelDirection(k,12u));
+        if (history>0.) m=mix(m,params.previous.data[probe].distanceMoments[k],history);
+        // Remove a possible negative variance from rounding at a flat blocker.
+        m.y=max(m.y,m.x*m.x);
+        params.volume.data[probe].distanceMoments[k]=m;
+    }
+}

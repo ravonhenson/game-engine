@@ -18,12 +18,15 @@ bool loadFunction(VkDevice device, T& fn, const char* name) {
 }  // namespace
 
 RayPipeline::~RayPipeline() {
+    if (blend) vkDestroyPipeline(device, blend, nullptr);
+    if (light) vkDestroyPipeline(device, light, nullptr);
     if (skin) vkDestroyPipeline(device, skin, nullptr);
     if (pipeline) vkDestroyPipeline(device, pipeline, nullptr);
     if (layout) vkDestroyPipelineLayout(device, layout, nullptr);
     if (setLayout) vkDestroyDescriptorSetLayout(device, setLayout, nullptr);
 }
-VkResult RayPipeline::init(VkDevice logical, VkPhysicalDevice physical) {
+VkResult RayPipeline::init(VkDevice logical, VkPhysicalDevice physical,
+                           VkDescriptorSetLayout frame) {
     device = logical;
     if (!loadFunction(device, create, "vkCreateAccelerationStructureKHR") ||
         !loadFunction(device, destroy, "vkDestroyAccelerationStructureKHR") ||
@@ -41,11 +44,16 @@ VkResult RayPipeline::init(VkDevice logical, VkPhysicalDevice physical) {
     scratchAlignment   = acceleration.minAccelerationStructureScratchOffsetAlignment;
     instanceLimit      = uint32_t(std::min<uint64_t>(0x1000000, acceleration.maxInstanceCount));
     primitiveLimit     = uint32_t(std::min<uint64_t>(UINT32_MAX, acceleration.maxPrimitiveCount));
-    // Only base-color images actually used by nonopaque placements need entries.
+    // Frame set 1 has eleven sampled images. Compute uses just the sky,
+    // the camera/light uniforms and the local light table from that set.
+    const auto allImages =
+        std::min(limits.maxDescriptorSetSamplers, limits.maxDescriptorSetSampledImages);
+    const auto computeImages =
+        std::min(limits.maxPerStageDescriptorSamplers, limits.maxPerStageDescriptorSampledImages);
+    if (allImages <= 11 || computeImages <= 1 || limits.maxPerStageResources <= 6)
+        return VK_ERROR_FEATURE_NOT_PRESENT;
     textureLimit =
-        std::min({4096u, limits.maxPerStageDescriptorSamplers, limits.maxDescriptorSetSamplers,
-                  limits.maxPerStageDescriptorSampledImages, limits.maxDescriptorSetSampledImages,
-                  limits.maxPerStageResources - 3u});
+        std::min({4096u, allImages - 11, computeImages - 1, limits.maxPerStageResources - 6});
     if (!scratchAlignment || !textureLimit || !instanceLimit || !primitiveLimit ||
         !acceleration.maxPerStageDescriptorAccelerationStructures ||
         !acceleration.maxDescriptorSetAccelerationStructures)
@@ -77,27 +85,30 @@ VkResult RayPipeline::init(VkDevice logical, VkPhysicalDevice physical) {
         return VK_ERROR_FEATURE_NOT_PRESENT;
     textureLimit = std::min(textureLimit, variable.maxVariableDescriptorCount);
     VK_TRY(vkCreateDescriptorSetLayout(device, &descriptors, nullptr, &setLayout));
-    const VkPushConstantRange push{compute, 0, 64};
+    const VkDescriptorSetLayout sets[]{setLayout, frame};
+    const VkPushConstantRange push{compute, 0, 112};
     const VkPipelineLayoutCreateInfo spec{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-                                          .setLayoutCount         = 1,
-                                          .pSetLayouts            = &setLayout,
+                                          .setLayoutCount         = uint32_t(std::size(sets)),
+                                          .pSetLayouts            = sets,
                                           .pushConstantRangeCount = 1,
                                           .pPushConstantRanges    = &push};
     VK_TRY(vkCreatePipelineLayout(device, &spec, nullptr, &layout));
-    Shader shader{device};
-    VK_TRY(shader.load("probe_rays.comp.spv"));
-    VkComputePipelineCreateInfo info{
-        .sType  = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-        .stage  = {.sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                   .stage  = compute,
-                   .module = shader.module,
-                   .pName  = "main"},
-        .layout = layout};
-    VK_TRY(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline));
-    Shader deformation{device};
-    VK_TRY(deformation.load("probe_skin.comp.spv"));
-    info.stage.module = deformation.module;
-    return vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &skin);
+    auto createPass = [&](const char* path, VkPipeline& out) -> VkResult {
+        Shader shader{device};
+        VK_TRY(shader.load(path));
+        const VkComputePipelineCreateInfo info{
+            .sType  = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            .stage  = {.sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                       .stage  = compute,
+                       .module = shader.module,
+                       .pName  = "main"},
+            .layout = layout};
+        return vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &out);
+    };
+    VK_TRY(createPass("probe_rays.comp.spv", pipeline));
+    VK_TRY(createPass("probe_skin.comp.spv", skin));
+    VK_TRY(createPass("probe_light.comp.spv", light));
+    return createPass("probe_blend.comp.spv", blend);
 }
 
 RayFrame::~RayFrame() {
@@ -184,14 +195,29 @@ VkResult RayFrame::bind(std::span<const VkDescriptorImageInfo> textures) {
 }
 
 void RayFrame::trace(VkCommandBuffer cmd) const {
-    static_assert(sizeof(Parameters) == 64 && offsetof(Parameters, positions) == 56 &&
+    dispatch(cmd, pipeline_.pipeline, parameters_);
+}
+void RayFrame::illuminate(VkCommandBuffer cmd, VkDescriptorSet frame, const Buffer& palette) const {
+    auto params = parameters_;
+    if (stats.posed_meshes) params.palette = palette.address();
+    dispatch(cmd, pipeline_.light, params, frame);
+}
+void RayFrame::blend(VkCommandBuffer cmd) const {
+    dispatch(cmd, pipeline_.blend, parameters_);
+}
+void RayFrame::dispatch(VkCommandBuffer cmd, VkPipeline pipeline, const Parameters& params,
+                        VkDescriptorSet frame) const {
+    static_assert(sizeof(Parameters) == 112 && offsetof(Parameters, positions) == 56 &&
                   offsetof(Parameters, directions) == 48 && offsetof(Parameters, counts) == 16 &&
-                  offsetof(Parameters, pass) == 32);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_.pipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_.layout, 0, 1, &set_, 0,
-                            nullptr);
-    vkCmdPushConstants(cmd, pipeline_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(parameters_),
-                       &parameters_);
+                  offsetof(Parameters, pass) == 32 && offsetof(Parameters, materials) == 64 &&
+                  offsetof(Parameters, observations) == 80 &&
+                  offsetof(Parameters, historyWeight) == 104);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    const VkDescriptorSet sets[]{set_, frame};
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_.layout, 0,
+                            frame ? 2u : 1u, sets, 0, nullptr);
+    vkCmdPushConstants(cmd, pipeline_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params),
+                       &params);
     // Split large grids across two dimensions within Vulkan's guaranteed limits.
     const auto rows = (stats.probes + 65534u) / 65535u;
     vkCmdDispatch(cmd, (stats.probes + rows - 1) / rows, rows, 1);

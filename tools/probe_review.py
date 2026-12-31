@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import struct
+from statistics import median
 from urllib.parse import quote
 
 from path_review import encode, pfm, read_csv, run_info
@@ -24,19 +25,106 @@ def values(row):
     return result
 
 
+def live_metrics(directory: Path, page: Path, passes: int, probes: int):
+    # Timings are delayed by frame slots. Check the submitted sequence before
+    # calculating percentiles, excluding every capture and warm-up.
+    rows = read_csv(directory / "live-timing.csv")
+    if len(rows) != passes or passes < 28:
+        raise ValueError(f"Incomplete probe timing sequence in {directory}")
+    fields = ("trace_ms", "light_ms", "blend_ms", "update_ms", "scene_ms", "frame_ms")
+    times = {k: [] for k in fields}
+    start = int(rows[0]["submission"])
+    for i, row in enumerate(rows):
+        phase = "capture" if i < 2 or i == passes-1 else "warmup" if i < 26 else "steady"
+        if row["phase"] != phase or int(row["submission"]) != start+i or int(row["rotation"]) != i:
+            raise ValueError(f"Invalid live update {i} in {directory}")
+        if phase != "steady":
+            continue
+        if int(row["upload_bytes"]) or float(row["build_ms"]):
+            raise ValueError(f"Unexpected upload or build in {directory}")
+        for k in fields:
+            t = float(row[k])
+            if not math.isfinite(t) or t < 0:
+                raise ValueError(f"Invalid {k} in {directory}")
+            times[k].append(t)
+        if not math.isclose(sum(times[k][-1] for k in fields[:3]), times["update_ms"][-1],
+                            rel_tol=1e-6, abs_tol=1e-6):
+            raise ValueError(f"Mismatched probe pass timings in {directory}")
+    stats = {k: {"median": median(x), "p95": sorted(x)[math.ceil(.95*len(x))-1]}
+             for k, x in times.items()}
+    memory, = read_csv(directory / "live-memory.csv")
+    for name, stride in (("probes", 1), ("hit_bytes", 64*48), ("direction_bytes", 64*12),
+                         ("radiance_bytes", 64*32), ("volume_bytes", 2880)):
+        if int(memory[name]) != probes*stride:
+            raise ValueError(f"Incorrect {name} in {directory}")
+    slots = int(memory["slots"])
+    if slots not in (1, 2):
+        raise ValueError("Unexpected number of frame slots")
+    storage = slots*sum(int(memory[k]) for k in ("hit_bytes", "direction_bytes", "radiance_bytes"))
+    storage += 2*int(memory["volume_bytes"])
+    replay = read_csv(directory / "live-replay.csv")
+    layers = ("hit_sky", "ray_sky", "ray_reflected", "ray_emission",
+              "filter_light", "filter_distance", "filter_square")
+    if [(int(x["rotation"]), x["field"]) for x in replay] != [(i, k) for i in range(2) for k in layers]:
+        raise ValueError(f"Missing CPU checks in {directory}")
+    for x in replay:
+        if not all(math.isfinite(float(v)) and float(v) >= 0 for k, v in x.items() if k != "field"):
+            raise ValueError(f"Invalid replay data in {directory}")
+        if x["field"] == "hit_sky" and int(x["samples"]) != probes*64:
+            raise ValueError(f"Incorrect replay count in {directory}")
+        if x["field"].startswith("filter_") and int(x["above"]):
+            raise ValueError(f"Probe filter replay failed in {directory}")
+
+    # Average per channel over both rotations. The number of hits may differ.
+    for offset in (0, len(layers)):
+        hits, sky, reflected, emission, light, distance, square = replay[offset:offset+len(layers)]
+        n = int(reflected["samples"])
+        if (int(sky["samples"]) + n + int(hits["above"]) != probes*64
+                or int(emission["samples"]) != n or int(light["samples"]) != probes*3*6*6
+                or any(int(k["samples"]) != probes*12*12 for k in (distance, square))):
+            raise ValueError(f"Incomplete probe replay in {directory}")
+
+    def radiance(field):
+        rows = [x for x in replay if x["field"] == field]
+        channels = sum(int(x["channels"]) for x in rows)
+        if channels != 3 * sum(int(x["samples"]) for x in rows):
+            raise ValueError(f"Invalid {field} replay in {directory}")
+        if not channels:
+            return None
+        return [sum(float(x["mae"])*int(x["channels"]) for x in rows)/channels,
+                max(float(x["max_abs"]) for x in rows)]
+
+    def link(stem):
+        path = directory / stem
+        if not path.is_file():
+            raise ValueError(f"Missing diagnostic file {path}")
+        return quote(Path(os.path.relpath(path, page.parent)).as_posix())
+
+
+    return {"timing": stats, "updates": times["update_ms"], "bytes": storage, "probes": probes,
+            "disagreements": sum(int(x["above"]) for x in replay if x["field"] == "hit_sky"),
+            "filterMax": max(float(x["max_scaled"]) for x in replay if x["field"].startswith("filter_")),
+            "rays": {name: radiance("ray_" + name) for name in ("sky", "reflected", "emission")},
+            "timingFile": link("live-timing.csv"), "replayFile": link("live-replay.csv"),
+            "worstFile": link("live-worst.csv"),
+            "command": link("run.txt")}
+
+
 def inspect(directory: Path, output: Path, hdr=False):
     info, final = run_info(directory)
     scene = Path(info[1].rsplit('" --view ', 1)[0].split('"', 1)[1].replace("\\\\", "/")).stem
     summary = next((line for line in info if line.startswith("Probes ")), "")
     fields = summary.split()
     if not fields:
-        raise ValueError(f"Run path_trace with --probes first for {directory}")
+        raise ValueError(f"Run path_trace with --probes or --live-probes first for {directory}")
     w, h = map(int, re.search(r" --size (\d+)x(\d+)", info[1]).groups())
     grid = int(re.search(r" --grid (\d+)", info[1])[1])
     exposure = float(re.search(r" --exposure (\S+)", info[1])[1])
     rows = read_csv(directory / "probe-comparison.csv")
     metrics = {row["layer"]: values(row) for row in rows}
-    if set(metrics) != {f"{name}_{side}" for name in TERMS for side in ("off", "on")}:
+    live = " --live-probes " in info[1]
+    sides = ("off", "cold", "on") if live else ("off", "on")
+    if set(metrics) != {f"{name}_{side}" for name in TERMS for side in sides}:
         raise ValueError(f"Incomplete light terms in {directory}")
     coverage = values(read_csv(directory / "probe-coverage.csv")[0])
     count = coverage["opaque_pixels"]
@@ -60,21 +148,27 @@ def inspect(directory: Path, output: Path, hdr=False):
         images[key] = record
 
     for term in TERMS:
-        for side in ("off", "on", "reference"):
+        for side in (*sides, "reference"):
             stem = f"probe-{side}-{term}"
-            if term == "beauty" and side != "on":
+            if term == "beauty" and side in ("off", "reference"):
                 stem = "vulkan" if side == "off" else "reference"
             image(f"{term}_{side}", stem)
-    for side in ("off", "on"):
+    for side in sides:
         image("error_" + side, "probe-error-" + side)
         for style in ("toon", "zine"):
             image(f"{style}_{side}", f"probe-{style}-{side}", display=True)
     image("coverage", "probe-coverage")
-    return {"label": LABELS.get(scene, scene), "width": w, "height": h, "grid": grid,
+    passes = int(fields[fields.index("passes")+1])
+    probes = math.prod(map(int, fields[1].split("x")))
+    details = live_metrics(directory, output, passes, probes) if live else None
+    label = LABELS.get(scene, scene)
+    if " --ray-decode-alpha" in info[1]:
+        label += " · Decoded alpha"
+    return {"label": label, "scene": scene, "live": details, "width": w, "height": h, "grid": grid,
             "spp": int(final["spp"]), "exposure": exposure, "metrics": metrics, "coverage": coverage,
             "volume": fields[1], "spacing": float(fields[fields.index("spacing")+1]),
-            "passes": int(fields[fields.index("passes")+1]), "bytes": int(fields[fields.index("bytes")+1]),
-            "seconds": float(fields[fields.index("fill")+1]), "images": images}
+            "passes": passes, "bytes": int(fields[fields.index("bytes")+1]),
+            "seconds": float(fields[fields.index("study" if live else "fill")+1]), "images": images}
 
 
 def main():
@@ -93,7 +187,10 @@ def main():
     payloads = {}
     for i, run in enumerate(runs):
         if labels.count(run["label"]) > 1:
-            run["label"] += f" · {run['passes'] * 64:,} rays"
+            if run["live"]:
+                run["label"] += f" · {run['passes']:,} updates"
+            else:
+                run["label"] += f" · {run['passes'] * 64:,} rays"
         for name, record in run["images"].items():
             if "rgb" not in record:
                 continue

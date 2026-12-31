@@ -165,7 +165,7 @@ using MotionWord = std::array<uint32_t, 4>;
 struct ProbeUpload {
     std::shared_ptr<const engine::ProbeVolume> source;
     Buffer buffer;
-    bool pending = true;
+    bool pending = true;  // Only CPU snapshots need a staging transfer.
 };
 
 // Everything writable by the host or renderer for a specific frame slot.
@@ -188,7 +188,7 @@ struct Resources {
     engine::profile::MeshMemory meshMemory;
     engine::profile::TextureMemory textureMemory;
     uint64_t rejectedBytes{};
-    bool bcSupported{}, rayQueries{};
+    bool bcSupported{}, rayQueries{}, analyticSky{};
     uint32_t maxStorageBytes{}, maxLights{};
     VkPhysicalDevice physical{};
     VkDevice device{};
@@ -198,7 +198,8 @@ struct Resources {
     VkResult recordUploads(VkCommandBuffer cmd, FrameResources& frame);
     void submitted(uint64_t submission, const FrameResources& frame);
     VkResult bindProbes(FrameResources& frame,
-                        const std::shared_ptr<const engine::ProbeVolume>& volume);
+                        const std::shared_ptr<const engine::ProbeVolume>& volume,
+                        const std::shared_ptr<ProbeUpload>& live = {});
     Image environment, white;
     VkSampler nearest{};
     VkDescriptorSetLayout frameLayout{};
@@ -249,8 +250,9 @@ struct Resources {
     }
     MaterialData material(const engine::Material& mat, uint32_t effect, bool instanced,
                           bool emissiveParameters) const;
-    VkImageView baseColor(uint32_t id) const {
-        const auto image = textures[id - 1].maps[0];
+    bool normalXY(uint32_t id) const { return textures[id - 1].normalXY; }
+    VkImageView materialMap(uint32_t id, uint32_t slot) const {
+        const auto image = textures[id - 1].maps[slot];
         return image ? images[image - 1]->view : white.view;
     }
     VkDescriptorSet texture(uint32_t id) const { return textures[id - 1].set; }

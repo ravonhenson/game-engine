@@ -143,8 +143,11 @@ struct Builder {
     void tectonics() {
         Random random{mix(settings.seed ^ 0x4d4f5645u)};
         std::vector<Direction> spin;
-        for (int p = 0; p < settings.plates; ++p)
-            spin.push_back(random.direction() * (.45 + .55 * random.next()));
+        for (int p = 0; p < settings.plates; ++p) {
+            // The seed format draws speed first. Multiplication does not order its operands.
+            const double speed = .45 + .55 * random.next();
+            spin.push_back(random.direction() * speed);
+        }
 
         Field crust(n);
         for (Cell i = 0; i < n; ++i)

@@ -53,11 +53,12 @@ if(ENGINE_BUILD_PLANET)
     target_include_directories(engine_planet PUBLIC planet/include)
     target_link_libraries(engine_planet PUBLIC engine_math)
     target_compile_features(engine_planet PUBLIC cxx_std_20)
-    # Fused multiply-adds round differently. Every platform must build the same planet.
+    # Callers compute sample positions with the inline planet math, too.
+    # Fusing a multiply and add there changes the coordinates passed to Surface.
     if(MSVC)
-        target_compile_options(engine_planet PRIVATE /fp:precise)
+        target_compile_options(engine_planet PUBLIC /fp:precise)
     else()
-        target_compile_options(engine_planet PRIVATE -ffp-contract=off)
+        target_compile_options(engine_planet PUBLIC -ffp-contract=off)
     endif()
 endif()
 

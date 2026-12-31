@@ -1,9 +1,6 @@
 """Check wire formats and recovery over loopback, independently of runner scheduling."""
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
 from copy import deepcopy
 import json
-import os
 from pathlib import Path
 import socket
 import subprocess
@@ -14,6 +11,7 @@ tools = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(tools))
 from baseline import profiles, repair_totals, score, snapshot_layout
 from baseline_report import read_matrix
+from udp_clock import clocked_build, match_clock
 
 
 def check(condition, message):
@@ -21,40 +19,11 @@ def check(condition, message):
         raise AssertionError(message)
 
 
-def drive_clock(listener, matches):
-    # All three processes must have drained their ready sockets before time
-    # advances. A worker that finishes its final ACK interval retires on EOF.
-    for _ in range(matches):
-        with ExitStack() as stack:
-            peers = []
-            for _ in range(3):
-                peer = stack.enter_context(listener.accept()[0])
-                peer.settimeout(5)
-                peers.append(peer)
-            while peers:
-                requests = {peer: step for peer in peers if (step := peer.recv(1))}
-                if not requests:
-                    break
-                earliest = min(requests.values())
-                peers = list(requests)
-                for peer in peers:
-                    peer.sendall(earliest)
-
-
 def run_matches(build, output, matches, *args):
-    # Use the unmodified research runners and scorer. Timings from these
-    # temporary test binaries are virtual and must never be used for capacity.
-    with socket.socket(socket.AF_UNIX) as listener, ThreadPoolExecutor(1) as pool:
-        path = str(output.with_suffix(".sock"))
-        listener.bind(path)
-        listener.listen(3)
-        listener.settimeout(5)
-        clock = pool.submit(drive_clock, listener, matches)
-        cmd = [sys.executable, "-B", *args, "--build", build, "--out", output,
-               "--workers", "2", "--warmup", "1", "--repeats", "1"]
-        result = subprocess.run(cmd, env=dict(os.environ, SNAPSHOT_TEST_CLOCK=path), timeout=15)
-        clock.result()
-        return result
+    cmd = [sys.executable, "-B", *args, "--build", build, "--out", output,
+           "--workers", "2", "--warmup", "1", "--repeats", "1"]
+    with match_clock(output.with_suffix(".sock"), workers=2, matches=matches):
+        return subprocess.run(cmd, timeout=15)
 
 
 def compare(build, root):
@@ -225,11 +194,6 @@ def delta(build, root):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
-        build = Path(sys.argv[1]).resolve()
-        fixture = root / "bin"
-        fixture.mkdir()
-        (fixture / "breach").symlink_to(build / "breach")
-        for role in ("server", "client"):
-            (fixture / f"siege_{role}").symlink_to(build / f"snapshot_{role}")
+        fixture = clocked_build(Path(sys.argv[1]), root)
         compare(fixture, root)
         delta(fixture, root)

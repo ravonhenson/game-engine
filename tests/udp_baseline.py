@@ -16,7 +16,8 @@ from baseline import score, stages
 from baseline_report import read_matrix
 import dispatch_sweep
 from dispatch_sweep import percentile
-from network_study import fields
+from network_study import fields, rows
+from udp_clock import clocked_build, match_clock
 
 
 def check(condition, message):
@@ -122,12 +123,16 @@ def matrix(build, folder):
 
 
 def sweep_wrong_input(build, folder):
-    # A blocked movement and neutral input give identical states for the whole match.
-    # Only the worker reads this modified recording. Tick 51 is in warm-up.
-    run = subprocess.run
+    build = clocked_build(build, folder)
+    launch = subprocess.Popen
 
-    def altered_worker(cmd, *args, **kwargs):
-        if cmd[0] == build / "siege_client":
+    def start(cmd, *args, **kwargs):
+        if cmd[0] == build / "siege_server":
+            # Reserve space for a burst from all 32 players on small host queues.
+            cmd = [*cmd, "--receive-bytes", "65536"]
+        elif cmd[0] == build / "siege_client":
+            # Only the worker switches player 25 from blocked movement to neutral.
+            # Every state checksum still matches. Tick 51 is in warm-up.
             idx = cmd.index("--replay") + 1
             lines = cmd[idx].read_text().splitlines(keepends=True)
             check(lines[51][24] == "6", "unexpected workload")
@@ -135,14 +140,23 @@ def sweep_wrong_input(build, folder):
             cmd = list(cmd)
             cmd[idx] = folder / "alternate.trace"
             cmd[idx].write_text("".join(lines))
-        return run(cmd, *args, **kwargs)
+        return launch(cmd, *args, **kwargs)
 
     options = SimpleNamespace(build=build, ticks=9, warmup=51, live=False)
-    with patch.object(subprocess, "run", altered_worker):
+    with match_clock(folder / "sweep.sock", workers=1), patch.object(subprocess, "Popen", start):
         result = dispatch_sweep.run(options, 32, folder)
-    check(result["server"]["acked"] == "1920/1920" and result["client"]["mismatches"] == "0"
-          and result["server"]["different_batches"] == "1" and not result["valid"]
-          and not result["passed"] and "differing" in result["error"], "false sweep pass")
+
+    check(result.get("server") and result.get("client"), f"missing sweep summaries {result}")
+    server, client = result["server"], result["client"]
+    check(server["missing_inputs"] == "0" and server["acked"] == "1920/1920",
+          f"incomplete sweep delivery {server}")
+    check(client["mismatches"] == "0" and server["checksum"] == client["checksum"] == result["expected"],
+          f"sweep state diverged from {result['expected']} with server {server['checksum']} and {client}")
+    changed = [row["tick"] for row in rows(folder / "server.csv") if row["different_batch"]]
+    check(server["different_batches"] == "1" and changed == [51],
+          f"expected only tick 51 to differ, got {changed}")
+    check(not result["valid"] and not result["passed"], f"sweep accepted wrong input {result}")
+    check("differing" in result.get("error", ""), f"wrong sweep rejection {result.get('error')}")
 
 
 def wrong_input(build, folder):

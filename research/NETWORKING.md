@@ -83,11 +83,13 @@ The [server](results/udp-bridge/server.txt) completed all 120 ticks with **5.119
 
 The three containers used separate IPv4 addresses on the same Colima Linux VM. This checks routing and group accounting. The [worker test](../tests/network_groups.py) also runs two worker processes with five player sockets over loopback UDP. Its separate [clock fixture](../tests/shifted_clock.cpp) runs the replay client with a virtual clock, shifts the server clock ahead by 9,000 seconds and drops the first probe. It checks the two-tick input lead, ACK and exact verification timestamp without depending on host scheduling. The [Milestone 7 study](RECEIVE.md) adds closing clock samples and per-namespace UDP counters. The [EC2 study](EC2.md) tested independent hosts. Sustained capacity with default socket buffers remains open.
 
-### Snapshot regression in CI
+### Replay and snapshot regressions in CI
 
-The [snapshot test](../tests/udp_snapshots.py) checks fragmentation, delta baselines, parallel fanout and loss recovery over real loopback UDP. The test binaries link a [shared test clock](../tests/snapshot_clock.cpp). Each process drains ready datagrams before requesting a time step. Once the server and both active workers are waiting, the test advances them together by at most 250 µs and never past the earliest requested deadline. A scheduler pause during dispatch therefore cannot consume the next input window.
+The [baseline test](../tests/udp_baseline.py) changes player 25's blocked movement to neutral in the worker's recording at warm-up tick 51. All 1,920 snapshots must be acknowledged, every checksum must match and only tick 51 may differ. The dispatch sweep must reject that command. The test requests a 64 KiB server receive buffer for the 32-player burst.
 
-The temporary traces measure protocol behavior in virtual time. Ignore their dispatch timings for capacity estimates. The test checks the score at 24,999 and 25,000 µs separately and verifies that a single missing input invalidates a run. The regular server, clients and benchmark tools still use the [monotonic host clock](../networking/clock.cpp).
+This case and the [snapshot test](../tests/udp_snapshots.py) use real loopback UDP and a [shared test clock](../tests/snapshot_clock.cpp). Once the server and all active workers have drained their ready sockets, the [clock driver](../tests/udp_clock.py) advances them together by at most 250 µs and never past the earliest requested deadline. A scheduler pause during dispatch therefore cannot consume the next input window.
+
+The snapshot test covers fragmentation, delta baselines, parallel fanout and loss recovery. It checks the score at 24,999 and 25,000 µs separately and verifies that a single missing input invalidates a run. Ignore virtual timings for capacity estimates. The baseline control matrix, regular server, clients and benchmark tools still use the [monotonic host clock](../networking/clock.cpp).
 
 ### Local regression at 320 clients
 

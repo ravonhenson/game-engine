@@ -1,4 +1,4 @@
-// The snapshot test runs the server and both replay workers on real UDP sockets.
+// The UDP tests run the server and replay workers on real loopback sockets.
 // Only their clocks and blocking waits are replaced. A descheduled process holds
 // the entire test at the same instant, including while the fanout lanes run.
 #include <sys/socket.h>

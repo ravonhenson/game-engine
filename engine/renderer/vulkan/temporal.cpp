@@ -4,6 +4,8 @@
 #include <bit>
 #include <cstring>
 
+#include "engine/affine.h"
+
 namespace gpu {
 namespace {
 using namespace engine;
@@ -66,8 +68,10 @@ MotionHistory::Surface::Surface(const Resources& r, const Draw& d, EffectId effe
       geometry(d.mesh.geometry_id),
       material(d.material.material_id),
       texture(d.material.texture),
-      effect(d.material.effect.value_or(effectId)),
-      revision(r.mesh(d.mesh).revision) {
+      effect(d.material.effect.value_or(effectId)) {
+    const auto& mesh = r.mesh(d.mesh);
+    revision         = mesh.revision;
+    radiusSquared    = mesh.radiusSquared;
     if (d.lod) {
         alternate         = d.lod->mesh.geometry_id;
         alternateRevision = r.mesh(d.lod->mesh).revision;
@@ -79,6 +83,21 @@ bool MotionHistory::Surface::matches(const Surface& p, const Motion& motion) con
            alternateRevision == p.alternateRevision && material == p.material &&
            texture == p.texture && effect == p.effect &&
            (revision == p.revision || !motion.previous_positions.empty());
+}
+
+// A patch added by frustum culling cannot occlude a previous pixel if its
+// entire bounding sphere is outside the old view. Test the side planes
+// only. Crossing the near or far plane can still change visibility.
+bool MotionHistory::Surface::outside(const Frustum& view) const {
+    for (const auto& [n, offset] : std::span(view.planes).first<4>()) {
+        const float distance = dot(n, affine::origin(transform)) + offset;
+        if (distance >= 0) continue;
+        // Pull the plane into mesh space so nonuniform scale and shear are safe.
+        const Vec3 local{dot(n, affine::column(transform, 0)), dot(n, affine::column(transform, 1)),
+                         dot(n, affine::column(transform, 2))};
+        if (distance * distance > radiusSquared * dot(local, local)) return true;
+    }
+    return false;
 }
 
 uint32_t MotionHistory::matrices(std::span<const Mat4> src) {
@@ -134,25 +153,73 @@ VkResult MotionHistory::prepare(const Resources& r, const Camera& camera, const 
     cur.objects.reserve(draws.size());
     cur.draws.clear();
     cur.draws.reserve(draws.size());
+    cur.rigidOpaque = !count && !lighting.reactive_sky;
     for (uint32_t i = 0; i < draws.size(); ++i) {
         cur.objects.emplace_back(key(draws[i]), i);
         cur.draws.emplace_back(r, draws[i], lighting.effect);
-        if (draws[i].material.alpha.mode == AlphaMode::blend)
+        const auto& d = draws[i];
+        if (d.lod || d.material.alpha.mode != AlphaMode::opaque || d.motion.reactive ||
+            !d.motion.previous_positions.empty())
+            cur.rigidOpaque = false;
+        if (d.material.alpha.mode == AlphaMode::blend)
             uniforms.set(TemporalUniforms::transparentLayers);
     }
     match(cur.objects, prev.objects);
+    // Mixed coverage is reusable only where both submissions contain the
+    // same rigid, opaque geometry. The resolve also limits parallax per tap
+    // and excludes the clip planes, which can move slightly with altitude.
+    bool rigid = valid && cur.rigidOpaque && prev.rigidOpaque &&
+                 camera.nearest == prev.camera.nearest &&
+                 std::abs(camera.farthest - prev.camera.farthest) <= .01f * camera.farthest;
+    size_t paired      = 0;
+    const float aspect = float(output.width) / output.height;
     for (uint32_t i = 0; i < draws.size(); ++i) {
         const auto& d = draws[i];
         words[i][0]   = token(i) | flag(d);
         if (!valid || flag(d)) continue;
         const auto j = matches_[i];
-        if (j == missing || !cur.draws[i].matches(prev.draws[j], d.motion)) continue;
+        if (j == missing) {
+            if (rigid && !cur.draws[i].outside(uniforms.visibility(prev.camera, aspect, true)))
+                rigid = false;
+            continue;
+        }
+        ++paired;
+        if (!cur.draws[i].matches(prev.draws[j], d.motion)) {
+            rigid = false;
+            continue;
+        }
         const auto& old = prev.draws[j].transform;
-        if (!d.object_id && cur.draws[i].transform != old) continue;
+        if ((rigid || !d.object_id) && cur.draws[i].transform != old) {
+            rigid = false;
+            if (!d.object_id) continue;
+        }
         const auto matrix = matrices({&old, 1});
         const auto local  = positions(d.motion.previous_positions);
         if (matrix && (local || d.motion.previous_positions.empty()))
             words[i] = {token(i), token(j), matrix, local};
+        else
+            rigid = false;
+    }
+    // A removed object is safe only if it also misses the entire new view.
+    // Do this reverse check only on frames where a draw actually disappeared.
+    if (rigid && paired < prev.draws.size()) {
+        retained_.assign(prev.draws.size(), 0);
+        for (const auto j : matches_)
+            if (j != missing) retained_[j] = 1;
+        const auto view = uniforms.visibility(camera, aspect, true);
+        for (size_t j = 0; j < prev.draws.size(); ++j)
+            if (!retained_[j] && !prev.draws[j].outside(view)) {
+                rigid = false;
+                break;
+            }
+    }
+    if (rigid) {
+        uniforms.set(TemporalUniforms::rigidScene);
+        if (camera.position == prev.camera.position) {
+            uniforms.set(TemporalUniforms::fixedEye);
+            if (cur.projection == prev.projection && camera.farthest == prev.camera.farthest)
+                uniforms.set(TemporalUniforms::fixedView);
+        }
     }
 
     cur.actors.clear();

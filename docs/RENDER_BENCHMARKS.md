@@ -149,7 +149,10 @@ This review updates the original step 1–7 measurements below. The earlier capt
 ```powershell
 .\build\win\battlefield.exe --play --players 256 --live-probes
 .\build\win\globe.exe --shelter --live-probes
+.\build\win\globe.exe --seed 37 --walk-cell 304808 --live-probes
 ```
+
+For the walking camera and the forest controls, see [Distant trees on the globe](#distant-trees-on-the-globe).
 
 ### Uninterrupted motion
 
@@ -1020,6 +1023,31 @@ On Windows, start a moving view or the replay from the repository root.
 - `--taa-view motion` shows displacement from the last accepted submission. `rejection` shows where the filter uses current samples alone. `weight` shows how much history survives clipping. `color` is the normal display. See the [diagnostic key](../engine/renderer/README.md#inspecting-reprojection).
 - Interactive `render_bench`, `globe` and offline `battlefield` replay start in temporal mode. In the benchmark viewer and globe press **T** to compare spatial and temporal AA and **V** to cycle the four views. The offline replay keeps its shading shortcuts. The engine API, ordinary timing runs, previews and single captures keep spatial AA by default. A diagnostic view enables temporal AA unless a conflicting mode is specified.
 - `--motion-study NEW_DIR` uses temporal AA by default. It saves 17 PNGs over 109 submissions with a repeatable camera and reports average motion in output pixels and the fraction of rejected history. These readbacks force waits. Keep them separate from timings and choose a fresh directory for each run.
+
+### Distant trees on the globe
+
+Use the same seed and level-8 land cell to return to the same walking view. `--walk-cell` chooses a dry spot in the cell and implies `--walk`. It keeps the interactive grid even with `--preview`. Try the low savanna and the temperate forest, then omit `--live-probes` for the control. Press **V** to inspect rejection and **T** to compare against spatial AA.
+
+```powershell
+.\build\win\globe.exe --seed 37 --walk-cell 304808 --live-probes
+.\build\win\globe.exe --seed 37 --walk-cell 399930 --live-probes
+ctest --test-dir build/win -R '^(temporal_quality_test|temporal_rendering_test|geometry_motion_test|planet_view_test)$' --output-on-failure
+```
+
+The stationary savanna flickered equally with live probes enabled and disabled. With the original temporal filter, one jitter phase discarded 95.5% of history just below the trees (rows 246–255). Jitter moved the ground sample along the surface and alternated the apparent coverage of thin trunks against the sky. The [renderer guide](../engine/renderer/README.md#distant-subpixel-coverage) describes the two corrections.
+
+A local replay on an RTX 4070 SUPER recorded 16 consecutive 1280×800 frames after 48 warmup frames at cell 304808 with live probes and frozen sky and water clocks. These are measurements of the full-width ten-row strip at y = 236–245, in 8-bit display brightness levels. The first pair of columns measures RMS image error. The second measures RMS change in that error between consecutive frames, so genuine image motion is subtracted. Lower is better.
+
+| Camera | Error before | Error after | Flicker before | Flicker after |
+| --- | ---: | ---: | ---: | ---: |
+| Still | 13.27 | 7.09 | 12.46 | 1.50 |
+| Turn 0.0004 rad/frame | 13.51 | 10.75 | 16.22 | 10.88 |
+| Turn 0.003 rad/frame | 13.76 | 10.65 | 18.66 | 13.52 |
+| Sidestep 0.065 m/frame | 14.10 | 10.65 | 16.06 | 11.29 |
+
+The diagnostic build sampled an 8×8 grid at the fixed pose and a 4×4 grid at each moving pose without temporal filtering. It averaged linearized brightness from the PNGs and encoded the reference back to display levels. These are short camera comparisons, with residual shimmer in motion. The interactive commands start at the corresponding views. They do not generate the reference sequences.
+
+Over a wider stationary strip (rows 215–257), RMS frame change fell from 7.01 to 1.16 in savanna and 4.32 to 0.52 in forest, with the same result to two decimals with probes off. The boreal forest (cell 100467) fell from 4.09 to 0.49 and rainforest (481681) from 2.70 to 0.40 over 12 frames with probes off. The [generated forest test](../tests/planet_view.cpp) separately checks a full jitter cycle on a smaller level-6 planet, with live probes when available. The [motion tests](../tests/temporal_rendering.cpp) check grazing depth, a newly exposed pixel next to a depth step, a sidestep and a removed occluder.
 
 ### Repeat the image comparison
 

@@ -21,6 +21,54 @@
 using namespace engine::planet;
 namespace physics = engine::physics;
 
+// The treeline spans far more than two depths in a single pixel. Track
+// the displayed light over a complete jitter cycle at a fixed eye. Keep
+// live probes running on capable devices, as in the interactive viewer.
+int treeline(engine::Engine& app, engine::Input& input, const Landscape::Frame& view) {
+    engine::ProbeSequence probes(app);
+    const auto grid   = engine::ProbeGrid::around({0, 0, -6}, 1.5f, {10, 8, 10}, 4);
+    auto light        = view.lighting;
+    light.temporal_aa = true;
+    app.reset_history();
+    engine::TemporalImage image;
+    engine::HdrImage previous;
+    size_t samples = 0, rejected = 0;
+    double square = 0;
+    for (int frame = 0; frame <= 24; ++frame) {
+        if (probes.enabled) probes.apply(light, grid);
+        CHECK(app.poll(input));
+        CHECK(app.render(view.camera, view.draws, {}, light, nullptr, {}, nullptr,
+                         frame < 16 ? nullptr : &image));
+        CHECK(!probes.enabled || probes.submitted());
+        if (frame < 16) continue;
+        const auto& result = image.result;
+        CHECK(result.width && result.height >= 16);
+        if (frame > 16) {
+            CHECK(result.width == previous.width && result.height == previous.height);
+            const size_t middle = result.height / 2;
+            for (size_t y = middle - 8; y < middle + 8; ++y) {
+                for (size_t x = 0; x < result.width; ++x) {
+                    const size_t i  = 4 * (y * result.width + x);
+                    const auto luma = [i](const auto& im) {
+                        return .25f * (im.rgba[i] + 2 * im.rgba[i + 1] + im.rgba[i + 2]);
+                    };
+                    const auto delta = luma(result) - luma(previous);
+                    square += delta * delta;
+                    rejected += result.rgba[i + 3] < 0;
+                    ++samples;
+                }
+            }
+        }
+        std::swap(image.result, previous);
+    }
+    CHECK(samples);
+    const auto flicker = std::sqrt(square / samples);
+    std::cout << "Stationary forest RMS change " << flicker << ", rejected " << rejected << " of "
+              << samples << "\n";
+    CHECK(flicker < .005 && rejected < samples / 100);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     CHECK(argc == 2);
     const char* picture = argv[1];
@@ -339,6 +387,7 @@ int main(int argc, char** argv) {
         CHECK(
             std::ranges::any_of(forest.draws, [](const auto& draw) { return draw.cast_shadows; }));
         CHECK(app.render(forest.camera, forest.draws, {}, forest.lighting));
+        CHECK(!treeline(app, input, forest));
         landscape.settle(space);
         CHECK(std::ranges::none_of(landscape.frame(space, sun).draws,
                                    [](const auto& draw) { return draw.cast_shadows; }));

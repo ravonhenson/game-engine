@@ -95,6 +95,7 @@ struct Mesh {
     uint32_t count{}, vertexCount{}, maxJoint{};
     uint64_t revision{};
     engine::Vec3 center{}, extent{};
+    float radiusSquared{};  // About the mesh origin, including all vertices.
 };
 constexpr VkFormat confidenceFormat = VK_FORMAT_R8_UNORM;
 constexpr VkFormat metadataFormat   = VK_FORMAT_R32G32_UINT;
@@ -160,6 +161,9 @@ struct TemporalUniforms {
         reactiveSky       = 4u,
         resolveConfidence = 8u,
         transparentLayers = 16u,
+        rigidScene        = 32u,
+        fixedEye          = 64u,
+        fixedView         = 128u,
     };
     bool has(Flag bit) const { return (frame[3] & bit) != 0; }
     void set(Flag bit) { frame[3] |= bit; }

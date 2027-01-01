@@ -572,6 +572,8 @@ VkResult Resources::upload(const assets::Geometry& geometry, bool generated, uin
         hi = lo;
     }
     for (const auto& v : geometry.vertices) {
+        const engine::Vec3 p{v.position[0], v.position[1], v.position[2]};
+        mesh->radiusSquared = std::max(mesh->radiusSquared, dot(p, p));
         for (const auto joint : v.joints)
             mesh->maxJoint = std::max(mesh->maxJoint, uint32_t(joint));
         for (size_t i = 0; i < 3; ++i) {
@@ -978,7 +980,10 @@ VkResult Resources::updateCamera(Buffer& camera, const engine::Camera& eye, floa
         temporal,
         {},
         {}};
-    const auto* rays = lighting.probe_rays;
+    // The temporal pass also uses the clip distances when no light grid was built.
+    frame.clusters.depth[0] = eye.nearest;
+    frame.clusters.depth[1] = eye.farthest;
+    const auto* rays        = lighting.probe_rays;
     if (lighting.probes || (rays && rays->update)) {
         const auto& grid     = lighting.probes ? lighting.probes->grid() : rays->settings.grid;
         frame.probeOrigin[0] = grid.origin.x;

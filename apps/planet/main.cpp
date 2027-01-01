@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <iostream>
 #include <optional>
@@ -310,6 +311,7 @@ struct Session {
     bool on_foot;  // Start walking as soon as there is a planet
     bool show_shelter, show_cave;
     Viewpoint start_view;
+    std::optional<int> walk_cell;
     ZoomBenchmark* benchmark;
     render_tools::RenderOptions aa;
     ProbeSequence probes{app};
@@ -319,7 +321,7 @@ struct Session {
     Panel panel{};
     View view{app};
     // Scenic captures need the same coastlines and ridges as interactive sessions.
-    Generator generator{capture && start_view == Viewpoint::normal ? 6 : 8};
+    Generator generator{capture && start_view == Viewpoint::normal && !walk_cell ? 6 : 8};
     std::unique_ptr<Place> land{}, coming{};  // The planet on screen and the next one
     std::optional<Walk> walk{};               // Refers to the world on screen
     Orbit orbit{};
@@ -547,7 +549,11 @@ struct Session {
         return best;
     }
     void start_on_foot() {
-        const auto cell = nearest_land();
+        // A saved cell number always refers to the interactive planet grid.
+        if (walk_cell && (*walk_cell >= land->world->grid.size() ||
+                          !Walk::allowed(land->world->planet, *walk_cell)))
+            throw std::invalid_argument("--walk-cell requires a land cell on this planet");
+        const auto cell = walk_cell ? *walk_cell : nearest_land();
         if (cell < 0) return;
         const bool cave = std::exchange(show_cave, false);
         if (cave) {
@@ -563,7 +569,10 @@ struct Session {
             orbit.face(Walk::dry_spot(*land->world, cell));
         sun = overhead_sun();
         walk.emplace(*land->world, orbit.focus(), orbit.forward(),
-                     cave ? -.32f : orbit.level_pitch());
+                     cave        ? -.32f
+                     : walk_cell ? -.25f
+                                 : orbit.level_pitch());
+        walk_cell.reset();
         land->landscape.settle(viewer());
     }
     // Leaves the ground for a place this far above it.
@@ -640,7 +649,8 @@ int main(int argc, char** argv) try {
     RendererOptions renderer;
     render_tools::RenderOptions aa;
     bool gpuTiming = false, graphTiming = false;
-    int seed       = 37;
+    int seed = 37;
+    std::optional<int> walk_cell;
     Viewpoint view = Viewpoint::normal;
     bool on_foot = false, show_shelter = false, show_cave = false;
     for (int i = 1; i < argc; ++i) {
@@ -675,11 +685,19 @@ int main(int argc, char** argv) try {
             show_shelter = true;
         else if (key == "--walk")
             on_foot = true;
-        else
+        else if (key == "--walk-cell" && i + 1 < argc) {
+            const std::string_view arg = argv[++i];
+            int cell{};
+            const auto parsed = std::from_chars(arg.data(), arg.data() + arg.size(), cell);
+            if (parsed.ec != std::errc{} || parsed.ptr != arg.data() + arg.size() || cell < 0)
+                throw std::invalid_argument("Expected a nonnegative cell number");
+            walk_cell = cell;
+            on_foot   = true;
+        } else
             throw std::invalid_argument(
                 "Usage: globe [--zoom-bench [--gpu-timing|--profile-graph]] [--no-validation] "
                 "[--frames-in-flight "
-                "1|2] [--seed N] [--walk] [--live-probes] "
+                "1|2] [--seed N] [--walk | --walk-cell N] [--live-probes] "
                 "[--shelter | "
                 "--cave | --coast | "
                 "--hills] "
@@ -691,6 +709,8 @@ int main(int argc, char** argv) try {
     if (benchmark && (capture || on_foot || show_shelter || show_cave || view != Viewpoint::normal))
         throw std::invalid_argument("--zoom-bench requires the standard orbit view");
     if (gpuTiming && !benchmark) throw std::invalid_argument("Timing options require --zoom-bench");
+    if (walk_cell && (view != Viewpoint::normal || show_shelter || show_cave))
+        throw std::invalid_argument("Choose a single start view");
     if (view != Viewpoint::normal &&
         ((on_foot && view != Viewpoint::coast) || show_shelter || show_cave))
         throw std::invalid_argument("Choose a single start view");
@@ -721,15 +741,9 @@ int main(int argc, char** argv) try {
     }
     app.minimum_size(760, 520);
     const auto result = runtime::run({60, 3, capture != nullptr}, [&] {
-        return Session{app,
-                       capture,
-                       seed,
-                       on_foot || show_shelter || show_cave,
-                       show_shelter,
-                       show_cave,
-                       view,
-                       benchmark ? &*benchmark : nullptr,
-                       aa};
+        return Session{
+            app,       capture, seed,      on_foot || show_shelter || show_cave, show_shelter,
+            show_cave, view,    walk_cell, benchmark ? &*benchmark : nullptr,    aa};
     });
     if (capture) return result == Result::complete ? 0 : 1;
     return result == Result::failed ? 1 : 0;

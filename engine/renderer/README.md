@@ -107,13 +107,21 @@ The [scene interface](../scene/include/engine/scene.h) keeps `antialiasing` as t
 4. The renderer alternates two native RGBA16F color images and two RG32_UINT identity/depth images, totaling 32 bytes per output pixel before allocation padding. These are separate from a custom effect's HDR history. Changing internal scale preserves the native pair. A drawable size or format change clears both histories. Switching away from temporal AA, changing the frame effect, reloading shaders or releasing assets also invalidates temporal history.
 5. [Presentation](shaders/temporal_present.frag) applies a bounded local contrast adjustment to accepted pixels or displays diagnostics. The overlay draws last. Neither presentation nor UI is fed back.
 
+### Distant subpixel coverage
+
+At a grazing angle, jitter can move a sample several metres along a single triangle. The [motion pass](shaders/motion_depth.glsl) evaluates reciprocal depth and the ratio of previous to current clip W at the unjittered render pixel center. Both vary linearly in screen space on one triangle. This keeps the ordinary depth tolerance local to the surface. The decal pass uses the same calculation. The depth buffer used for visibility is unchanged.
+
+A distant pixel can alternate between several trees, terrain and sky. [Motion history](vulkan/temporal.cpp) checks both submissions for unchanged opaque geometry in the overlap. It verifies identities, revisions, transforms and valid motion records. A newly added patch must lie outside the old view, and a removed patch must lie outside the new one. Instances, deforming meshes, draw LODs, cutouts, transparency and reactive surfaces keep the ordinary correspondence checks.
+
+For a fixed eye, rotation maps every depth on the same ray together. For a moving eye, the resolve estimates the maximum parallax from the camera displacement and both layers' depths. It allows mixed coverage only within a quarter of an output pixel, away from the clip planes. Measured foreground velocity still controls an edge. The filter caps moving mixed samples at 72% history and retains up to 95% in a fixed view. Invalid history, camera cuts and zero confidence still reject reuse. See the [globe comparisons](../../docs/RENDER_BENCHMARKS.md#distant-trees-on-the-globe).
+
 ### Inspecting reprojection
 
 `Lighting::temporal_view` selects `TemporalView::color`, `motion`, `rejection` or `weight`. Diagnostics require temporal AA. For a synchronous readback use `TemporalImage debug` and pass `&debug` after the optional HDR pointer to `app.render(camera, draws, {}, light, nullptr, instances, nullptr, &debug)`. This adds **Temporal capture** and a submission wait. Leave it out of performance measurements.
 
 | Output | Meaning |
 | --- | --- |
-| `debug.motion` at render size | RG is unjittered current minus previous position in **output pixels**, positive right and down. BA is predicted previous and current log2 view depth. Sky has zero depth channels. |
+| `debug.motion` at render size | RG is unjittered current minus previous position in **output pixels**, positive right and down. BA is predicted previous and current log2 view depth at the unjittered render pixel center when the triangle can be extrapolated safely. Sky has zero depth channels. |
 | `debug.result` at output size | Linear display RGB before presentation sharpening. Alpha is the actual history weight or the negative of a `TemporalRejection` value. |
 | Motion view | Neutral gray is still. Red increases to the right, green increases downward. |
 | Rejection view | Green accepts. Gray is cold history, orange is a missing surface or LOD, magenta is depth disagreement, blue is outside the prior frame, yellow is reactive. |

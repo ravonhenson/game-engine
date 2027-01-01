@@ -14,5 +14,5 @@ void main() {
     vec2 clip=2.*gl_FragCoord.xy/temporalJitter.zw-1.-offset;
     vec3 ray=f+x*(clip.x/dot(x,x))+y*(clip.y/dot(y,y));
     uint tag=frameFlag(temporalReactiveSky) ? 0x80000001u : 1u;
-    writeMotion(previousViewProjection*vec4(ray,0.),uvec2(tag,1u),0.);
+    writeMotion(previousViewProjection*vec4(ray,0.),uvec2(tag,1u),vec2(0.));
 }

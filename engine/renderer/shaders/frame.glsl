@@ -31,7 +31,8 @@ layout(set=FRAME_SET,binding=0) uniform Frame {
 
 // Shared with TemporalUniforms::Flag.
 const uint temporalHasHistory=1u, frameAntialiasing=2u, temporalReactiveSky=4u,
-           temporalResolveConfidence=8u, temporalTransparentLayers=16u;
+           temporalResolveConfidence=8u, temporalTransparentLayers=16u,
+           temporalRigidScene=32u, temporalFixedEye=64u, temporalFixedView=128u;
 bool frameFlag(uint flag) { return (temporalFrame.w&flag)!=0u; }
 
 // Two vec4s per light preserve pointLights[2*i] and pointLights[2*i+1].rgb.

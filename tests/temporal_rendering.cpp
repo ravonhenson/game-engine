@@ -190,6 +190,35 @@ int rigid(Fixture& f) {
     return 0;
 }
 
+// A small sideways step prevents the fixed-eye shortcut. Near the horizon
+// the sample moves several metres in depth as the jitter cycles, although
+// the distance at the center of this output pixel never changes.
+int grazing(Fixture& f) {
+    f.app.reset_history();
+    const Quad ground{{{{-200, -1, 1}, {0, 1, 0}},
+                       {{200, -1, 1}, {0, 1, 0}},
+                       {{200, -1, -100}, {0, 1, 0}},
+                       {{-200, -1, -100}, {0, 1, 0}}}};
+    auto d = f.item(6060);
+    d.mesh = {};
+    CHECK(f.app.set_mesh(d.mesh, ground, indices));
+    const auto eye = f.eye;
+    for (int i = 0; i <= 8; ++i) {
+        f.eye.position.x += .001f;
+        CHECK(f.draw({&d, 1}));
+        const auto& motion   = f.data.motion;
+        const auto pixel     = size_t(motion.height / 2 + 4) * motion.width + motion.width / 2;
+        const float expected = std::log2(motion.height / 4.5f);
+        CHECK(std::abs(motion.rgba[4 * pixel + 3] - expected) < .01f);
+        if (!i) continue;
+        CHECK(std::abs(motion.rgba[4 * pixel + 2] - expected) < .01f);
+        CHECK(f.data.result.rgba[4 * pixel + 3] > .8f);
+    }
+    f.eye = eye;
+    CHECK(f.app.release_mesh(d.mesh));
+    return 0;
+}
+
 int deform(Fixture& f) {
     f.app.reset_history();
     auto d      = f.item(99);
@@ -215,10 +244,14 @@ int deform(Fixture& f) {
     CHECK(f.app.set_mesh(d.mesh, both, two) && render() && render());
     std::array<Vec3, 8> previous;
     std::ranges::transform(both, previous.begin(), &SurfaceVertex::position);
-    std::ranges::copy(quad(1.5f, 1), both.begin() + 4);
+    // Put the edge one pixel right of center. Even within the same mesh,
+    // this depth discontinuity must not be mistaken for a sloping surface.
+    const float shift = .52f + .75f / f.unit;
+    std::ranges::copy(quad(shift, 1), both.begin() + 4);
     d.motion.previous_positions = previous;
     CHECK(f.app.set_mesh(d.mesh, both, two));
     CHECK(render() && f.weight() == code(depth) && f.velocity(0, 0));
+    CHECK(f.velocity(1.f / f.unit, shift * f.unit * (4.f / 3.f)));
     CHECK(f.app.set_mesh(d.mesh, original, indices));
     d.motion = {};
     // A moving red foreground uncovers a stationary green surface. Test
@@ -232,6 +265,21 @@ int deform(Fixture& f) {
     layers[0].position.x = 1.25f;
     CHECK(f.draw(layers) && f.weight() == code(surface));
     CHECK(f.channel(f.data.result, 0, 0) < .001f && f.channel(f.data.result, 0, 1) > .6f);
+    // Same meshes, unchanged transforms. Stepping left moves the front
+    // edge twelve pixels and the back surface nine. The newly exposed
+    // strip must show green immediately, with no red foreground history.
+    layers[0].position.x = .52f;
+    CHECK(f.draw(layers) && f.draw(layers));
+    const auto eye = f.eye;
+    f.eye.position.x -= 9 / f.unit;
+    const float strip = 10 / f.unit;
+    CHECK(f.draw(layers) && f.velocity(strip, 9) && f.weight(strip) == code(surface));
+    CHECK(f.channel(f.data.result, strip, 0) < .001f && f.channel(f.data.result, strip, 1) > .6f);
+    f.eye = eye;
+    // A removed occluder invalidates its old pixels, even with a fixed eye.
+    CHECK(f.draw(layers) && f.draw(layers));
+    CHECK(f.draw(std::span(layers).last(1)) && f.weight(strip) == code(surface));
+    CHECK(f.channel(f.data.result, strip, 0) < .001f);
     return 0;
 }
 int actors(Fixture& f) {
@@ -467,7 +515,8 @@ int main(int argc, char**) {
             if (!f.app.stats().gpu_geometry) return 77;
             f.light.geometry = slots == 1 ? GeometryMode::predict : GeometryMode::gpu;
         }
-        if (rigid(f) || deform(f) || actors(f) || (slots == 2 && jitteredLighting(f)) || scaling(f))
+        if (rigid(f) || grazing(f) || deform(f) || actors(f) ||
+            (slots == 2 && jitteredLighting(f)) || scaling(f))
             return 1;
     }
     return argc == 1 ? recovery() : 0;

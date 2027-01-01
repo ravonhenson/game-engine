@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "frame.glsl"
 #include "opacity.glsl"
+#include "motion_depth.glsl"
 layout(early_fragment_tests) in;
 #include "texture_table.glsl"
 layout(set=0,binding=9) uniform sampler2D vectors;
@@ -14,6 +15,7 @@ layout(location=4) flat in uvec2 correspondence;
 layout(location=0) out float trust;
 
 void main() {
+    vec2 depth=motionDepth(previousClip.w);
     float coverage=materialOpacity(flags,texture(albedo,texCoord).a*vertexOpacity);
     if(coverage<=0.) discard;
     // MIN blending keeps the most restrictive decision of all visible layers.
@@ -26,7 +28,7 @@ void main() {
     // Retain coherent decals only. Both layers must be close at both times
     // and must reproject to nearly the same previous output pixel.
     vec4 v=texelFetch(vectors,at,0);
-    if(abs(v.w+log2(gl_FragCoord.w))>.075 || abs(v.z-log2(previousClip.w))>.075) return;
+    if(any(greaterThan(abs(v.zw-depth),vec2(.075)))) return;
     vec2 now=(gl_FragCoord.xy-temporalJitter.xy)/temporalJitter.zw;
     vec2 prior=.5*(previousClip.xy/previousClip.w+1.);
     float delta=length((now-prior)*vec2(temporalFrame.xy)-v.xy);

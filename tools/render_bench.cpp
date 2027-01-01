@@ -38,6 +38,7 @@ int positive(std::string_view s) {
 struct Options {
     std::string scene, preview;
     fs::path study;
+    bool stability = false, reference = false;
     render_tools::RenderOptions aa;
     render_tools::ShadowOptions local;
     int width = 1280, height = 720;
@@ -55,7 +56,8 @@ struct Options {
             "[--size 1280x720] [--benchmark] [--profile-shadows|--profile-graph] [--preview "
             "NEW.png] [--geometry auto|legacy|reference|gpu|hiz|predict] [--aa "
             "off|spatial|temporal] [--no-aa] [--scale 0.5..1] "
-            "[--taa-view color|motion|rejection|weight] [--motion-study NEW_DIR] "
+            "[--taa-view color|motion|rejection|weight] [--motion-study NEW_DIR | "
+            "--stability-study NEW_DIR|- | --stability-reference NEW_DIR] "
             "[--no-indexed-textures] [--no-shadows] [--no-shadow-culling] [--no-validation] "
             "[--frames-in-flight 1|2] "
             "[--studio] [--lights N] [--light-mode auto|clustered|all|single] [--animate-lights] "
@@ -93,8 +95,12 @@ struct Options {
                 shadows = false;
             else if (++i == argc)
                 throw std::invalid_argument(usage);
-            else if (flag == "--motion-study") {
-                study = argv[i];
+            else if (flag == "--motion-study" || flag == "--stability-study" ||
+                     flag == "--stability-reference") {
+                if (!study.empty()) throw std::invalid_argument("Choose one camera study");
+                reference = flag == "--stability-reference";
+                stability = reference || flag == "--stability-study";
+                study     = argv[i];
                 if (study.empty()) throw std::invalid_argument("Expected a study directory");
             } else if (flag == "--lights") {
                 lights = positive(argv[i]);
@@ -140,11 +146,16 @@ struct Options {
         if (mode == LightMode::single_pass && aa.geometry >= GeometryMode::hiz)
             throw std::invalid_argument("Depth-pyramid geometry requires a depth prepass");
         if (!study.empty() && (benchmark || !preview.empty() || compareGeometry || compareLights ||
-                               fs::exists(study)))
+                               (!(stability && study == "-") && fs::exists(study))))
             throw std::invalid_argument(
-                "Choose a new --motion-study directory and run separately from timing, light "
+                "Choose a new study directory and run separately from timing, light "
                 "comparisons and previews");
         aa.select(!benchmark && !compareGeometry && !compareLights && preview.empty());
+        if (reference && (study == "-" || !aa.temporal() || aa.view != TemporalView::color ||
+                          aa.scale != 1 || animate))
+            throw std::invalid_argument(
+                "A stability reference needs a new directory, a fixed scene, temporal AA, "
+                "native scale and the color view");
         if ((animate || overlap) && !lights)
             throw std::invalid_argument("--animate-lights and --overlap require --lights N");
         if (profileGraph && profileShadows)
@@ -264,41 +275,121 @@ struct GraphSamples {
                   << "\n";
     }
 };
+FlyCamera controls(float radius) {
+    FlyCamera fly;
+    fly.speed              = std::clamp(radius * .4f, .01f, 4.f);
+    fly.fast_speed         = fly.speed * 4;
+    fly.normalize_diagonal = true;
+    return fly;
+}
+
+// A single render at each subpixel center. Fail if a resize or a missed
+// submission restarted the grid, even if the final frame was captured.
+void referencePose(Engine& app, Input& input, const Camera& eye, std::span<const Draw> draws,
+                   Lighting light, const fs::path& file) {
+    constexpr auto grid = temporal_reference_grid;
+    light.temporal_view = TemporalView::reference;
+    app.reset_history();
+    auto submitted  = app.stats().submitted;
+    const auto name = file.string();
+    for (uint32_t j = 0; j < grid * grid; ++j) {
+        if (j && (!app.poll(input) || input.pressed(Key::Escape)))
+            throw std::runtime_error("Reference interrupted");
+        const bool last = j + 1 == grid * grid;
+        if (!app.render(eye, draws, {}, light, last ? name.c_str() : nullptr) ||
+            app.stats().submitted != ++submitted)
+            throw std::runtime_error("Missed a reference frame");
+    }
+    const auto graph       = app.inspect_graph();
+    const float lastOffset = .5f - .5f / grid;
+    if (!graph.previous_temporal || graph.jitter_x != lastOffset || graph.jitter_y != lastOffset)
+        throw std::runtime_error("Incomplete reference grid");
+    std::cout << "Saved " << name << "\n";
+}
+
 // Fixed input frames, independent of GPU speed. The same path can be
 // captured with any AA mode and diagnostic view for direct comparison.
 void motionStudy(Engine& app, const Options& options, const Camera& start,
                  std::span<const Draw> draws, Lighting light, float radius) {
-    if (!fs::create_directories(options.study))
+    const bool reportOnly = options.stability && options.study == "-";
+    if (reportOnly && !light.temporal_aa)
+        throw std::invalid_argument("The stability report requires temporal AA");
+    if (!reportOnly && !fs::create_directories(options.study))
         throw std::runtime_error("Cannot create study directory");
     const float pixel = 2.f / (start.focal_length * options.height);
     bench::LightRig rig;
     Input input;
-    for (unsigned i = 0; i <= 108; ++i) {
+    // Both stability paths start at the same pose and sample every
+    // jitter phase. The second uses the interactive mouse and D bindings.
+    constexpr unsigned warm = 48, turn = warm + 16, walk = turn + 12, stop = walk + 12,
+                       settled = stop + 24, span = settled + 8;
+    const auto fly = controls(radius);
+    // Keep the original 4 mm step on large scenes. Small controls such as
+    // the 2 cm BoomBox need the same scale adjustment as the fly camera.
+    const float fineStep = fly.speed * .001f;
+    if (options.stability)
+        std::cout << "Fine step " << fineStep << "   fly speed " << fly.speed
+                  << "   radians per count " << fly.sensitivity << "\n";
+    Camera eye = start;
+    std::vector<float> previous;
+    TemporalImage data;
+    unsigned fixedChanges = 0, movingChanges = 0;
+    const unsigned frames = options.stability ? 2 * span : 109;
+    for (unsigned n = 0; n < frames; ++n) {
         if (!app.poll(input) || input.pressed(Key::Escape))
             throw std::runtime_error("Study interrupted");
-        Camera eye = start;
-        if (i >= 32 && i < 92) {
-            // Quarter-pixel steps at the center, then 12 fast turns.
-            eye.yaw += .25f * pixel * std::min(i - 31, 48u);
-            if (i >= 80) eye.yaw += .04f * (i - 79);
+        const bool interactive = n >= span;
+        const unsigned i       = n % span;
+        if (!interactive || i == 0) eye = start;
+        if (interactive) {
+            if (!i) app.reset_history();
+            CameraMotion motion{};
+            if (i >= turn && i < walk) motion.look_x = 1;
+            if (i >= walk && i < stop) motion.right = 1;
+            fly.move(eye, motion, 1.f / 60);
+        } else if (options.stability) {
+            eye.yaw += .25f * pixel * (std::clamp(i, turn - 1, walk - 1) - (turn - 1));
+            eye.position.z += fineStep * (std::clamp(i, walk - 1, stop - 1) - (walk - 1));
+        } else {
+            if (i >= 32 && i < 92) {
+                // Quarter-pixel steps at the center, then 12 fast turns.
+                eye.yaw += .25f * pixel * std::min(i - 31, 48u);
+                if (i >= 80) eye.yaw += .04f * (i - 79);
+            }
+            if (i == 92) app.reset_history();
         }
-        if (i == 92) app.reset_history();
         if (i == 0 || options.animate)
             rig.update(light, start, float(options.width) / options.height, radius, options.lights,
                        options.overlap, options.animate ? i / 60.f : 0.f);
         options.local.sizeSources(rig);
-        const bool save = i == 15 || i == 16 || i == 23 || i == 24 || (i >= 37 && i <= 40) ||
-                          i == 48 || i == 64 || i == 79 || i == 80 || i == 91 || i == 92 ||
-                          i == 93 || i == 100 || i == 108;
-        const auto file = (options.study / ("frame-" + std::to_string(i) + ".png")).string();
-        TemporalImage data;
-        auto* readback = save && light.temporal_aa ? &data : nullptr;
+        const auto prefix = interactive ? "controls-" : "frame-";
+        if (options.reference) {
+            // One pose for each endpoint plus every step of the turn
+            // and strafe. The final moving pose is also the settled one.
+            if (i == warm || (i >= turn && i < stop)) {
+                const unsigned index = i == warm ? 0 : i - turn + 1;
+                referencePose(app, input, eye, draws, light,
+                              options.study / (prefix + std::to_string(index) + ".png"));
+            }
+            continue;
+        }
+        const bool check  = options.stability && ((i >= warm && i < stop) || i >= settled);
+        const bool sample = i == 15 || i == 16 || i == 23 || i == 24 || (i >= 37 && i <= 40) ||
+                            i == 48 || i == 64 || i == 79 || i == 80 || i == 91 || i == 92 ||
+                            i == 93 || i == 100 || i == 108;
+        const bool save = options.stability ? (i >= warm && !reportOnly) : sample;
+        std::string file;
+        if (save) {
+            const auto index = options.stability ? i - warm : i;
+            file             = (options.study / (prefix + std::to_string(index) + ".png")).string();
+        }
+        auto* readback = (save || check) && light.temporal_aa ? &data : nullptr;
         if (!app.render(eye, draws, {}, light, save ? file.c_str() : nullptr, {}, nullptr,
                         readback) ||
-            app.stats().submitted != i + 1)
+            app.stats().submitted != n + 1)
             throw std::runtime_error("Missing study frame, keep the window visible");
         if (save) std::cout << "Saved " << file;
-        if (readback) {
+        if (readback && save) {
             size_t rejected = 0;
             double speed    = 0;
             for (size_t j = 3; j < data.result.rgba.size(); j += 4)
@@ -309,7 +400,29 @@ void motionStudy(Engine& app, const Options& options, const Camera& start,
                       << "%   mean motion " << 4. * speed / data.motion.rgba.size() << " px";
         }
         if (save) std::cout << "\n";
+        if (readback && check) {
+            const auto& pixels = data.result.rgba;
+            if (pixels.empty() || (!previous.empty() && pixels.size() != previous.size()))
+                throw std::runtime_error("Stability study needs a fixed output size");
+            if (i != warm && i != settled) {
+                for (size_t j = 0; j < pixels.size(); ++j) {
+                    if (j % 4 == 3 || pixels[j] == previous[j]) continue;
+                    if (i >= turn && i < stop)
+                        ++movingChanges;
+                    else
+                        ++fixedChanges;
+                    break;
+                }
+            }
+            previous.swap(data.result.rgba);
+        }
     }
+    if (options.reference)
+        std::cout << "Reference complete, 50 poses at "
+                  << temporal_reference_grid * temporal_reference_grid << " samples per pixel\n";
+    else if (options.stability && light.temporal_aa)
+        std::cout << "Resolved RGB changed on " << fixedChanges << "/44 fixed transitions and "
+                  << movingChanges << "/48 moving transitions\n";
 }
 }  // namespace
 
@@ -392,10 +505,7 @@ int main(int argc, char** argv) try {
                      "camera, R to reset, L for clustered or all lights, H for local shadows, "
                      "T for AA, V for temporal "
                      "views, Esc to quit\n";
-    FlyCamera fly;
-    fly.speed              = std::clamp(radius * .4f, .01f, 4.f);
-    fly.fast_speed         = fly.speed * 4;
-    fly.normalize_diagonal = true;
+    const auto fly = controls(radius);
     Input input;
     unsigned frame = 0;
     size_t rigView = info.views.size();

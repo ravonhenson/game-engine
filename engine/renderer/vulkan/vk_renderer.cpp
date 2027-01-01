@@ -339,6 +339,9 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
     }
     {
         engine::profile::Scope timer(timing, frame.record_ms);
+        if (taa)
+            motion.finish(lighting, light, pipelines.effects.front().program.surface.empty(),
+                          localShadows.stats.updated != 0);
         const bool history = scene_ && pipelines.effects[lighting.effect.slot].program.history;
         VK_TRY(graph.prepare(resources, data, instances, target, slot, imageIndex, readback, linear,
                              diagnostics, clusters, geometry, motion.uniforms, lighting, scene_,

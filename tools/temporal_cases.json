@@ -1,0 +1,65 @@
+[
+  {
+    "id": "interior",
+    "name": "Bistro interior",
+    "views": 1,
+    "model": "cooked/interior.emodel",
+    "environment": ""
+  },
+  {
+    "id": "bistro",
+    "name": "Bistro exterior",
+    "views": 1,
+    "model": "cooked/bistro.emodel",
+    "environment": "ORCA/Bistro_v5_2/san_giuseppe_bridge_4k.hdr"
+  },
+  {
+    "id": "sponza",
+    "name": "Sponza",
+    "views": 6,
+    "model": "cooked/sponza.emodel",
+    "environment": "Intel/main_sponza/textures/kloppenheim_05_4k.hdr"
+  },
+  {
+    "id": "helmet",
+    "name": "Flight Helmet",
+    "views": 1,
+    "model": "Khronos/FlightHelmet/glTF/FlightHelmet.gltf",
+    "environment": ""
+  },
+  {
+    "id": "boombox",
+    "name": "BoomBox",
+    "views": 1,
+    "model": "Khronos/BoomBox/glTF/BoomBox.gltf",
+    "environment": ""
+  },
+  {
+    "id": "spheres",
+    "name": "Metal / roughness",
+    "views": 3,
+    "model": "Khronos/MetalRoughSpheres/glTF/MetalRoughSpheres.gltf",
+    "environment": ""
+  },
+  {
+    "id": "normals",
+    "name": "Normal map",
+    "views": 1,
+    "model": "Khronos/NormalTangentTest/glTF/NormalTangentTest.gltf",
+    "environment": ""
+  },
+  {
+    "id": "mirror",
+    "name": "Mirrored tangents",
+    "views": 1,
+    "model": "Khronos/NormalTangentMirrorTest/glTF/NormalTangentMirrorTest.gltf",
+    "environment": ""
+  },
+  {
+    "id": "uv",
+    "name": "Texture coordinates",
+    "views": 1,
+    "model": "Khronos/TextureCoordinateTest/glTF/TextureCoordinateTest.gltf",
+    "environment": ""
+  }
+]

@@ -19,7 +19,7 @@ layout(set=FRAME_SET,binding=0) uniform Frame {
     vec4 clusterDepth; // near, far, log2(near), log2 step
     mat4 previousViewProjection; // unjittered
     vec4 temporalJitter; // render-pixel jitter, render dimensions
-    uvec4 temporalFrame; // output dimensions, debug view, flags
+    uvec4 temporalFrame; // output dimensions, debug view, flags and age or reference count (bits 16..31)
     vec4 probeOrigin; // first center in world space, spacing
     uvec4 probeGrid; // XYZ counts (zero disables the volume), LightingView
     uvec4 probeInfo; // levels, cells per level, adaptive, change regions
@@ -36,7 +36,9 @@ layout(set=FRAME_SET,binding=0) uniform Frame {
 // Shared with TemporalUniforms::Flag.
 const uint temporalHasHistory=1u, frameAntialiasing=2u, temporalReactiveSky=4u,
            temporalResolveConfidence=8u, temporalTransparentLayers=16u,
-           temporalRigidScene=32u, temporalFixedEye=64u, temporalFixedView=128u;
+           temporalRigidScene=32u, temporalFixedEye=64u, temporalFixedView=128u,
+           temporalSteadyShading=256u, temporalChangedShading=512u,
+           temporalSmallDepthChange=1024u;
 bool frameFlag(uint flag) { return (temporalFrame.w&flag)!=0u; }
 
 // Two vec4s per light preserve pointLights[2*i] and pointLights[2*i+1].rgb.

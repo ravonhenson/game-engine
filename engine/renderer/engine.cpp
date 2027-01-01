@@ -195,7 +195,8 @@ bool Engine::render(const Camera& camera, std::span<const Draw> objects, PointLi
     const bool taa   = lighting.antialiasing && lighting.temporal_aa;
     if (!(lighting.render_scale >= .5f && lighting.render_scale <= 1.f) ||
         lighting.temporal_view < TemporalView::color ||
-        lighting.temporal_view > TemporalView::weight ||
+        lighting.temporal_view > TemporalView::reference ||
+        (lighting.temporal_view == TemporalView::reference && lighting.render_scale != 1.f) ||
         (!taa && (temporal || lighting.temporal_view != TemporalView::color)))
         return false;
     if (lighting.geometry >= GeometryMode::hiz && lighting.light_mode == LightMode::single_pass)

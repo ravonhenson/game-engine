@@ -24,11 +24,13 @@ void main() {
        any(isnan(previousClip)) || any(isinf(previousClip))) return;
     ivec2 at=ivec2(gl_FragCoord.xy);
     uvec2 ids=texelFetch(surfaces,at,0).xy;
-    if(ids.x<=1u || ids.y==0u || (ids.x&0x80000000u)!=0u) return;
-    // Retain coherent decals only. Both layers must be close at both times
-    // and must reproject to nearly the same previous output pixel.
+    if(ids.x==0u || ids.y==0u || (ids.x&0x80000000u)!=0u) return;
+    // Rigid glass and the scene behind it can reproject together even
+    // at very different depths. Require their measured motions to agree.
+    // For changing content retain only close, coherent decals.
     vec4 v=texelFetch(vectors,at,0);
-    if(any(greaterThan(abs(v.zw-depth),vec2(.075)))) return;
+    if(!frameFlag(temporalSteadyShading) &&
+       (ids.x==1u || any(greaterThan(abs(v.zw-depth),vec2(.075))))) return;
     vec2 now=(gl_FragCoord.xy-temporalJitter.xy)/temporalJitter.zw;
     vec2 prior=.5*(previousClip.xy/previousClip.w+1.);
     float delta=length((now-prior)*vec2(temporalFrame.xy)-v.xy);

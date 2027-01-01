@@ -11,6 +11,8 @@ Run these from the repository root in PowerShell. The three scenes and six mater
 
 Right-drag to look around, use WASD to move and Q/E to go down or up. Hold Shift for speed. C cycles the asset's cameras, R resets the current view, L compares clustered and all-lights shading, T switches between spatial and temporal AA, V cycles the [temporal diagnostics](#temporal-rendering-measurements) and Esc exits. Sponza has six cameras. The Bistro scenes each have one.
 
+Use the [flicker regression](#benchmark-flicker-regression) to check standing, turning, moving and stopping across all 16 built-in views. Run `ctest --test-dir build/win -L stability --output-on-failure` for the quick checks, or record a comparison for the offline viewer.
+
 See [reference path tracing measurements](#reference-path-tracing-measurements) for a fixed-camera HDR lighting comparison. See [GPU-driven geometry measurements](#gpu-driven-geometry-measurements) for camera and shadow comparisons against the unculled renderer. For current DDGI results see the [motion and visibility review](#ddgi-motion-and-visibility-review). The [probe ray inspector](#probe-ray-measurements) compares intersections across the full scene without depending on camera visibility.
 
 ## Compare builds
@@ -1147,6 +1149,176 @@ On Windows, start a moving view or the replay from the repository root.
 - `--taa-view motion` shows displacement from the last accepted submission. `rejection` shows where the filter uses current samples alone. `weight` shows how much history survives clipping. `color` is the normal display. See the [diagnostic key](../engine/renderer/README.md#inspecting-reprojection).
 - Interactive `render_bench`, `globe` and offline `battlefield` replay start in temporal mode. In the benchmark viewer and globe press **T** to compare spatial and temporal AA and **V** to cycle the four views. The offline replay keeps its shading shortcuts. The engine API, ordinary timing runs, previews and single captures keep spatial AA by default. A diagnostic view enables temporal AA unless a conflicting mode is specified.
 - `--motion-study NEW_DIR` uses temporal AA by default. It saves 17 PNGs over 109 submissions with a repeatable camera and reports average motion in output pixels and the fraction of rejected history. These readbacks force waits. Keep them separate from timings and choose a fresh directory for each run.
+- `--stability-study NEW_DIR` captures every frame through two turns, two translations and their stops. Use `--stability-study -` for the temporal readback check without writing PNGs.
+- `--stability-reference NEW_DIR` renders a 64-sample reference at each distinct pose of that study. Use the color view, temporal AA, native scale and fixed lights.
+
+### Benchmark flicker regression
+
+The lighting comparisons use fixed views. The interactive benchmark also needs tests for shimmer, stale pixels and detail lost during motion. Run these commands from the repository root in a Visual Studio Developer PowerShell. Reconfigure after installing assets so CTest can register the cameras it finds.
+
+```powershell
+cmake --build build/win --target render_bench temporal_score temporal_quality_test temporal_rendering_test
+ctest --test-dir build/win -L stability --output-on-failure
+.\build\win\render_bench.exe sponza --view 2 --aa temporal
+```
+
+The [desktop checks](../tests/CMakeLists.txt) use the [camera list](../tools/temporal_cases.json) shared with the review tool and run both input routes through every installed camera with temporal AA, clustered lighting and soft local shadows where lights are present. With the complete asset set, there are 16 camera tests. The other checks use [generated slats](../tests/temporal_quality.cpp), [reprojection scenes](../tests/temporal_rendering.cpp) under two geometry paths and [generated PNGs](../tests/temporal_review_tool.py) for the scorer. Only the last runs without a desktop. No test downloads models.
+
+Each camera starts both routes at the same saved pose. Each route warms up for 48 submissions, holds the starting view for 16 frames, turns for 12 and translates for 12. The camera stops for 24 frames without clearing history, then holds for eight more. A single history reset separates the routes.
+
+- **Fine steps** (`frame-*.png`) turn a quarter pixel at screen center per step, then move along world Z by one millisecond of fly speed. That is 4 mm on the large scenes and 0.01 mm on the 2 cm BoomBox.
+- **Fly camera** (`controls-*.png`) applies one mouse count per step, then holds **D** at 60 Hz using the interactive controller.
+
+The quick check requires zero changes in the resolved RGB values for each of the 44 settled frame pairs and a visible response to all 48 movement steps. It detects a frozen image and instability at rest. Measuring shimmer during motion requires a reference at the same pose.
+
+#### Capture a comparison
+
+The [review tool](../tools/temporal_review.py) accepts any subset of the nine presets via `--scene`. Omit that option to test every preset. It requires all selected assets. Use fresh output directories for captures and keep the benchmark windows visible. The full two-build comparison below used 5,408 PNGs and about 4.4 GiB at 1280 × 720. Use `--scene interior` for a shorter run.
+
+```powershell
+$run = "build/benchmarks/temporal-$(Get-Date -Format yyyyMMdd-HHmmss)"
+python -B tools/temporal_review.py --bin build/win --capture --output $run
+Start-Process "$run/review.html"
+```
+
+This first run compares spatial and temporal AA. A static spatial frame can have zero changes as soon as the camera stops, so the report can flag higher counts while temporal AA converges. Use `--strict` for comparisons with a prior temporal build. For a build-to-build comparison, keep that directory, rebuild the engine and run the following. It uses the temporal frames from the first run as the baseline. Leave both directories in place for the viewer.
+
+```powershell
+$next = "${run}-updated"
+python -B tools/temporal_review.py --bin build/win --capture --baseline $run --output $next --strict
+Start-Process "$next/review.html"
+```
+
+Omit `--capture` to score a saved recording again without the GPU. Pass the same `--baseline` and `--scene` selections. Use `--label` for a build name. The offline viewer plays the baseline, updated image and reference together. Select a hotspot or click the frame map to magnify a detail. Click the value for the largest change to center it, then step back one frame. The arrow buttons cross action boundaries so the first frame of a turn, move or stop can be compared with the preceding frame. The CSV contains the per-action counts, errors, gradient ratio and peak coordinates.
+
+To repeat the frame-change checks in three other configurations, use the following command. It saves logs without screenshots. One run uses conventional texture bindings and one frame in flight. The second runs at 75% scale. The third animates 64 local lights, so every fixed pair must also change.
+
+```powershell
+python -B tools/temporal_review.py --bin build/win --check-modes --output "${run}-modes"
+```
+
+#### Measuring motion
+
+`--stability-study NEW_DIR` saves 144 displayed frames. `--stability-reference NEW_DIR` renders the starting pose and each of the 24 moving poses on each route, for 50 references per camera. At a fixed pose it averages an 8 × 8 grid of subpixel centers after the scene tone curve in display-linear RGB. Reprojection, clipping and presentation sharpening are disabled. The scene, lighting and camera must stay fixed for the 64 submissions. The [renderer guide](../engine/renderer/README.md#inspecting-reprojection) explains the API. This reference measures sampling and reconstruction in the raster renderer. Use the [path tracer](#reference-path-tracing-measurements) for lighting accuracy.
+
+The [scorer](../tools/temporal_score.cpp) computes brightness as (R + 2G + B) / 4 on 8-bit channels. For each pixel, it subtracts the reference at the matching pose from the displayed brightness. A jump is the absolute change in that signed error across a frame pair. This removes genuine motion from the score. Counts exclude a two-pixel border and include each pixel each time it jumps. There are 11 pairs within each turn and translation. The first transition into each action is recorded separately in `first_over24`. The comparison checks the first step into the final hold. The CSV tracks RMS image error and RMS gradient relative to the reference to help identify a smoother but blurrier result.
+
+The color and edge panel covers all 12 steps of a turn or translation, including its first step. The RGB counts use the largest absolute change in signed error across the three color channels at each pixel. This catches flashes that have little effect on brightness.
+
+The edge check looks for old brightness values left behind after a change. Start a check when the reference brightness moves by more than 48 levels. Keep that sample if the next two references both stay within six levels of the new value. In the CSV, `edge_samples` counts eligible samples. For `edge24` or `edge48`, the displayed error must point toward the old value and exceed the threshold on all three frames. The peak is the largest of these three-frame minimums. Click it to open the initiating frame. Step forward twice to inspect the result, even when that crosses a turn, move or stop boundary.
+
+`edge24_moving` counts the subset with all three frames in motion. `edge24_flat` counts the subset with at most 12 levels between the lightest and darkest pixels in the final 3 × 3 reference neighborhood. These overlap. Fine geometry or a difference in edge sharpness can also produce a persistent error. A dot beside a motion count marks a rise in any of `edge24`, `edge48`, `edge24_moving` or `edge24_flat`. Hover over the dot or expand **Color and persistent edge errors** to see which counts increased.
+
+A changed settled image, a missed movement step, mismatched inputs or a missing image fails the check. `--strict` checks each turn, translation and stop independently. It fails if the brightness jump count above 24 or 96 levels rises, or if the first step has more jumps above 24. For turns and translations it also fails on higher RMS change in brightness error or higher RGB jump counts above 24 or 96. Persistent edge errors are flagged for inspection. During the 24 frames of convergence, inspect the RMS change alongside the jump counts and final image error. Review small differences across machines before interpreting them.
+
+#### Cause and checks
+
+At `65f1d8b` a single alpha-tested or blended draw disabled rigid coverage for the whole scene. The interior had 89 cutouts among 2,062 matching draws. The exterior had 235 among 1,591, and Sponza had four translucent draws among 405. Jitter alternated which surface occupied one pixel. Rejection then exposed individual samples, and neighborhood clipping removed bright details when the next phase missed them. A distant table highlight at (1085, 348) changed by 154 display levels in one frame.
+
+All four local shadow maps stayed cached across the stationary frames. Disabling local shadows reproduced the flashes. With point emitters and no local maps, all 17 original motion-study PNGs matched between `10f9b79` and `65f1d8b`. Forcing the old rigid branch in the verified fixed interior reduced full-frame brightness jumps above 24 from 8,112 to 544 over 15 pairs. The [updated resolve](../engine/renderer/README.md#distant-subpixel-coverage) also treats missing subpixel details, stationary accumulation and foreground motion separately.
+
+#### Measurements across all presets
+
+These runs used the Windows Release build on an RTX 4070 SUPER with driver 596.49, 1280 × 720 at native scale. Both builds used the same camera paths, clustered lighting and soft shadows with a 0.08 m source radius and 48 samples. The comparison used the renderer at `65f1d8b` with the same replay driver. Both builds reported matching mean motion for all 768 steps. Only the interior has local emitters in these default lighting setups. Motion was scripted at a fixed step. These runs do not measure frame pacing.
+
+The earlier build changed on 704 of 704 settled pairs. The update changed on zero. All 768 movement steps produced a changed image in both builds. A changed pair can be as small as a single channel changing value. Use the brightness thresholds below to judge the scale of the changes.
+
+Each entry counts changes in signed brightness error above 24 levels, before → after, across 11 frame pairs. The fine translation follows world Z. The fly-camera translation is a strafe.
+
+| Camera | Fine turn | Fine translation | Fly turn | Fly strafe |
+| --- | ---: | ---: | ---: | ---: |
+| Bistro interior | 20,461 → 2,217 | 31,878 → 11,780 | 30,865 → 10,766 | 52,377 → 33,996 |
+| Bistro exterior | 58,505 → 20,283 | 18,166 → 4,983 | 99,732 → 60,298 | 160,262 → 112,055 |
+| Sponza 1 | 15,337 → 1,223 | 13,352 → 7,899 | 24,836 → 8,725 | 29,363 → 20,225 |
+| Sponza 2 | 19,179 → 1,532 | 17,011 → 11,017 | 23,947 → 6,045 | 30,855 → 21,565 |
+| Sponza 3 | 4,056 → 548 | 4,937 → 3,946 | 7,659 → 4,663 | 7,310 → 5,291 |
+| Sponza 4 | 13,577 → 1,433 | 11,513 → 7,812 | 17,219 → 5,049 | 21,710 → 16,822 |
+| Sponza 5 | 12,745 → 3,085 | 12,711 → 8,487 | 17,742 → 7,940 | 15,845 → 11,704 |
+| Sponza 6 | 14,473 → 621 | 18,567 → 13,654 | 19,799 → 4,323 | 22,922 → 13,948 |
+| Flight Helmet | 3,244 → 1,076 | 1,214 → 149 | 7,783 → 4,469 | 14,493 → 8,378 |
+| BoomBox | 9,570 → 2,491 | 3,597 → 2,690 | 22,776 → 15,407 | 25,829 → 20,747 |
+| Spheres, silver | 15,274 → 463 | 187 → 13 | 21,564 → 3,532 | 28,689 → 15,813 |
+| Spheres, gold | 10,756 → 583 | 179 → 124 | 21,434 → 3,305 | 28,663 → 14,693 |
+| Spheres, both grids | 3,992 → 982 | 1,746 → 43 | 10,302 → 5,491 | 48,804 → 23,466 |
+| Normal map | 995 → 418 | 497 → 35 | 2,785 → 886 | 19,841 → 10,743 |
+| Mirrored tangents | 743 → 34 | 89 → 53 | 2,104 → 845 | 23,892 → 12,580 |
+| Texture coordinates | 2,341 → 1,283 | 1,168 → 472 | 4,441 → 2,931 | 8,580 → 5,383 |
+
+The total over the 64 moving clips fell from 1,216,483 to 603,513. Jumps above 96 fell from 12,126 to 1,218. The RMS change in brightness error fell from 2.62 to 2.10. Each turn and translation had fewer jumps above 24 and lower RMS variation. No clip had more jumps above 96. Across all first steps into turns and translations, the count above 24 fell from 82,688 to 36,694.
+
+The largest remaining errors occur during the exterior strafe at fine railings, narrow highlights and newly exposed edges. This route still has 112,055 jumps above 24 and 339 above 96. RMS gradient across all motion clips ranged from 92.7% to 101.4% of the reference. RMS image error fell from 2.068 to 1.775 levels overall. It rose on eight material-chart clips by up to 0.096 levels despite their lower variation. Inspect the mirrored tangents, normal maps, small checker patterns and the view with both sphere grids.
+
+The initial Bistro fix left 12 motion clips with at least one higher count or higher variation than the comparison build. The extra cameras identified three causes.
+
+- The silver and gold sphere views put the grids near the far plane. The original coverage rule excluded the last fifth of the depth range. A bound on camera translation, rotation and clip-plane movement restored stable coverage. The [slat test](../tests/temporal_rendering.cpp) rejected six of 24 samples before the bound and zero afterwards. It also checks that geometry leaving the far plane exposes clean sky.
+- On Sponza camera 2, translucent surfaces and the wall behind them can travel together even at different depths. Matching screen motion and allowing mixed coverage during rotation brought changes above 96 on the fine turn from 87 to 0. The test separates a glass pane from the wall and from sky to verify rejection when the layers diverge.
+- On the texture charts, retaining thin silhouettes equally strongly across an ordinary surface carried colors too far during a turn. The filter now checks the central history taps and tightens the bounds on single-surface pixels.
+
+The first 24 frames after stopping let the filter converge. With the initial stationary filter, five stops had more jumps above 24 than the earlier build. Balancing the eight jitter phases and limiting each update to an eighth of the difference brought the count across all 32 stops from 218,968 to 1,041 over 23 pairs per stop. No stop had a higher count. The first stopped frame, counted separately, went from 12,982 to 14. No jump above 96 remained within the 23 pairs. Overall RMS change fell from 1.024 to 0.318 levels. It rose in 13 of the stops by at most 0.059 levels. RMS image error improved in every final hold. At the starting pose it rose on three charts by at most 0.094 levels.
+
+On the generated slats, the new weighting reduced RMS variation while stopping from 0.0181 to 0.0129 after a 0.25 pixel step and from 0.0182 to 0.0130 after a 6.25 pixel step. Final contrast was 93.6% and 93.8% of integrated coverage respectively. Each hold had zero variation. The test also requires the held frame to have lower error than the pan.
+
+The one-frame, conventional-texture run and the 75% render scale run each changed on zero of 704 settled pairs. With 64 lights moving, all 704 changed. All three configurations responded to 768 of 768 movement steps. These checks measure responsiveness and stability. They do not compare image error for those settings.
+
+Across 768 movement steps, the number of pixels with a jump above 24 in any color channel fell from 2,168,293 to 1,101,806. Jumps above 96 fell from 26,238 to 3,102. Every motion clip had fewer RGB jumps above 24.
+
+#### Errors that persist over three frames
+
+The following checks use the same saved images. The second row includes windows starting on either of the final two movement steps.
+
+| Camera during the check | Eligible samples | Above 24 before → after | Above 48 before → after |
+| --- | ---: | ---: | ---: |
+| Moving for all three frames | 1,484,573 | 165 → 229 | 34 → 18 |
+| Reaches the stop | 663,627 | 7,715 → 4,298 | 2,897 → 559 |
+| Total | 2,148,200 | 7,880 → 4,527 | 2,931 → 577 |
+
+Thirteen of the 64 clips had more persistent errors above 24. Four further Sponza clips had fewer above 24 but more above 48. Another two Bistro clips had more on flat areas. The viewer flags all 19 clips. Among the 1,490,734 samples that ended on locally flat areas, the count rose from zero to 14. Two were on the Bistro exterior sign while turning. The remaining 12 were near an interior lamp and exterior wall at the stop. None on flat areas exceeded 48 throughout. Check those edges in the viewer before increasing history reuse. The higher counts during continuous motion warrant attention even though the larger errors and stop totals improved.
+
+The [wall regression](../tests/temporal_rendering.cpp) starts at rest, strafes in both directions and checks the background 3–27 pixels behind a bright edge. A previous trial left a peak red channel of 0.294. The final run measured 0.000418 in linear display color. The interior strafe check counts pixels more than 24 levels above the reference in strips 6–27 pixels behind each of four pendant lights. The earlier build had 35, the discarded trial had 325 and this run had 18.
+
+#### Cost of the temporal change
+
+A local timing driver used the interior lighting above, `--benchmark --profile-graph --aa temporal --no-validation`, and no readbacks. It either kept the camera fixed or added 0.00028 rad yaw and 4 mm along Z each frame. Each run measured 120 frames after 30 warmups. The ranges span two runs per build with the order reversed, in milliseconds at the median.
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| Moving GPU temporal pass | 0.122 | 0.169 |
+| Moving CPU preparation | 0.267–0.270 | 0.311–0.313 |
+| Moving GPU frame | 6.909–6.991 | 7.092–7.121 |
+| Settled GPU temporal pass | 0.075 | 0.029 |
+| Settled CPU preparation | 0.280–0.372 | 0.328–0.463 |
+| Settled GPU frame | 6.586–6.590 | 6.401–6.510 |
+
+Checking material and light inputs adds CPU work. The renderer reuses the existing history images. Both builds reported 782,966,112 live renderer bytes.
+
+#### Frame intervals across all cameras
+
+The short interior runs had one interval above 33 ms in 240 stationary frames on the earlier build and 12 on the update. To check whether this repeated, a longer local run covered all 16 cameras with both builds. It used the same benchmark flags, two frames in flight and FIFO presentation. Each build started with 48 warmups per camera, then 240 fixed frames, 240 moving frames, 32 frames after stopping and 240 held frames. The camera turned by 0.00028 radians and moved along Z by a millisecond of fly speed per step, reversing after 120 steps. The order of the two builds alternated between cameras.
+
+The table shows medians in GPU milliseconds for each phase, before → after. The last column counts gaps above 33 ms between returns from `render` across all 752 frames per build. These gaps include CPU waits and do not measure when the monitor displayed each image.
+
+| Camera | Fixed temporal pass | Moving temporal pass | Moving GPU frame | Gaps above 33 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Bistro interior | 0.075 → 0.029 | 0.121 → 0.169 | 6.984 → 6.936 | 7 → 15 |
+| Bistro exterior | 0.117 → 0.053 | 0.239 → 0.361 | 4.161 → 4.324 | 0 → 0 |
+| Sponza 1 | 0.128 → 0.044 | 0.251 → 0.349 | 4.192 → 4.427 | 0 → 0 |
+| Sponza 2 | 0.123 → 0.040 | 0.224 → 0.294 | 4.295 → 4.592 | 0 → 0 |
+| Sponza 3 | 0.140 → 0.048 | 0.298 → 0.432 | 4.080 → 4.351 | 0 → 0 |
+| Sponza 4 | 0.124 → 0.039 | 0.235 → 0.325 | 4.400 → 4.466 | 0 → 0 |
+| Sponza 5 | 0.148 → 0.048 | 0.315 → 0.444 | 4.133 → 4.289 | 0 → 0 |
+| Sponza 6 | 0.135 → 0.041 | 0.260 → 0.345 | 4.339 → 4.372 | 0 → 0 |
+| Flight Helmet | 0.224 → 0.084 | 0.755 → 1.069 | 3.067 → 3.380 | 0 → 0 |
+| BoomBox | 0.228 → 0.078 | 1.016 → 1.294 | 3.464 → 3.361 | 0 → 0 |
+| Silver spheres | 0.166 → 0.028 | 0.613 → 0.752 | 3.430 → 3.424 | 0 → 0 |
+| Gold spheres | 0.066 → 0.064 | 0.604 → 0.789 | 3.368 → 3.491 | 0 → 0 |
+| Both sphere grids | 0.161 → 0.031 | 0.562 → 0.728 | 3.372 → 3.456 | 0 → 0 |
+| Normal map | 0.064 → 0.084 | 0.645 → 1.126 | 2.152 → 3.220 | 0 → 0 |
+| Mirrored tangents | 0.063 → 0.025 | 0.668 → 1.059 | 2.086 → 2.503 | 0 → 0 |
+| Texture coordinates | 0.063 → 0.024 | 0.761 → 0.988 | 2.525 → 2.329 | 0 → 0 |
+
+The moving temporal pass cost an extra 0.048–0.481 ms across the cameras, with a median increase of 0.136 ms. The normal map chart had the largest increase in both the temporal pass and the whole GPU frame. These results are a single pair per view with variable GPU clocks. The rest of the frame can change in cost between runs.
+
+None of the 7,680 moving intervals exceeded 33 ms. The longest was 23.24 ms on the earlier build and 21.17 ms on the update. The longer gaps occurred in the Bistro interior while stationary. Repeating that view in reverse build order gave eight more gaps on the earlier build and none on the update, for 15 in 1,504 frames on each. All 30 involved at least 32 ms waiting for a frame slot. The GPU submissions being retired took under 7.2 ms. A separate spatial AA control also had intermittent waits on the earlier build. The cause of these waits remains open.
 
 ### Distant trees on the globe
 
@@ -1506,11 +1678,11 @@ These are measured draw-list counts and imported Vulkan texture allocations on t
 
 - **Sponza** exercises 4K textures, stone detail, long sightlines, translucent dirt decals and three shadow cascades. The base glTF specifies zero intensity for all 24 lights. The runner uses the included Kloppenheim HDR panorama and a fixed sun. No Sponza add-on packs are needed.
 - **Bistro exterior** exercises oblique street textures, railings, cutout vegetation, thin shadows and 132 texture sets. It uses the FBX sun and San Giuseppe Bridge panorama. The runner scales the source sunlight by 1/16,000 and the environment by 0.68 to fit the engine's exposure.
-- **Bistro interior** exercises high draw counts, overlapping props, emissive surfaces and the four FBX point lights. The runner scales their intensities by 1/2,200 and adds a weak analytic environment at 0.22. Only the directional sun casts shadows, so this view has no shadow pass.
+- **Bistro interior** exercises high draw counts, overlapping props, emissive surfaces and the four FBX point lights. The runner scales their intensities by 1/2,200 and adds a weak analytic environment at 0.22. Use `--local-shadows soft --source-radius 0.08` to include shadows from the point lights.
 
 The engine prefilters a Radiance panorama into an atlas with 256×128 texels per band, with six reflection roughness levels and one diffuse level. It caps bright samples at 16 in linear space during filtering to limit duplicate sunlight. The physical cameras retain their position, yaw, pitch and vertical field of view. The runner raises the Bistro near plane from 1 mm to 5 cm for depth precision. It uses the static FBX pose.
 
-The renderer currently lacks local reflections, glass transmission, refraction and shadows from local lights. Blended primitives sort by bounds center. Overlapping triangles inside a single draw can still disagree with ideal transparency order. The exterior and the interior use the regular FBX releases. The extra wine scene and its nested liquid materials remain available in the original ORCA files.
+The renderer currently lacks local reflections, glass transmission and refraction. Blended primitives sort by bounds center. Overlapping triangles inside a single draw can still disagree with ideal transparency order. The exterior and the interior use the regular FBX releases. The extra wine scene and its nested liquid materials remain available in the original ORCA files.
 
 ## Shadow culling results
 

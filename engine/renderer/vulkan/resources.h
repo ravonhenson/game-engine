@@ -166,14 +166,18 @@ struct TemporalUniforms {
         rigidScene        = 32u,
         fixedEye          = 64u,
         fixedView         = 128u,
+        steadyShading     = 256u,
+        changedShading    = 512u,
+        smallDepthChange  = 1024u,
     };
     bool has(Flag bit) const { return (frame[3] & bit) != 0; }
     void set(Flag bit) { frame[3] |= bit; }
     engine::Frustum visibility(const engine::Camera& camera, float aspect, bool temporal) const;
     engine::Mat4 projection(const engine::Camera& camera, float aspect) const;
     engine::Mat4 previousViewProjection{};
-    float jitter[4]{};    // jitter in render pixels, render width/height
-    uint32_t frame[4]{};  // output width/height, debug view, flags
+    float jitter[4]{};  // jitter in render pixels, render width/height
+    // Output size, debug view, flags + stationary age or reference count in high 16 bits.
+    uint32_t frame[4]{};
 };
 using MotionWord = std::array<uint32_t, 4>;
 struct ProbeUpload {

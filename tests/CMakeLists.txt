@@ -514,10 +514,51 @@ if(TARGET engine_vulkan)
         add_test(NAME editor_test COMMAND editor_test)
         list(APPEND desktop_tests editor_test)
     endif()
+    if(TARGET temporal_score AND Python3_Interpreter_FOUND)
+        add_test(NAME temporal_review_tool_test COMMAND Python3::Interpreter -B
+                 "${CMAKE_CURRENT_SOURCE_DIR}/temporal_review_tool.py" $<TARGET_FILE:temporal_score>)
+        set_tests_properties(temporal_review_tool_test PROPERTIES LABELS stability TIMEOUT 60)
+    endif()
+    if(TARGET render_bench)
+        # Use the same cameras for desktop tests and the offline comparison.
+        # Asset downloads are opt-in. Reconfigure after installing a new scene.
+        set(assets "${PROJECT_SOURCE_DIR}/build/benchmarks")
+        set(manifest "${PROJECT_SOURCE_DIR}/tools/temporal_cases.json")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${manifest}")
+        file(READ "${manifest}" cameras)
+        string(JSON count LENGTH "${cameras}")
+        math(EXPR last "${count} - 1")
+        foreach(index RANGE 0 ${last})
+            string(JSON scene GET "${cameras}" ${index} id)
+            string(JSON views GET "${cameras}" ${index} views)
+            string(JSON model GET "${cameras}" ${index} model)
+            string(JSON panorama GET "${cameras}" ${index} environment)
+            if(NOT EXISTS "${assets}/${model}" OR (panorama AND NOT EXISTS "${assets}/${panorama}"))
+                continue()
+            endif()
+            foreach(view RANGE 1 ${views})
+                set(test ${scene}_stability_test)
+                if(view GREATER 1)
+                    set(test ${scene}_view_${view}_stability_test)
+                endif()
+                add_test(NAME ${test} COMMAND render_bench ${scene} --view ${view}
+                         --light-mode clustered --local-shadows soft --source-radius 0.08
+                         --shadow-samples 48 --aa temporal --stability-study -)
+                set_tests_properties(${test} PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+                    TIMEOUT 90 RESOURCE_LOCK desktop LABELS "desktop;stability"
+                    FAIL_REGULAR_EXPRESSION "\\[vulkan error\\];VUID-;SYNC-HAZARD"
+                    PASS_REGULAR_EXPRESSION "Resolved RGB changed on 0/44 fixed transitions and 48/48 moving transitions")
+            endforeach()
+        endforeach()
+    endif()
     if(desktop_tests)
         set_tests_properties(${desktop_tests} PROPERTIES TIMEOUT 30 RESOURCE_LOCK desktop
             LABELS desktop FAIL_REGULAR_EXPRESSION "\\[vulkan error\\]")
     endif()
+    set_property(TEST temporal_quality_test temporal_rendering_test geometry_motion_test
+                 APPEND PROPERTY LABELS stability)
+    # Each slot count runs the full 64-sample grid and the camera transition tests.
+    set_tests_properties(temporal_rendering_test geometry_motion_test PROPERTIES TIMEOUT 90)
     if(TEST battlefield_probes_test)
         set_tests_properties(battlefield_probes_test PROPERTIES TIMEOUT 120)
     endif()

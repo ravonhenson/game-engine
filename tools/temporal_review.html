@@ -1,0 +1,447 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Renderer benchmarks · Temporal stability</title>
+<style>
+:root{color-scheme:dark;--ink:#edf5f3;--dim:#afc1c5;--line:#394c51;--card:#192427;--bg:#101719;--mint:#99edc6;--peach:#ffba88}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.5 system-ui,"Segoe UI",sans-serif;color:var(--ink);background:var(--bg);font-variant-numeric:tabular-nums}
+main{width:min(96%,1560px);margin:0 auto;padding:22px 12px 46px}
+header,.row,nav,figcaption,.seek{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header,figcaption,nav,.spread{justify-content:space-between}
+header{padding-bottom:16px;border-bottom:1px solid var(--line)}
+.row{gap:7px}
+h1,h2,p,figure{margin:0}
+h1{font-size:clamp(24px,2.3vw,36px);letter-spacing:-.04em;line-height:1.2;font-weight:630}
+h2{font-size:17px;letter-spacing:-.01em;font-weight:600}
+.kicker{display:block;letter-spacing:.16em;text-transform:uppercase;color:var(--mint);font-size:11px;font-weight:650;margin-bottom:5px}
+.meta,small,label,summary,p{color:var(--dim);font-size:13px}
+.meta{text-align:right}
+button,select,input{font:inherit;accent-color:var(--mint);cursor:pointer}
+button,select{border:1px solid var(--line);background:var(--card);border-radius:6px;min-height:38px;font-size:14px;font-weight:550;color:inherit;padding:8px 11px}
+button:hover,select:hover{border-color:var(--mint)}
+button:disabled,input:disabled{opacity:.55;cursor:wait}
+button[aria-pressed=true],#play{background:var(--mint);border-color:var(--mint);color:#0d2520}
+:focus-visible{outline:2px solid var(--mint);outline-offset:2px}
+label{display:flex;align-items:center;gap:7px;max-width:100%}
+select{color:var(--ink);min-width:0;max-width:100%}
+nav{margin:14px 0}
+#scene{max-width:min(390px,76vw)}
+#phases{gap:5px}
+.deck{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+figure,.card,.seek{border-radius:8px;border:1px solid var(--line);background:var(--card);min-width:0}
+figure{overflow:hidden}
+figcaption{padding:9px 12px;gap:3px 12px;font-weight:600}
+figcaption small{font-weight:400}
+.old{color:var(--peach)}
+.new,a{color:var(--mint)}
+a{text-underline-offset:3px}
+figure a{display:block}
+canvas{width:100%;height:auto;background:#070b0c;display:block}
+.seek{margin:12px 0 16px;padding:10px 12px}
+#play{min-width:72px}
+#seek{min-width:105px;flex:1 1 145px}
+#frame{font-family:ui-monospace,Consolas,monospace;font-size:14px;width:66px;text-align:center}
+#status{font-size:13px;color:var(--dim)}
+.duo{display:grid;grid-template-columns:1fr 1.25fr;gap:16px}
+.card{padding:16px}
+#map{cursor:crosshair;position:relative;border-radius:5px;overflow:hidden;margin:11px 0 6px}
+#mark{position:absolute;border:2px solid var(--mint);box-shadow:0 0 0 999px #07101066;pointer-events:none}
+.scores{display:grid;grid-template-columns:1fr 1fr 1fr;gap:16px;margin:10px 0}
+.scores div{display:grid}
+strong{font-size:clamp(20px,2.4vw,35px);font-weight:600;line-height:1.3;letter-spacing:-.035em}
+.scroll{overflow-x:auto}
+#metrics button,#edges button{font-size:13px;background:none;color:var(--mint);border:none;text-decoration:underline;text-underline-offset:3px;padding:0;min-height:24px}
+table{width:100%;border-collapse:collapse;font-size:14px;text-align:right;white-space:nowrap}
+th{font-weight:530;color:var(--dim);font-size:13px}
+th,td{padding:7px 9px;border-block-end:1px solid var(--line)}
+th:first-child,td:first-child{text-align:left;padding-left:0}
+th:last-child,td:last-child{padding-right:0}
+#metrics{margin:8px 0}
+details{margin-top:13px}
+summary{cursor:pointer}
+details p{margin:6px 0}
+section{margin-top:24px}
+section p{margin:6px 0 10px}
+#matrix button{font-weight:500;padding:2px 0;text-align:left;color:var(--ink);background:none;border:none;min-height:28px}
+#matrix button:hover{text-decoration:underline}
+#matrix tr[aria-current=true]{background:#203834}
+#matrix tr[aria-current=true] button{color:var(--mint)}
+.warn,#status.warn{color:var(--peach)}
+@media(max-width:1050px){
+ .duo{grid-template-columns:1fr 1.2fr}.deck{gap:7px}figcaption{flex-direction:column;align-items:start;padding:7px 10px}
+ figcaption small{font-size:11px}
+}
+@media(max-width:900px){
+ .duo{grid-template-columns:1fr}.scores{gap:8px}.meta{text-align:left}
+}
+@media(max-width:690px){
+ main{width:100%;padding:16px 12px}.deck{grid-template-columns:1fr}figcaption{flex-direction:row;align-items:center}
+ .card,.seek{padding:10px}.seek{gap:7px}.seek label{margin-left:auto;order:3}
+ #seek{order:2;flex-basis:100%}#status{order:3}
+ button,select{padding:7px 9px;font-size:13px}small{font-size:12px}
+ th,td{padding:6px}table{font-size:13px}
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div><span class="kicker">Renderer benchmarks</span><h1>Temporal stability</h1></div>
+  <div class="meta"><div id="summary"></div><div id="resolution"></div></div>
+</header>
+<nav aria-label="Choose a recording">
+  <div class="row">
+    <label>View <select id="scene"></select></label>
+    <label>Route <select id="route"><option value="frame">Fine steps</option><option value="controls">Fly camera</option></select></label>
+  </div>
+  <div class="row" id="phases" role="group" aria-label="Camera action">
+    <button value="still">Standing</button><button value="turn">Turn</button>
+    <button value="travel">Move</button><button value="settle">Stopping</button><button value="held">Settled</button>
+  </div>
+</nav>
+<div class="deck">
+  <figure><figcaption><span class="old">Before</span><small id="label"></small></figcaption>
+    <a target="_blank" rel="noopener" aria-label="Open full baseline image"><canvas></canvas></a></figure>
+  <figure><figcaption><span class="new">Updated</span><small>Temporal AA</small></figcaption>
+    <a target="_blank" rel="noopener" aria-label="Open full updated image"><canvas></canvas></a></figure>
+  <figure><figcaption><span>Reference</span><small>64 samples per pixel</small></figcaption>
+    <a target="_blank" rel="noopener" aria-label="Open full reference image"><canvas></canvas></a></figure>
+</div>
+<div class="seek">
+  <button id="play">Play</button>
+  <button id="prev" aria-label="Previous frame">&#9664;</button>
+  <button id="next" aria-label="Next frame">&#9654;</button>
+  <input id="seek" type="range" min="0" value="0" step="1" aria-label="Frame">
+  <output id="frame" for="seek"></output>
+  <label>Replay <select id="speed"><option value="4">4 fps</option><option value="12" selected>12 fps</option>
+    <option value="30">30 fps</option><option value="60">60 fps</option></select></label>
+  <span id="status" role="status"></span>
+</div>
+<div class="duo">
+  <div class="card">
+    <div class="row spread"><h2>Frame detail</h2>
+      <label>Area <select id="area">
+        <option value="before">Before hotspot</option><option value="after">Updated hotspot</option>
+        <option value="full">Entire frame</option><option value="custom" disabled>Selected point</option>
+      </select></label>
+    </div>
+    <div id="map"><canvas></canvas><div id="mark"></div></div>
+    <p>Select a point to magnify it in all three views. Open any panel to see the original PNG.</p>
+  </div>
+  <div class="card">
+    <span class="kicker" id="phaseLabel"></span><h2>Changes in error above 24 levels</h2>
+    <div class="scores">
+      <div><small>Before</small><strong id="before" class="old"></strong></div>
+      <div><small>Updated</small><strong id="after" class="new"></strong></div>
+      <div><small>Difference</small><strong id="delta"></strong></div>
+    </div>
+    <div class="scroll">
+      <table id="metrics"><thead><tr><th>Measurement</th><th>Before</th><th>Updated</th></tr></thead><tbody></tbody></table>
+    </div>
+    <details id="colorCheck" hidden>
+      <summary>Color and persistent edge errors</summary>
+      <table id="edges"><thead><tr><th>All 12 steps</th><th>Before</th><th>Updated</th></tr></thead><tbody></tbody></table>
+      <p>RGB counts include the entry step. A pixel counts once if any channel’s signed error changes by more than the threshold. Click the peak to inspect the first frame of the strongest three-frame error.</p>
+      <p>For a reference change above 48 levels that stays within 6 levels for two more frames, check all three displayed frames. Persistent error stays on the old side of the new brightness by more than the stated amount on all three. Edges and fine detail can also cause this signal. Inspect the image for trails.</p>
+      <p>“All three moving” excludes windows that reach the stop. “Flat area” requires the final 3 × 3 reference neighborhood to span at most 12 brightness levels.</p>
+    </details>
+    <p id="routeInfo"></p>
+    <details><summary>How to read the measurements</summary>
+      <p>Each pixel has a signed brightness error against the same camera pose rendered on an 8 × 8 sample grid. We subtract the previous error from the current one. A perfect match scores zero even when the scene moves.</p>
+      <p>Counts include each pixel and frame pair over the limit. The first transition into each action is listed separately. Changed frame pairs use the full RGB image. Error metrics exclude a two-pixel border. Edge strength is the ratio of RMS brightness gradients to the reference.</p>
+      <p>The hotspot is the tile with the most squared change in error over this action. A flat score uses the center. Select a largest change to center it, then step back one frame. The arrows also step across action boundaries. During a turn or move, playback reverses at the ends to avoid a jump on repeat.</p>
+    </details>
+  </div>
+</div>
+<section>
+  <div class="row spread"><h2 id="tableTitle"></h2><a href="measurements.csv">Measurements CSV</a></div>
+  <p id="overview"></p>
+  <p>Choose a view to inspect it above. Each pair shows before → updated. Orange values flag more jumps during motion or stopping, or higher RMS variation during motion. A dot marks a higher count on any persistent edge check, including errors during motion or on flat areas. See “Color and persistent edge errors” for details. The status checks both routes for stillness at rest and a response to every movement.</p>
+  <div class="scroll">
+    <table id="matrix"><thead><tr><th>Camera</th><th>Standing · changed</th><th>Turn · &gt;24</th><th>Move · &gt;24</th>
+      <th>Stopping · &gt;24</th><th>Settled · changed</th><th>Status</th></tr></thead><tbody></tbody></table>
+  </div>
+</section>
+</main>
+<script>
+"use strict";
+const report = /*REPLAY_DATA*/;
+const $ = id => document.getElementById(id);
+const phases = {still:[0,15], turn:[16,27], travel:[28,39], settle:[40,63], held:[64,71]};
+const tabs = [...$('phases').children];
+const panes = [...document.querySelectorAll('figure canvas')];
+const map = $('map').querySelector('canvas');
+const format = n => n.toLocaleString('en-US');
+const route = () => $('route').value;
+const view = () => report.views[$('scene').selectedIndex];
+const current = () => view().values[route()][phase];
+let phase = 'still', point, frames = [], generation = 0, timer, direction = 1;
+
+function addRow(tbody, values) {
+  const tr = tbody.insertRow();
+  for (const v of values) {
+    const cell = tr.insertCell();
+    if (v instanceof Node) cell.append(v);
+    else cell.textContent = v;
+  }
+  return tr;
+}
+function matrix() {
+  $('tableTitle').textContent = 'All cameras · ' + $('route').selectedOptions[0].text;
+  const clips = report.views.flatMap(v => {
+    const samples = v.values[route()];
+    return [samples.turn, samples.travel];
+  });
+  const total = (side, field) => clips.reduce((n, c) => n + c[side][field], 0);
+  const pair = field => format(total('before', field)) + ' to ' + format(total('after', field));
+  const regressed = (c, action) => report.checks[action]?.some(f => c.after[f] > c.before[f]);
+  const increases = action => report.views.filter(v => regressed(v.values[route()][action], action)).length;
+  const regressions = increases('turn') + increases('travel');
+  const higher = clips.filter(c => c.after.rmse > c.before.rmse).length;
+  const lingering = clips.filter(c => c.edge_warnings.length).length;
+  $('overview').textContent = 'In ' + clips.length + ' motion clips, jumps above 24 changed from ' +
+    pair('over24') + ' and jumps above 96 from ' + pair('over96') + '. ' +
+    regressions + ' clips had higher variation or jump counts. ' + higher + ' had higher RMS image error. ' +
+    increases('settle') + ' stops had more jumps. ' + lingering + ' clips had a higher count on at least one edge check.';
+  const tbody = $('matrix').tBodies[0];
+  tbody.replaceChildren();
+  report.views.forEach((v, i) => {
+    const button = document.createElement('button');
+    button.textContent = v.name;
+    button.onclick = () => {
+      $('scene').selectedIndex = i;
+      $('scene').onchange();
+      $('scene').focus({preventScroll:true});
+      document.querySelector('nav').scrollIntoView();
+    };
+    const pairs = Object.keys(phases).map(k => {
+      const side = v.values[route()][k];
+      const metric = k === 'still' || k === 'held' ? 'changed' : 'over24';
+      const a = side.before[metric], b = side.after[metric];
+      const span = document.createElement('span');
+      span.textContent = format(a) + ' → ' + format(b);
+      if (b > a || regressed(side, k)) span.className = 'warn';
+      if (side.edge_warnings?.length) {
+        span.append(' •');
+        span.title = 'Higher persistent error counts ' + side.edge_warnings.join(', ');
+      }
+      return span;
+    });
+    const tr = addRow(tbody, [button, ...pairs, v.valid ? 'Responsive' : 'Check frames']);
+    tr.setAttribute('aria-current', v === view());
+    if (!v.valid) tr.lastChild.className = 'warn';
+  });
+}
+function measures() {
+  const {before, after} = current();
+  const [start, end] = phases[phase];
+  const count = end - start;
+  const diff = after.over24 - before.over24;
+  $('before').textContent = format(before.over24);
+  $('after').textContent = format(after.over24);
+  $('delta').textContent = (diff > 0 ? '+' : '') + format(diff);
+  $('delta').className = diff > 0 ? 'warn' : '';
+  $('phaseLabel').textContent = tabs.find(t => t.value === phase).textContent + ' · ' + count + ' frame pairs';
+  const tbody = $('metrics').tBodies[0];
+  tbody.replaceChildren();
+  function row(label, field, show = format, target = tbody) {
+    const a = before[field], b = after[field];
+    const tr = addRow(target, [label, show(a), show(b)]);
+    if (b > a && field !== 'gradient_ratio' && field !== 'changed') tr.lastChild.className = 'warn';
+  }
+  row('Changed frame pairs', 'changed', n => n + ' / ' + count);
+  row('Changes above 96', 'over96');
+  function peakButton(data, field = 'peak') {
+    if (!data[field]) return '0';
+    const jump = document.createElement('button');
+    jump.textContent = format(data[field]);
+    jump.title = field === 'peak' ? 'Step back one frame to compare'
+                                  : 'Step forward twice to see the persistent error';
+    jump.onclick = () => {
+      pause();
+      point = [data[field + '_x'], data[field + '_y']];
+      $('area').value = 'custom';
+      $('seek').value = data[field + '_frame'] - start;
+      paint();
+    };
+    return jump;
+  }
+  addRow(tbody, ['Largest change', peakButton(before), peakButton(after)]);
+  if (start) row('Entry step above 24', 'first_over24');
+  row('RMS change in error', 'flicker_rms', n => n.toFixed(3));
+  row('RMS image error', 'rmse', n => n.toFixed(3));
+  row('Edge strength', 'gradient_ratio', n => n === null ? '—' : (n * 100).toFixed(1) + '%');
+  const moving = phase === 'turn' || phase === 'travel';
+  $('colorCheck').hidden = !moving;
+  const edges = $('edges').tBodies[0];
+  edges.replaceChildren();
+  if (moving) {
+    const edge = (label, key) => row(label, key, format, edges);
+    edge('RGB jumps above 24', 'rgb24');
+    edge('RGB jumps above 96', 'rgb96');
+    edge('Reference steps checked', 'edge_samples');
+    edge('Persistent error above 24', 'edge24');
+    edge('↳ All three moving', 'edge24_moving');
+    edge('↳ Flat area', 'edge24_flat');
+    edge('Persistent error above 48', 'edge48');
+    addRow(edges, ['Peak over three frames', peakButton(before, 'edge_peak'), peakButton(after, 'edge_peak')]);
+  }
+  $('routeInfo').textContent = route() === 'frame'
+    ? 'The camera turns a quarter pixel per step at the center of the frame, then moves along world Z at a scale matched to the model.'
+    : 'The fly camera turns one mouse count per step, then strafes right at the normal speed for a 60 Hz update.';
+}
+function rect() {
+  const {width:w, height:h} = view();
+  const area = $('area').value;
+  if (area === 'full') return [0, 0, w, h];
+  const spot = current()[area];
+  const [x, y] = area === 'custom' ? point : [spot.crop_x, spot.crop_y];
+  const cw = Math.floor(w/4), ch = Math.floor(h/4);
+  const bound = (v, limit) => Math.max(0, Math.min(limit, Math.round(v)));
+  return [bound(x-cw/2, w-cw), bound(y-ch/2, h-ch), cw, ch];
+}
+function paint() {
+  if (!frames.length) return;
+  const index = Number($('seek').value);
+  const [x, y, w, h] = rect();
+  const {width, height} = view();
+  panes.forEach((canvas, i) => {
+    const image = frames[index][i];
+    const ctx = canvas.getContext('2d');
+    ctx.imageSmoothingEnabled = w === width;
+    ctx.drawImage(image, x, y, w, h, 0, 0, canvas.width, canvas.height);
+    canvas.parentNode.href = image.src;
+  });
+  map.getContext('2d').drawImage(frames[index][1], 0, 0, map.width, map.height);
+  Object.assign($('mark').style, {
+    left:100*x/width+'%', top:100*y/height+'%', width:100*w/width+'%', height:100*h/height+'%'
+  });
+  $('frame').value = (index+1) + ' / ' + frames.length;
+}
+function pause() {
+  clearInterval(timer);
+  timer = undefined;
+  $('play').textContent = 'Play';
+}
+function play() {
+  if (!frames.length) return;
+  $('play').textContent = 'Pause';
+  timer = setInterval(() => {
+    const index = Number($('seek').value);
+    if (!index) direction = 1;
+    if (index === frames.length-1) direction = -1;
+    $('seek').value = index + direction;
+    paint();
+    if (phase === 'settle' && index + direction === frames.length-1) pause();
+  }, 1000/Number($('speed').value));
+}
+function step(n) {
+  pause();
+  if (!frames.length) return;
+  const index = Number($('seek').value) + n;
+  if (index < 0 || index >= frames.length) {
+    const tab = tabs[tabs.findIndex(t => t.value === phase) + n];
+    if (!tab) return;
+    phase = tab.value;
+    return loadClip(n < 0);
+  }
+  $('seek').value = index;
+  paint();
+}
+function loadImage(src) {
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error('Missing ' + src));
+    image.src = src;
+  });
+}
+async function loadClip(last = false) {
+  const request = ++generation;
+  pause();
+  frames = [];
+  const v = view(), [start, end] = phases[phase];
+  $('resolution').textContent = v.width + ' × ' + v.height + ' · 48 warm-up frames per route';
+  $('seek').max = end-start;
+  $('seek').value = last ? end-start : 0;
+  $('frame').value = '—';
+  $('status').textContent = 'Loading…';
+  $('status').className = '';
+  const controls = ['play', 'prev', 'next', 'seek'].map($);
+  controls.forEach(el => el.disabled = true);
+  for (const canvas of [...panes, map]) {
+    canvas.width = Math.min(768, v.width);
+    canvas.height = Math.round(canvas.width*v.height/v.width);
+  }
+  for (const panel of panes) panel.parentNode.removeAttribute('href');
+  $('mark').hidden = true;
+  tabs.forEach(tab => tab.setAttribute('aria-pressed', tab.value === phase));
+  measures();
+  const pending = [], cache = new Map();
+  for (let n=start; n<=end; ++n) {
+    const pose = Math.min(24, Math.max(0, n-15));
+    pending.push(Promise.all(v.dirs.map((dir, i) => {
+      const file = dir + '/' + route() + '-' + (i === 2 ? pose : n) + '.png';
+      if (!cache.has(file)) cache.set(file, loadImage(file));
+      return cache.get(file);
+    })));
+  }
+  try {
+    const ready = await Promise.all(pending);
+    if (request !== generation) return;
+    frames = ready;
+    controls.forEach(el => el.disabled = false);
+    $('mark').hidden = false;
+    $('status').textContent = 'Ready';
+    paint();
+  } catch (error) {
+    if (request !== generation) return;
+    $('status').className = 'warn';
+    $('status').textContent = error.message;
+  }
+}
+$('label').textContent = report.label;
+for (const v of report.views) $('scene').add(new Option(v.name, v.key));
+$('summary').textContent = report.views.length + (report.views.length === 1 ? ' camera view' : ' camera views') + ' · 2 routes · 5 actions';
+$('scene').onchange = () => {
+  if ($('area').value === 'custom') $('area').value = 'before';
+  matrix();
+  return loadClip();
+};
+$('route').onchange = () => { matrix(); return loadClip(); };
+tabs.forEach(t => t.onclick = () => { phase = t.value; return loadClip(); });
+$('map').onclick = e => {
+  const bounds = map.getBoundingClientRect();
+  point = [(e.clientX-bounds.left)*view().width/bounds.width,
+           (e.clientY-bounds.top)*view().height/bounds.height];
+  $('area').value = 'custom';
+  paint();
+};
+$('area').onchange = paint;
+$('seek').oninput = () => { pause(); paint(); };
+$('prev').onclick = () => step(-1);
+$('next').onclick = () => step(1);
+$('play').onclick = () => {
+  if (timer !== undefined) return pause();
+  if (phase === 'settle' && Number($('seek').value) === frames.length-1) {
+    $('seek').value = 0;
+    paint();
+  }
+  play();
+};
+$('speed').onchange = () => { if (timer !== undefined) { pause(); play(); } };
+document.addEventListener('keydown', e => {
+  if (e.target.matches('input,select,button,a') || e.altKey || e.metaKey || e.ctrlKey) return;
+  if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+    e.preventDefault();
+    step(e.key === 'ArrowRight' ? 1 : -1);
+  }
+});
+matrix();
+loadClip();
+</script>
+</body>
+</html>

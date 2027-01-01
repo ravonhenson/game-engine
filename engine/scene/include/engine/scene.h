@@ -64,7 +64,8 @@ struct PointLight {
     // World-space radius of a spherical emitter. Zero is a point source.
     // Independent of range and the attenuation softening above.
     float source_radius{};
-    bool cast_shadows = true;
+    bool cast_shadows                        = true;
+    bool operator==(const PointLight&) const = default;
 };
 
 // Direction points away from the source. Cone half-angles are in radians.
@@ -78,7 +79,8 @@ struct SpotLight {
     // World-space radius of a spherical emitter. Zero is a point source.
     // Independent of range and the attenuation softening above.
     float source_radius{};
-    bool cast_shadows = true;
+    bool cast_shadows                       = true;
+    bool operator==(const SpotLight&) const = default;
 };
 
 enum class LocalShadowFilter { off, hard, pcf, soft };
@@ -90,6 +92,7 @@ struct LocalShadowSettings {
     uint32_t samples         = 24;    // 4..64 filter taps for finite sources.
     float near_plane         = .01f;  // In world units from each light.
     float bias               = .35f;  // Depth bias in projected texels.
+    bool operator==(const LocalShadowSettings&) const = default;
 };
 
 // "all" shares the prepass with clustered rendering for reference comparisons.
@@ -100,7 +103,10 @@ enum class LightMode { automatic, clustered, all, single_pass };
 // Reference disables visibility rejection but preserves LOD and draw order.
 enum class GeometryMode { automatic, legacy, reference, gpu, hiz, predict };
 
-enum class TemporalView { color, motion, rejection, weight };
+// Reference is an offline display-linear average over a fixed pose. Keep
+// all inputs fixed for a complete grid. Reset history between scene edits.
+inline constexpr uint32_t temporal_reference_grid = 8;
+enum class TemporalView { color, motion, rejection, weight, reference };
 
 class ProbeVolume;
 struct ProbeRayRequest;

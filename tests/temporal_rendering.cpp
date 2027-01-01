@@ -93,6 +93,243 @@ struct Fixture {
     }
 };
 
+// A stationary alpha-tested edge covers the center pixel on only some
+// jitter phases. Its two layers must converge without losing either
+// contribution, or keeping a stale image through an edit.
+int stationary(Fixture& f) {
+    const auto original       = f.light;
+    auto& light               = f.light;
+    auto foreground           = f.item(710, .5f / f.unit - .52f);
+    foreground.material.alpha = {AlphaMode::mask, 1, .6f};
+    auto background           = f.item(711, 0, {0, 1, 0});
+    background.scale.x        = 5;
+    background.position.z     = -1;
+    std::array draws{foreground, background};
+    auto& front = draws[0];
+    f.app.reset_history();
+    std::vector<float> settled;
+    float nearest = 10, farthest = -10;
+    for (unsigned i = 0; i < 40; i++) {
+        CHECK(f.draw(draws));
+        if (i < 24) continue;
+        auto z   = f.channel(f.data.motion, 0, 3);
+        nearest  = std::min(nearest, z);
+        farthest = std::max(farthest, z);
+        if (settled.empty()) settled = f.data.result.rgba;
+        CHECK(f.data.result.rgba == settled);
+    }
+    CHECK(farthest - nearest > .2f);
+    CHECK(f.channel(f.data.result, 0, 0) > .18f && f.channel(f.data.result, 0, 1) > .18f);
+    CHECK(f.channel(f.data.result, -.25f, 0) > .7f);
+    // Recolor an already settled half-covered pixel across consecutive
+    // jitter phases. The previous tint must not survive in the next view.
+    for (unsigned i = 0; i < 2; ++i) {
+        front.material.tint = i == 0 ? Vec3{0, 0, 1} : Vec3{1, 0, 0};
+        for (unsigned j = 0; j < 25; ++j)
+            CHECK(f.draw(draws));
+        const float stale = f.channel(f.data.result, 0, i == 0 ? 0 : 2);
+        std::cout << "Settled old tint " << stale << "\n";
+        CHECK(stale < .002f);
+    }
+    // Changing the cutoff reveals the green surface under the mask. A
+    // stable object ID alone must not authorize a cross-surface match.
+    front.material.alpha.cutoff = 1.1f;
+    CHECK(f.draw(draws) && f.weight(-.25f) == code(surface));
+    CHECK(f.channel(f.data.result, -.25f, 0) < .001f && f.channel(f.data.result, -.25f, 1) > .7f);
+    front.material.alpha.cutoff = .5f;
+    CHECK(f.draw(draws) && f.channel(f.data.result, -.25f, 0) > .7f);
+    front.material.alpha.factor = .25f;
+    CHECK(f.draw(draws) && f.channel(f.data.result, -.25f, 1) > .7f);
+    front.material.alpha.factor = 1;
+    CHECK(f.draw(draws) && f.draw(draws));
+    front.material.tint = {0, 0, 1};
+    CHECK(f.draw(draws) && f.channel(f.data.result, -.25f, 2) > .7f);
+    light.exposure = 0;
+    CHECK(f.draw(draws) && f.channel(f.data.result, -.25f, 2) < .001f);
+    light                = original;
+    light.environment    = 0;
+    light.sun_radiance   = {};
+    front.material.unlit = false;
+    front.material.tint  = {1, 1, 1};
+    PointLight lamp{{-.25f, 0, 1}, {3, 0, 0}};
+    light.points = {&lamp, 1};
+    for (unsigned i = 0; i < 25; i++)
+        CHECK(f.draw(draws));
+    CHECK(f.weight(-.25f) == 1 && f.channel(f.data.result, -.25f, 0) > .6f);
+    // Keep the span and light ID unchanged. Only its contents change.
+    lamp.intensity = {0, 0, 3};
+    CHECK(f.draw(draws) && f.channel(f.data.result, -.25f, 2) > .6f);
+    CHECK(f.channel(f.data.result, -.25f, 0) < .001f);
+
+    // Glass over a distant surface has no shared motion vector. The
+    // stationary composite can settle, but moving or removing the pane
+    // must reveal the background without retaining its old blue color.
+    light                = original;
+    auto glass           = f.item(712, 0, {0, 0, 1});
+    glass.material.alpha = {AlphaMode::blend, .5f};
+    std::array panes{background, glass};
+    for (unsigned i = 0; i < 25; i++)
+        CHECK(f.draw(panes));
+    CHECK(f.weight() == 1 && f.channel(f.data.result, 0, 2) > .2f &&
+          f.channel(f.data.result, 0, 1) > .2f);
+    panes[1].position.x += .125f;
+    CHECK(f.draw(panes) && f.weight() == code(reactive));
+    for (unsigned i = 0; i < 24; i++)
+        CHECK(f.draw(panes));
+    CHECK(f.weight() == 1);
+    CHECK(f.draw(std::span(panes).first(1)) && f.weight() == code(surface));
+    CHECK(f.channel(f.data.result, 0, 2) < .001f && f.channel(f.data.result, 0, 1) > .7f);
+    f.app.reset_history();
+    return 0;
+}
+
+// Strafe past a bright edge in front of a more distant wall. A thin
+// contribution to a wall pixel must not follow the wall after the
+// foreground has moved on. Look outside the reconstruction footprint.
+int trailingEdge(Fixture& f) {
+    auto front      = f.item(730);
+    auto wall       = f.item(731, 0, {0, 1, 0});
+    wall.position.z = -3;
+    wall.scale      = {12, 4, 1};
+    std::array draws{front, wall};
+    const auto start = f.eye;
+    float peak       = 0;
+    for (float direction : {-1.f, 1.f}) {
+        f.app.reset_history();
+        const float step = direction * 9.25f / f.unit;
+        f.eye.position.x = -6 * step;
+        for (unsigned i = 0; i < 32; ++i)
+            CHECK(f.draw(draws));
+        for (int i = 1; i <= 12; ++i) {
+            f.eye.position.x = (i - 6) * step;
+            CHECK(f.draw(draws));
+            const float edge = direction * .52f - f.eye.position.x;
+            CHECK(f.channel(f.data.result, edge - direction * 4 / f.unit, 0) > .7f);
+            for (int x = 3; x <= 27; ++x) {
+                float p = edge + direction * x / f.unit;
+                peak    = std::max(peak, f.channel(f.data.result, p, 0));
+            }
+        }
+    }
+    std::cout << "Bright edge left on distant wall " << peak << "\n";
+    CHECK(peak < .002f);
+    f.eye = start;
+    f.app.reset_history();
+    return 0;
+}
+
+// Both an entirely missed slat and a clipped object produce a sky
+// sample. Keep the former when all taps are safely inside the frustum.
+int distantCoverage(Fixture& f) {
+    const auto start = f.eye;
+    f.eye.farthest   = 4.3f;
+    auto slat        = f.item(736, .5f / f.unit);
+    slat.scale.x     = .4f / f.unit;
+    std::array draws{slat};
+    f.app.reset_history();
+    unsigned covered = 0, rejected = 0;
+    for (int n = 0; n < 24; ++n) {
+        // Keep the projected point in the same output pixel while
+        // jitter alternates between the bright slat and the background.
+        f.eye.yaw = (n % 2 ? .05f : -.05f) / (4 * f.unit);
+        CHECK(f.draw(draws));
+        covered += f.channel(f.data.motion, 0, 3) > 1;
+        if (n && f.weight() < 0) ++rejected;
+    }
+    std::cout << "Distant slat sampled " << covered << "/24, rejected " << rejected << "\n";
+    CHECK(covered && covered < 24 && rejected == 0);
+    // Backing away through the far plane must expose clean sky in the
+    // center, where even a substantial translation has little parallax.
+    f.eye.yaw = 0;
+    draws[0]  = f.item(737);
+    for (float farPlane : {4.02f, 4.3f}) {
+        f.app.reset_history();
+        f.eye.position.z = 4;
+        f.eye.farthest   = farPlane;
+        CHECK(f.draw(draws) && f.draw(draws) && f.weight() > 0);
+        f.eye.position.z = farPlane + .02f;
+        CHECK(f.draw(draws) && f.info.previous_temporal && f.weight() == code(surface));
+        CHECK(f.channel(f.data.motion, 0, 3) == 0);
+    }
+    f.eye = start;
+    f.app.reset_history();
+    return 0;
+}
+
+// Depth alone cannot decide whether glass and the wall behind it have
+// the same screen motion. Exercise the same rigid pane over wall and sky.
+int glassMotion(Fixture& f) {
+    const auto start    = f.eye;
+    auto pane           = f.item(750, 0, {0, 0, 1});
+    pane.material.alpha = {AlphaMode::blend, .5f};
+    auto wall           = f.item(751, 0, {0, 1, 0});
+    wall.position.z     = -4;
+    wall.scale          = {4, 4, 1};
+    std::array layers{pane, wall};
+    for (size_t count : {1u, 2u}) {
+        f.eye = start;
+        f.app.reset_history();
+        auto draws = std::span(layers).first(count);
+        for (int i = 0; i < 6; ++i) {
+            f.eye.yaw += .004f;
+            CHECK(f.draw(draws));
+            if (i >= 2) CHECK(f.weight() > .3f);
+        }
+        // A tenth-pixel step keeps both layers together. A two-pixel
+        // step separates them by a pixel or more.
+        f.eye.position.x += .1f / f.unit;
+        CHECK(f.draw(draws) && f.weight() > .25f);
+        f.eye.position.x += 2.f / f.unit;
+        CHECK(f.draw(draws) && f.weight() == code(reactive));
+    }
+    f.eye = start;
+    f.app.reset_history();
+    return 0;
+}
+
+// Check the offline grid against an analytic half-covered pixel, then
+// move the camera and switch modes. Neither transition can inherit a
+// partial average or interpret the 64-sample index as an interactive phase.
+int referenceGrid(Fixture& f) {
+    constexpr auto grid   = temporal_reference_grid;
+    const auto start      = f.eye;
+    const auto original   = f.light;
+    auto foreground       = f.item(740, .5f / f.unit - .52f);
+    auto background       = f.item(741, 0, {0, 1, 0});
+    background.position.z = -1;
+    background.scale.x    = 5;
+    std::array draws{foreground, background};
+    CHECK(f.draw(draws));
+    f.light.temporal_view = TemporalView::reference;
+    f.light.render_scale  = .75f;
+    CHECK(!f.app.render(f.eye, draws, {}, f.light));
+    f.light.render_scale = 1;
+    auto first           = [&] {
+        const float offset = .5f / grid - .5f;
+        return !f.info.previous_temporal && f.info.jitter_x == offset && f.info.jitter_y == offset;
+    };
+    for (uint32_t i = 0; i < grid * grid; ++i) {
+        CHECK(f.draw(draws));
+        CHECK(i ? f.info.previous_temporal == f.info.submission - 1 : first());
+        CHECK(f.info.jitter_x == (i % grid + .5f) / grid - .5f);
+        CHECK(f.info.jitter_y == (i / grid + .5f) / grid - .5f);
+    }
+    const auto& im = f.data.result;
+    CHECK(std::abs(f.channel(im, 0, 0) - .5f * f.channel(im, -.25f, 0)) < .005f);
+    CHECK(std::abs(f.channel(im, 0, 1) - .5f * f.channel(im, .25f, 1)) < .005f);
+    CHECK(f.channel(im, 0, 0) > .38f && f.channel(im, 0, 1) > .38f);
+    CHECK(f.draw(draws) && first());
+    CHECK(f.draw(draws) && f.info.previous_temporal);
+    f.eye.position.x += .1f;
+    CHECK(f.draw(draws) && first());
+    CHECK(f.draw(draws) && f.info.previous_temporal);
+    f.light = original;
+    CHECK(f.draw(draws) && !f.info.previous_temporal && f.weight() == code(cold));
+    f.eye = start;
+    f.app.reset_history();
+    return 0;
+}
+
 int rigid(Fixture& f) {
     auto& app   = f.app;
     auto& light = f.light;
@@ -515,7 +752,8 @@ int main(int argc, char**) {
             if (!f.app.stats().gpu_geometry) return 77;
             f.light.geometry = slots == 1 ? GeometryMode::predict : GeometryMode::gpu;
         }
-        if (rigid(f) || grazing(f) || deform(f) || actors(f) ||
+        if (rigid(f) || stationary(f) || trailingEdge(f) || distantCoverage(f) || glassMotion(f) ||
+            referenceGrid(f) || grazing(f) || deform(f) || actors(f) ||
             (slots == 2 && jitteredLighting(f)) || scaling(f))
             return 1;
     }

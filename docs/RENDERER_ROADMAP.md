@@ -103,6 +103,8 @@ The [DDGI review](RENDER_BENCHMARKS.md#ddgi-motion-and-visibility-review) covers
 
 **Review** — [Compare the point room and Bistro interior](RENDER_BENCHMARKS.md#local-light-shadow-measurements) on shared opaque pixels. The [GPU regression test](../tests/local_shadows.cpp) moves a spotlight and a blocker independently, changes skin poses and cutouts, crosses cube faces, reorders lights and exceeds the update and storage budgets. A visibility scanline compares hard edges, source size, falloff and contact hardening to the tracer.
 
+**Stability checks** — The [continuous benchmark replay](RENDER_BENCHMARKS.md#benchmark-flicker-regression) covers all 16 cameras across nine presets. Run `ctest --test-dir build/win -L stability --output-on-failure` with the assets installed. For renderer changes, compare both routes with a saved build and a 64-sample reference at every pose. Check the largest changes and the first step after stopping. The [generated chart](../tests/temporal_quality.cpp) and [reprojection tests](../tests/temporal_rendering.cpp) cover edge contrast, distant slats, clipping, glass and trails on an exposed wall without external assets.
+
 ### 3. Scene reflections
 
 Reflect surrounding geometry on glossy and metallic surfaces. Vary sharpness with roughness and handle geometry that moves off screen. Blend with the environment fallback without counting the same specular energy twice.

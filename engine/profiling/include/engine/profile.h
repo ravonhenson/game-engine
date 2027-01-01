@@ -86,7 +86,7 @@ struct GeometryStats {
     uint32_t meshes{}, materials{}, pages{}, ordinary{}, instances{};
     uint64_t buffer_bytes{}, previous_depth{};
     bool reused_groups{};
-    GeometryCounts camera, prepass;
+    GeometryCounts camera, prepass, local_shadows;
     std::array<GeometryCounts, ShadowStats::capacity> shadows{};
 };
 // Cluster counts are read back only with graph profiling, after slot completion.
@@ -160,7 +160,13 @@ struct ProbeRayStats {
     uint64_t history_submission{};  // Zero initializes directly from this observation.
     uint64_t direction_bytes{}, radiance_bytes{}, volume_bytes{};  // Per active buffer.
 };
+// Last successfully submitted frame. Counts are per light except faces.
+struct LocalShadowStats {
+    uint32_t requested{}, updated{}, reused{}, deferred{}, faces{};
+    uint64_t atlas_bytes{};
+};
 struct RendererStats {
+    LocalShadowStats local_shadows{};
     bool ray_queries = false;
     ProbeRayStats probe_rays{};
     bool indexed_textures      = false;  // Nonuniform sampled image arrays for built-in materials.

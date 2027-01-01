@@ -2,7 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "frame.glsl"
 layout(set=0,binding=9) uniform sampler2D vectors;
-layout(set=0,binding=13) uniform sampler2D filtered;
+layout(set=1,binding=1) uniform sampler2D filtered;
 layout(location=0) out vec4 pixel;
 
 // Recover some local contrast after resampling, only in the displayed image.

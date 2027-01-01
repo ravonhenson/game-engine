@@ -15,7 +15,8 @@ using Kind = ProbeChange::Kind;
 struct Lamp {
     uint64_t key;
     Vec3 position, intensity;
-    float range, radius;
+    float range, radius, sourceRadius;
+    bool casts;
     Vec3 direction{};
     float inner{}, outer{};
     bool operator==(const Lamp&) const = default;
@@ -220,9 +221,10 @@ struct ProbeScene {
             old.lamps, lamps,
             [&](const Lamp& a, const Lamp& b) {
                 if (a == b) return;
-                const float gain =
-                    std::max({relative(a.intensity, b.intensity), relative(a.range, b.range),
-                              relative(a.radius, b.radius)});
+                const float gain = std::max(
+                    {relative(a.intensity, b.intensity), relative(a.range, b.range),
+                     relative(a.radius, b.radius), relative(a.sourceRadius, b.sourceRadius),
+                     a.casts == b.casts ? 0.f : 1.f});
                 const float angle =
                     std::max({separation(a.direction, b.direction), std::abs(a.outer - b.outer),
                               std::abs(a.inner - b.inner)});
@@ -312,8 +314,8 @@ VkResult RayFrame::detectChanges(Resources& r, const engine::ProbeRayRequest& re
     scene.lamps.clear();
     auto point = [&](const engine::PointLight& l, uint32_t type, size_t i) {
         if (l.intensity != Vec3{})
-            scene.lamps.push_back(
-                {key(type, l.light_id.value, i), l.position, l.intensity, l.range, l.radius});
+            scene.lamps.push_back({key(type, l.light_id.value, i), l.position, l.intensity, l.range,
+                                   l.radius, l.source_radius, l.cast_shadows});
     };
     point(primary, 0, 0);
     for (size_t i = 0; i < lighting.points.size(); ++i)
@@ -322,7 +324,8 @@ VkResult RayFrame::detectChanges(Resources& r, const engine::ProbeRayRequest& re
         const auto& s = lighting.spots[i];
         if (s.intensity != Vec3{})
             scene.lamps.push_back({key(2, s.light_id.value, i), s.position, s.intensity, s.range,
-                                   s.radius, direction(s.direction), s.inner_angle, s.outer_angle});
+                                   s.radius, s.source_radius, s.cast_shadows,
+                                   direction(s.direction), s.inner_angle, s.outer_angle});
     }
     order(scene.lamps);
     scene.objects.clear();

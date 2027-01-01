@@ -2,7 +2,7 @@
 
 This is the plan for the shared renderer. Each stage has an observable result and a way to check it. Use the [benchmark scenes](RENDER_BENCHMARKS.md), the globe's streaming route and the animated battlefield as different workloads. Keep one working comparison path while introducing each change.
 
-**Status** — The original six stages and all seven [DDGI steps](#ddgi-build-order) are implemented. Review the [continuous motion, sky visibility and grid results](RENDER_BENCHMARKS.md#ddgi-motion-and-visibility-review) together. Local light shadows are the next [real-time lighting priority](#real-time-lighting-roadmap) after review.
+**Status** — The original six stages, all seven [DDGI steps](#ddgi-build-order) and [local light shadows](#2-local-light-shadows) are implemented. Review the [local shadow measurements](RENDER_BENCHMARKS.md#local-light-shadow-measurements) before [scene reflections](#3-scene-reflections). Area lights remain fourth.
 
 - Stage 1 has [scheduling measurements](RENDER_BENCHMARKS.md#frame-scheduling-comparison), [frame lifecycle notes](../engine/renderer/README.md#frame-lifecycle), an [animation comparison](../tests/frame_slots.cpp) and [recovery tests](../tests/frame_recovery.mm).
 - Stage 2 has [graph measurements](RENDER_BENCHMARKS.md#render-graph-measurements), [resource and history rules](../engine/renderer/README.md#render-graph) and [scene ID conventions](../engine/renderer/README.md#scene-identities).
@@ -99,9 +99,9 @@ The [DDGI review](RENDER_BENCHMARKS.md#ddgi-motion-and-visibility-review) covers
 
 ### 2. Local light shadows
 
-Add direct visibility for point and spot lights in clustered forward shading. Reuse stable light identities and GPU caster selection. Account for casters outside the camera view and budget shadow updates across moving lights.
+**Implemented** — [Local shadows](../engine/renderer/README.md#local-light-shadows) give point lights and spotlights direct visibility in clustered and full-list shading. A persistent atlas reuses valid tiles and budgets complete lights. Light-space culling includes offscreen and animated casters. The [ray reference](../engine/renderer/path/integrator.cpp) samples spherical sources when `source_radius` is positive. `radius` still controls attenuation. Rectangular emitters belong to priority 4.
 
-**Review** — Compare direct light alone in the point-light room and Bistro interior. Move a blocker and a spotlight independently, test cutouts and animated casters, and check shadow stability when the light list changes order or exceeds its budget.
+**Review** — [Compare the point room and Bistro interior](RENDER_BENCHMARKS.md#local-light-shadow-measurements) on shared opaque pixels. The [GPU regression test](../tests/local_shadows.cpp) moves a spotlight and a blocker independently, changes skin poses and cutouts, crosses cube faces, reorders lights and exceeds the update and storage budgets. A visibility scanline compares hard edges, source size, falloff and contact hardening to the tracer.
 
 ### 3. Scene reflections
 

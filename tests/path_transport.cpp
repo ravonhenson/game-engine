@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <limits>
 
 #include "path_test.h"
 
@@ -43,6 +44,60 @@ int delta() {
     l.effect.slot = 1;
     CHECK(rejects([&] { tracer.render({}, l, center(), 1); }));
     CHECK(tracer.stats().samples == 3);
+    return 0;
+}
+// A receiver at z=-4 views the lamp through the edge of a blocker at z=-2.
+// The center direction is blocked. Part of a finite sphere remains visible.
+int finiteSource() {
+    Scene scene;
+    add(scene, -4);
+    auto& blocker      = add(scene, -2);
+    blocker.position.x = 1.97f;
+    PathTracer tracer(std::move(scene));
+    auto l = dark();
+    PointLight point{{2, 0, 0}, white * 20};
+    l.points    = {&point, 1};
+    auto render = [&](unsigned n) {
+        tracer.render({}, l, center(), n);
+        return tracer.image(Layer::primary).pixels[0].x;
+    };
+    CHECK(render(1) == 0);
+    point.radius = std::sqrt(20.f);
+    CHECK(render(16) == 0);
+    point.source_radius = .5f;
+    const float soft    = render(4096);
+    point.cast_shadows  = false;
+    const float clear   = render(4096);
+    CHECK(clear > 0 && soft > .25f * clear && soft < .6f * clear);
+    point.cast_shadows = true;
+    point.radius       = 0;
+    CHECK(close(render(4096), 2 * soft, .0001f));
+    SpotLight spot{point.position, point.intensity, 0, {-.5f, 0, -1}, .35f, .7f};
+    spot.source_radius = point.source_radius;
+    l.points           = {};
+    l.spots            = {&spot, 1};
+    CHECK(close(render(4096), 2 * soft, .0001f));
+    spot.source_radius = 0;
+    CHECK(render(1) == 0);
+    spot.source_radius = -1;
+    CHECK(rejects([&] { render(1); }));
+    point.source_radius = std::numeric_limits<float>::infinity();
+    l.points            = {&point, 1};
+    l.spots             = {};
+    CHECK(rejects([&] { render(1); }));
+
+    // A ray to a point hits this panel. Every ray to the visible part of a
+    // sphere ends before the panel, which lies entirely inside the source.
+    Scene enclosed;
+    add(enclosed, -4);
+    add(enclosed, -.1f, .05f).position.x = 1.95f;
+    tracer.set_scene(std::move(enclosed));
+    point.source_radius = 0;
+    CHECK(render(1) == 0);
+    point.source_radius     = .5f;
+    const auto unobstructed = render(256);
+    point.cast_shadows      = false;
+    CHECK(unobstructed > 0 && close(unobstructed, render(256)));
     return 0;
 }
 int skyDistance() {
@@ -242,5 +297,6 @@ int bounce() {
 }
 }  // namespace
 int main() {
-    return delta() || skyDistance() || furnace() || emitter() || glossy() || fixture() || bounce();
+    return delta() || finiteSource() || skyDistance() || furnace() || emitter() || glossy() ||
+           fixture() || bounce();
 }

@@ -150,10 +150,34 @@ vec3 response(Surface s,vec3 wo,vec3 wi) {
     s.normal=s.face;
     return mix(directResponse(s,wo,wi),mapped,smoothstep(0.,band,nv));
 }
-vec3 localLight(Surface s,vec3 wo,vec3 source,vec3 wi,vec3 incoming,uint key) {
-    vec3 value=response(s,wo,wi)*incoming;
+vec3 localLight(Surface s,vec3 wo,vec4 source,vec3 power,vec4 cone,vec4 shape,uint key) {
+    vec3 delta=source.xyz-s.point;
+    float d2=dot(delta,delta);
+    if(d2<=0.)return vec3(0);
+    float weight=rangeWeight(d2,source.w)/max(d2+shape.y,.0001);
+    if(weight<=0.)return vec3(0);
+    vec3 wi=delta*inversesqrt(d2);
+    if(shape.z>0.) {
+        // One finite-source sample per ray and pass. The CPU probe replay
+        // uses the same two random dimensions, independently of alpha tests.
+        float dist=sqrt(d2);
+        if(dist<=shape.z)return vec3(0);
+        float u=uniform01(scramble(key^0xdb4f0b91u));
+        float v=uniform01(scramble(key^0x92e15775u));
+        float ratio=shape.z/dist;
+        float sin2=ratio*ratio;
+        float c=sqrt(max(0.,1.-sin2));
+        float h=u*sin2/(1.+c), transverse=h*(2.-h), angle=2.*PI*v;
+        vec3 x=normalize(cross(abs(wi.y)>.98 ? vec3(1,0,0):vec3(0,1,0),wi));
+        wi=wi*(1.-h)+(x*cos(angle)+cross(wi,x)*sin(angle))*sqrt(transverse);
+        source.xyz=s.point+wi*(dist*(1.-h-sqrt(max(0.,sin2-transverse))));
+        weight*=2./(1.+c);
+    }
+    if(cone.w>=0.)weight*=spotWeight(wi,cone,shape.x);
+    vec3 value=response(s,wo,wi)*power*weight;
     if (!any(greaterThan(value,vec3(0)))) return vec3(0);
-    vec3 delta=source-s.origin;
+    if (shape.w>64.)return value;
+    delta=source.xyz-s.origin;
     float limit=length(delta);
     if (limit<=0. || blocked(s.origin,delta/limit,limit,key)) return vec3(0);
     return value;
@@ -166,19 +190,12 @@ vec3 illuminate(Surface s,vec3 wo,uint key) {
         if (any(greaterThan(value,vec3(0))) &&
             (options.x==0. || !blocked(s.origin,wi,3.402823466e38,key))) result=value;
     }
-    if (any(greaterThan(intensity.rgb,vec3(0)))) {
-        vec3 offset=lightPosition.xyz-s.point;
-        float d2=dot(offset,offset);
-        if (d2>0.) {
-            float weight=rangeWeight(d2,lightPosition.w)/max(d2+shadowCenter.w,.0001);
-            result+=localLight(s,wo,lightPosition.xyz,offset*inversesqrt(d2),intensity.rgb*weight,key);
-        }
+    if(any(greaterThan(intensity.rgb,vec3(0)))) {
+        vec4 shape=vec4(0.,shadowCenter.w,primarySource.x,primarySource.z>0. ? 0.:65.);
+        result+=localLight(s,wo,lightPosition,intensity.rgb,vec4(0,0,0,-1),shape,key);
     }
-    for (uint j=0u;j<frameInfo.w;++j) {
-        vec3 wi;
-        float weight=lightWeight(j,s.point,wi);
-        if (weight>0.)
-            result+=localLight(s,wo,pointLights[2u*j].xyz,wi,pointLights[2u*j+1u].rgb*weight,key);
+    for(uint j=0u;j<frameInfo.w;++j) {
+        result+=localLight(s,wo,pointLights[2u*j],pointLights[2u*j+1u].rgb,lightCone(j),lightShape(j),key);
     }
     return result;
 }

@@ -15,12 +15,12 @@ vec3 styleEmission(vec3 base) {
 
 // The app keeps its palette and bands. Source selection, range and spot
 // attenuation are identical to the engine's clustered PBR surface.
-vec3 styleLocals(vec3 n) {
+vec3 styleLocals(vec3 n,vec3 plane) {
     vec3 result=vec3(0);
     LightList list=fragmentLights();
     for(uint i=0u;i<list.count;++i) {
         vec3 wi,incident;
-        if(sampleLight(nextLight(list),world,wi,incident)) {
+        if(sampleLight(nextLight(list),world,plane,wi,incident)) {
             float ndl=dot(n,wi);
             float band=.34*smoothstep(.06,.12,ndl)+.32*smoothstep(.37,.45,ndl)
                        +.34*smoothstep(.72,.8,ndl);

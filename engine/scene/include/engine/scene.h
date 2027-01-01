@@ -61,6 +61,10 @@ struct PointLight {
     // Zero uses inverse-square in Lighting::points and the legacy unit
     // radius for the separate primary light passed directly to render().
     float radius{};
+    // World-space radius of a spherical emitter. Zero is a point source.
+    // Independent of range and the attenuation softening above.
+    float source_radius{};
+    bool cast_shadows = true;
 };
 
 // Direction points away from the source. Cone half-angles are in radians.
@@ -71,6 +75,21 @@ struct SpotLight {
     float inner_angle = 0, outer_angle = .78539816f;
     LightId light_id{};
     float radius{};
+    // World-space radius of a spherical emitter. Zero is a point source.
+    // Independent of range and the attenuation softening above.
+    float source_radius{};
+    bool cast_shadows = true;
+};
+
+enum class LocalShadowFilter { off, hard, pcf, soft };
+struct LocalShadowSettings {
+    // Opt in independently of sun shadows and hardware ray queries.
+    LocalShadowFilter filter = LocalShadowFilter::off;
+    uint32_t tile_size       = 512;   // 128, 256 or 512 texels per face, 8 x 8 tiles.
+    uint32_t max_updates     = 4;     // 1..4 dirty lights per frame. All faces update together.
+    uint32_t samples         = 24;    // 4..64 filter taps for finite sources.
+    float near_plane         = .01f;  // In world units from each light.
+    float bias               = .35f;  // Depth bias in projected texels.
 };
 
 // "all" shares the prepass with clustered rendering for reference comparisons.
@@ -129,6 +148,7 @@ struct Lighting {
     LightingView lighting_view = LightingView::beauty;
     // Borrowed through render(). Trace only, or update a live volume instead of probes.
     const ProbeRayRequest* probe_rays{};
+    LocalShadowSettings local_shadows{};
     uint32_t shadow_passes() const { return shadows ? (cascaded_shadows ? 3u : 1u) : 0u; }
 };
 

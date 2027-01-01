@@ -22,10 +22,13 @@ vec3 toonShade(vec3 base,float depth) {
     ProbeResult probes=sampleProbes(world,n,n);
     vec3 fill=probes.weight<0. ? shade*mix(vec3(sun.w),radiance.rgb*.25,value)
                               : shade*radiance.rgb*(.25*value)+styleIndirect(probes);
-    vec3 lit=base*(fill+styleLocals(n))+styleEmission(base);
+    vec3 lit=base*(fill+styleLocals(n,n))+styleEmission(base);
     vec3 delta=lightPosition.xyz-world;
-    float local=max(dot(n,delta/max(length(delta),.001)),0.);
-    lit+=base*intensity.rgb*smoothstep(.25,.35,local)/(1.+dot(delta,delta));
+    vec3 wi=delta/max(length(delta),.001);
+    float local=max(dot(n,wi),0.);
+    float d2=dot(delta,delta);
+    lit+=base*intensity.rgb*smoothstep(.25,.35,local)*rangeWeight(d2,lightPosition.w)
+        /max(.0001,shadowCenter.w+d2)*localVisibility(world,n,wi,primarySource.xy);
 
     float metal=surface.x;
     float highlight=max(dot(n,(l+v)/max(.0001,length(l+v))),0.);

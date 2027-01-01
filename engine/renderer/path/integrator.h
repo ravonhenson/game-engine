@@ -4,8 +4,8 @@
 namespace engine::trace::detail {
 struct Delta {
     Vec3 position, intensity, axis;
-    float range, radius2, inner, outer;
-    bool spot;
+    float range, radius2, inner, outer, sourceRadius;
+    bool spot, casts;
     bool operator==(const Delta&) const = default;
 };
 struct Frame {

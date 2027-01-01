@@ -63,7 +63,7 @@ Start-Process "$run/review.html"
 - The offline default jitters camera samples. `--compare` selects the pixel center unless `--grid N` is supplied. For N in 1, 2, 4 or 8, Vulkan draws at N times the width and height. Both paths average the same N×N subpixel centers before tone mapping. Finish on a multiple of N² samples per pixel (spp). Early checkpoints may cover only part of the grid. Spatial and temporal AA are disabled for the raster capture. The drawable must fit the desktop. On the test display, 1536×864 fit and a 2048×1152 request was resized to 2048×1061 and rejected.
 - Each run saves `run.txt` with the command, camera, scene counts, timings and material notes, plus cumulative `progress.csv`. `reference.pfm` is the sum of `direct`, `environment` and `indirect`. The PFM files contain 32-bit RGB before exposure with the bottom row first. PNG previews use the same exposure and display curve on both sides. No denoiser runs. `--checkpoints` saves progressive estimates at 1, 4, 16, 64 and subsequent powers of four below the final sample count.
 - Vulkan ambient is `vulkan` minus `vulkan-direct`, a second capture of the explicit PBR direct-light view. The earlier Stage 6 measurements used the equivalent environment-off baseline before probes existed. Traced ambient is visible sky plus indirect light. The `unoccluded-sky` control restores blocked first-reflection sky samples and excludes surface bounces. Compare it against Vulkan ambient to distinguish approximate environment shading from missing visibility. The `error` and `ambient-error` images show absolute differences for the entire frame. `comparison.csv` records linear RGB errors and mean luminance over the common fully covered pixels in `comparison-mask`. Transparent layers over an opaque background can still contribute.
-- The tracer uses bilinear finest-mip textures, stochastic opacity and ray visibility. It omits baked occlusion. Both paths share the engine's analytic sky or its reduced HDR panorama with solar peaks limited to 16 before filtering. The tracer includes local light shadows and mesh light transport. Vulkan uses filtered directional shadow maps, unshadowed local lights and approximate image-based lighting. A direct-light discrepancy can include any of these differences.
+- The tracer uses bilinear finest-mip textures, stochastic opacity and ray visibility. It omits baked occlusion. Both paths share the engine's analytic sky or its reduced HDR panorama with solar peaks limited to 16 before filtering. The tracer includes local light shadows and mesh light transport. The original Vulkan baseline used filtered directional shadow maps, unshadowed local lights and approximate image-based lighting. [Optional local shadows](#local-light-shadow-measurements) now isolate visibility. A direct-light discrepancy can include any of these differences.
 
 ### Reproduce the high-sample runs
 
@@ -141,6 +141,130 @@ The following linear RGB errors use the same foreground mask. The last two colum
 - **FlightHelmet** — The sky plus bounce mean is close to Vulkan ambient. The remaining error includes sharp highlights, normal-map filtering and the different treatment of baked occlusion. A small mean difference can hide localized errors.
 
 The [renderer guide](../engine/renderer/README.md#scope-of-the-reference) lists the static-scene constraints. The offline tracer and comparison leave real-time lighting behavior unchanged.
+
+## Local light shadow measurements
+
+[Local light shadows](../engine/renderer/README.md#local-light-shadows) run on the regular Vulkan path. Rebuild the shader programs, benchmark, tracer and [GPU test](../tests/local_shadows.cpp) together. The point-room command needs no imported assets. For Bistro use the [cooked interior](#get-or-rebuild-the-assets).
+
+```powershell
+cmake --build build/win --target path_trace render_bench local_shadows_test --parallel
+.\build\win\path_trace.exe bounce --size 352x352 --grid 1 --samples 2048 --bounces 0 --seed 156 --compare --local-shadows soft --source-radius 0.105 --shadow-samples 48
+.\build\win\render_bench.exe interior --light-mode clustered --local-shadows soft --source-radius 0.08 --shadow-samples 48
+```
+
+Press **H** to cycle off, hard, PCF and soft in the benchmark. **L** switches between clustered and full-list shading. `--source-radius` overrides the physical radius of each point and spot in world units. It leaves `radius` and `range` unchanged. With a zero source radius the soft filter performs the same visibility test as hard shadows. PCF has an explicit 3 × 3 texel footprint even for a point source.
+
+### Compare against the tracer
+
+```powershell
+$run = "build/benchmarks/local-shadows-$(Get-Date -Format yyyyMMdd-HHmmss)"
+$env:VK_LAYER_VALIDATE_SYNC = "1"
+python -B tools/local_shadow_review.py --bin build/win --output $run
+Start-Process "$run/review.html"
+```
+
+[The study](../tools/local_shadow_review.py) captures 12 matched views plus seven edge scans. Allow room for a 1536 × 864 drawable. The HTML embeds its images and curves. Choose **Sphere**, drag the divider across the red wall or the bar, then select **Check against tracer**. **Compare error maps** shows the absolute RGB differences using the same display transform. **Inspect edges** magnifies the original pixels. Run `python -B tools/local_shadow_review.py --review $run` to rebuild the report without tracing again.
+
+- The [tracer](../engine/renderer/path/integrator.cpp) samples a sphere's visible solid angle. Shadow rays stop at the near intersection. The Vulkan [filter](../engine/renderer/shaders/local_shadows.glsl) estimates blocker separation from a depth map and projects a disk at that depth. A tap outside the source cone gets one corrected depth lookup. The PBR surface applies the visibility of each sampled direction to its own highlight.
+- Use `shadow-comparison.csv`, `primary.pfm`, `vulkan-direct.pfm` and `direct-error.pfm`. These compare visible emission and direct sun and local light on common opaque pixels. Bistro has 44,024 emitting triangles. The original `direct` row in `comparison.csv` also counts their illumination on other surfaces, which would confound the shadow measurement.
+- The study checks identical cameras, CPU references and coverage across filters. It recomputes RGB mean absolute error (MAE), root mean square error (RMSE) and peak absolute error from the linear float images. Both cameras use view 1, seed 156, exposure 1, zero indirect bounces and the original Stage 6 subpixel grids. The point room uses 352 × 352, a 1 × 1 grid and 108,900 common pixels. Bistro interior uses 384 × 216, a 4 × 4 grid and 82,944 common pixels. For a point emitter one sample per subpixel suffices for the primary term. For a sphere the tracer uses 2,048 samples per pixel in the room and 512 in Bistro. Vulkan uses 512 texels per face and 48 taps for finite sources. Validation and synchronization checks are on for image comparisons.
+
+| View | Emitter radius | Filter | MAE | RMSE | Peak absolute |
+| --- | ---: | --- | ---: | ---: | ---: |
+| Point room | 0 | Off | 0.008347 | 0.039409 | 0.4695 |
+| Point room | 0 | Hard | 0.000219 | 0.004335 | 0.3706 |
+| Point room | 0 | PCF | 0.000445 | 0.004963 | 0.3706 |
+| Point room | 0.105 | Off | 0.008594 | 0.038899 | 0.7961 |
+| Point room | 0.105 | Hard | 0.001058 | 0.008673 | 0.7961 |
+| Point room | 0.105 | Soft | 0.000583 | 0.006525 | 0.7961 |
+| Bistro interior | 0 | Off | 0.007512 | 0.026307 | 4.5246 |
+| Bistro interior | 0 | Hard | 0.001140 | 0.019837 | 2.7556 |
+| Bistro interior | 0 | PCF | 0.001257 | 0.019341 | 2.7566 |
+| Bistro interior | 0.08 | Off | 0.009202 | 0.052957 | 8.4091 |
+| Bistro interior | 0.08 | Hard | 0.003212 | 0.046363 | 4.3644 |
+| Bistro interior | 0.08 | Soft | 0.002582 | 0.025357 | 2.9524 |
+
+For zero-size emitters, hard shadows reduced mean error relative to off by 97.4% in the point room and 84.8% in Bistro. PCF softened the true hard edge and raised mean error in both views. With a finite source, soft filtering reduced mean error relative to hard shadows by 44.9% and 19.6% respectively. Each comparison holds emitter size and falloff fixed. A finite source also changes the highlight and the lighting of nearby fixtures, so comparisons across different source sizes measure a different scene.
+
+The point room's largest remaining error for the spherical source is on the polished highlight. Bistro's brightest error is on the upper-right lamp. In the soft image, the 32 × 27 rectangle starting at (332, 0) in top-left coordinates contains 24.6% of the total absolute RGB error. Choose **Compare error maps** and **Inspect lamp** to see the discrepancy. The raster filter has a single depth layer from the center of each light. It cannot recover a second blocker hidden behind a surface inside an emitter.
+
+### Shadow edge measurements
+
+The [controlled edge test](../tests/local_shadows.cpp) uses a fixed front-facing panel and moves a blocker along the path to the light. Its projected edge stays fixed. Each renderer divides its blocked scanline by its own clear scanline, with the same geometry, emission and attenuation. Width counts the pixels where visibility is between 10% and 90%. The tracer uses one center sample for a point source or 2,048 source samples for a sphere. The GPU uses 48 filter taps.
+
+| Light | Source radius | Falloff radius | Blocker distance from receiver | GPU width | Traced width | Mean visibility error |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Point | 0 | 0 | 50% | 0 px | 0 px | 0.00% |
+| Point | 0 | 3 | 50% | 0 px | 0 px | 0.00% |
+| Point | 0.11 | 0 | 50% | 6 px | 7 px | 0.48% |
+| Point | 0.22 | 0 | 50% | 14 px | 14 px | 0.90% |
+| Point | 0.22 | 3 | 50% | 14 px | 14 px | 0.90% |
+| Point | 0.22 | 0 | 25% | 4 px | 4 px | 0.48% |
+| Spot | 0.22 | 0 | 50% | 14 px | 14 px | 0.75% |
+
+The two zero-size rows check that attenuation alone cannot create a penumbra. The 0.22-unit source also gives the same width at two different falloff radii. Moving the blocker nearer to the receiver reduces the width from 14 to 4 pixels.
+
+### Shadow update and filter cost
+
+The measurements use the Windows Release build on a Ryzen 7 3700X and RTX 4070 SUPER with driver 596.49. Two frame slots, GPU geometry, clustered lights, AA off and API validation off. The benchmark warms up for 30 frames and records 120 without image readback. The 720p numbers are medians of three run percentiles with the order rotated. CPU covers preparation, recording and queue submission. GPU timestamps exclude presentation waits. The separate 800 × 450 graph profile includes additional diagnostics. Its local depth time covers atlas rendering. Geometry selection and sampling in the scene shader are outside that pass.
+
+```powershell
+$bench = ".\build\win\render_bench.exe"
+$mode = @("interior","--aa","off","--geometry","gpu","--light-mode","clustered","--benchmark","--no-validation")
+$rig = @("--lights","4","--overlap","--local-shadows","hard")
+& $bench @mode --size 1280x720 --local-shadows off
+& $bench @mode --size 1280x720 --local-shadows hard
+foreach ($taps in 8,24,48) {
+    & $bench @mode --size 1280x720 --local-shadows soft --source-radius 0.08 --shadow-samples $taps
+}
+foreach ($size in "1280x720","800x450") {
+    $timing = @("--size",$size)
+    if ($size -eq "800x450") { $timing += "--profile-graph" }
+    & $bench @mode @timing @rig
+    & $bench @mode @timing @rig --animate-lights
+    & $bench @mode @timing @rig --animate-lights --no-shadow-culling
+    & $bench @mode @timing @rig --animate-lights --shadow-updates 1
+}
+```
+
+The four authored point lights fill 24 faces at startup. All four maps are reused after warmup, so the graph removes the local depth pass. Filtering is still per pixel. The [generated rig](../tools/bench_lights.h) contains three point lights and a moving spotlight when animated. Each frame can update all 19 faces. Counts below are the last measured submission.
+
+| Interior, 1280 × 720 | GPU p50 ms | GPU p95 ms | CPU p50 ms | Final faces drawn |
+| --- | ---: | ---: | ---: | ---: |
+| Authored points, off | 0.516 | 0.928 | 0.325 | 0 |
+| Authored points, hard | 0.603 | 0.610 | 0.390 | 0 |
+| Authored spheres, 8 taps | 2.082 | 3.493 | 0.498 | 0 |
+| Authored spheres, 24 taps | 4.298 | 4.939 | 0.412 | 0 |
+| Authored spheres, 48 taps | 6.793 | 6.927 | 0.425 | 0 |
+| Generated rig, still | 0.783 | 1.185 | 0.380 | 0 |
+| Generated rig, moving | 1.447 | 2.307 | 0.666 | 19 |
+| Moving, caster culling off | 3.924 | 3.971 | 0.718 | 19 |
+| Moving, one update | 0.752 | 1.602 | 0.503 | 6 |
+
+| Interior, 800 × 450 | Local depth GPU p50 ms | Local depth GPU p95 ms | Final caster draws | Final caster triangles |
+| --- | ---: | ---: | ---: | ---: |
+| Generated rig, still | No pass | No pass | 0 | 0 |
+| Generated rig, moving | 0.527 | 1.258 | 7,627 | 4,127,607 |
+| Moving, caster culling off | 3.213 | 6.098 | 39,178 | 19,818,463 |
+| Moving, one update | 0.176 | 0.178 | 2,270 | 1,274,689 |
+
+Caster culling cut the final triangle count by 79.2% and the median atlas rendering time by 83.6% in this rig. Restricting the budget to one update reduced work further and left three moving lights unshadowed. The budget counts whole lights. One cube updated all six faces. With 12 overlapping moving lights, 256-texel tiles, two updates, 0.08 m sources and the soft filter, the final frame updated two point lights, deferred ten and used a 16 MiB atlas. The 512-texel runs used a 64 MiB atlas shared by both frame slots.
+
+The benchmarks include the PBR cost of integrating the spherical source. A hard point light and a soft finite light differ in both BRDF integration and visibility. To isolate filter quality, compare the **same** source radius and equal tap budgets, as in the image measurements above. For a static scene with a small GPU budget, use hard shadows on point emitters or reduce the tap count for finite sources.
+
+### Correctness checks
+
+```powershell
+ctest --test-dir build/win -R '^(local_shadows_test|path_transport_test|path_tool_test|path_comparison_test|probe_update_rendering_test)$' -V
+$check = @("interior","--size","800x450","--aa","off","--geometry","gpu","--light-mode","clustered","--local-shadows","soft","--source-radius","0.08","--shadow-samples","48")
+.\build\win\render_bench.exe @check --compare-geometry
+.\build\win\render_bench.exe @check --shadow-updates 1 --compare-lights
+.\build\win\render_bench.exe @check --shadow-tile 256 --shadow-updates 2 --lights 12 --overlap --compare-lights
+```
+
+The [GPU test](../tests/local_shadows.cpp) moves the light and the blocker independently, crosses a cube seam, moves a blocker behind the eye and tests skinning, mask coverage, mesh replacement and three shading styles. It reverses light order, changes importance and checks complete and partial atlas updates. The full-capacity case fills ten cubes and four spot projections. A further point light stays unshadowed. The [transport test](../tests/path_transport.cpp) checks partial visibility with a fixed camera ray and verifies that a blocker entirely inside a spherical source cannot hide its near surface.
+
+Clustered and full-list lighting matched in all 1,440,000 HDR channels for each of the two Bistro comparisons, including the 12-light case. Over four camera pairs the GPU geometry path also matched the reference in all 5,760,000 channels. A one-slot preview using one update per frame and compatibility textures converged to the same PNG bytes as a two-slot preview using four updates per frame and indexed textures. Static comparisons wait for valid maps to accumulate. Interactive frames obey the configured update limit and can show unshadowed lights while maps are pending.
 
 ## DDGI motion and visibility review
 
@@ -296,7 +420,7 @@ python -B tools/probe_review.py "$study/bounce" "$study/room" --hdr --output "$s
 Start-Process "$study/review.html"
 ```
 
-[The review page](../tools/probe_review.py) compares **GI off**, **GI on** and **Path traced**. In the realistic view, select **Diffuse total** to judge lighting separately from the missing local shadows and scene reflections. Choose **Bounce** to see light transferred from the walls. **Emitters** isolates the panel's direct diffuse contribution. **Coverage** shows pixels without a visible neighbor in red. The **Toon** and **Zine** tabs show actual resolved Vulkan frames. The error table always describes the realistic shader. Use the exposure slider for dark interiors. Exposure has no effect on the measurements.
+[The review page](../tools/probe_review.py) compares **GI off**, **GI on** and **Path traced**. In the realistic view, select **Diffuse total** to judge lighting separately from local shadows and scene reflections omitted by that baseline. Choose **Bounce** to see light transferred from the walls. **Emitters** isolates the panel's direct diffuse contribution. **Coverage** shows pixels without a visible neighbor in red. The **Toon** and **Zine** tabs show actual resolved Vulkan frames. The error table always describes the realistic shader. Use the exposure slider for dark interiors. Exposure has no effect on the measurements.
 
 - `--probes` implies `--compare`. The default is one pass of 64 spherical directions at **every** probe. The CPU estimator also samples secondary paths, emitters and connections from local lights with visibility rays. `--probe-passes N` repeats the offline fill with new rotations. This measures sampling noise without the live 0.97 temporal history.
 - `--probe-resolution N` controls the longest grid axis, from 2 through 64, default 10. The other counts follow the scene bounds. The outermost centers enclose the geometry. Memory scales with the product of the counts. Each center uses 2,912 bytes on CPU and another 2,912 bytes in shared GPU data, plus temporary staging. Captures through step 4 used 2,880 bytes per center. [Placement](#probe-state-measurements) and [adaptive history](#probe-motion-measurements) each added 16 bytes. The buffer must fit the device storage range.

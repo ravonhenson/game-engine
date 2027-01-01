@@ -61,6 +61,7 @@ add_library(engine STATIC
     vulkan/geometry_draw.cpp
     vulkan/geometry_table.cpp
     vulkan/instancing.cpp
+    vulkan/local_shadows.cpp
     vulkan/passes.cpp
     vulkan/pipelines.cpp
     vulkan/probe_changes.cpp

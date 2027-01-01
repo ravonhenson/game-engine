@@ -1,6 +1,6 @@
 #version 450
-// One invocation per ordinary LOD candidate or per instance. Bits 0 / 4 are
-// the near / far camera lists. Bits 1..3 belong to independent shadow tiles.
+// One invocation per ordinary LOD candidate or per instance. Bits 0 / 31 are
+// the near / far camera lists. Bits 1..27 belong to sun and local shadow faces.
 layout(local_size_x=128) in;
 struct Instance {
     vec3 position;
@@ -10,6 +10,7 @@ struct Instance {
     uint objectId;
 };
 struct Tile { vec4 x, y, origin; };
+struct LocalFace { vec4 originNear, sideTan, upTile, forwardRange; };
 layout(std430,set=0,binding=0) readonly buffer Table { uvec4 data[]; };
 layout(std430,set=0,binding=1) readonly buffer Population { Instance instances[]; };
 layout(std430,set=0,binding=2) writeonly buffer Visibility { uint masks[]; };
@@ -20,8 +21,9 @@ layout(std140,set=0,binding=4) uniform Params {
     vec4 eye;
     Tile tiles[3];
     uvec4 counts;   // ordinary rows, population, opaque rectangles, cascades
-    uvec4 offsets;  // model specifications, rectangles, source indices, unused
+    uvec4 offsets;  // model specifications, rectangles, source indices, dirty local faces
     uvec4 dims;     // width, height, valid previous pyramid, cull shadow tiles
+    LocalFace localFaces[24];
 };
 layout(push_constant) uniform Phase { uint late; };
 const float epsilon=64.*1.1920929e-7;
@@ -30,6 +32,24 @@ vec4 floats(uint i) { return uintBitsToFloat(data[i]); }
 float norm(vec3 v) { return dot(abs(v),vec3(1)); }
 float support(mat3 axes, vec3 axis, float radius) {
     return norm(transpose(axes)*axis)+radius;
+}
+
+// The side planes are not unit length. Scale the instance sphere and the
+// floating-point guard together. This pass never uses camera depth for lights.
+bool outsideFace(vec3 plane,vec3 delta,mat3 axes,float radius,float limit) {
+    return dot(delta,plane)+support(axes,plane,radius*length(plane))<limit;
+}
+bool rejectsFace(LocalFace face,vec3 center,mat3 axes,float magnitude,float radius) {
+    vec3 d=center-face.originNear.xyz;
+    vec3 z=face.forwardRange.xyz;
+    float r=radius+epsilon*(1.+magnitude+norm(face.originNear.xyz));
+    if(outsideFace(z,d,axes,r,face.originNear.w) ||
+       (face.forwardRange.w>0. && outsideFace(-z,d,axes,r,-face.forwardRange.w))) return true;
+    z*=face.sideTan.w;
+    return outsideFace(z+face.sideTan.xyz,d,axes,r,0.) ||
+           outsideFace(z-face.sideTan.xyz,d,axes,r,0.) ||
+           outsideFace(z+face.upTile.xyz,d,axes,r,0.) ||
+           outsideFace(z-face.upTile.xyz,d,axes,r,0.);
 }
 
 // Conservative analytic occlusion for explicitly supplied XY walls.
@@ -95,7 +115,7 @@ void main() {
         magnitude=norm(inst.position)+abs(spec.x*inst.scale)+radius;
         vec3 d=center-eye.xyz;
         uint lod=uint(dot(d,d)>=spec.z);
-        cameraBit<<=4u*lod;
+        cameraBit<<=31u*lod;
         flags=data[7u*(counts.x+2u*inst.model+lod)+5u].z;
     } else {
         uint row=7u*i;
@@ -130,6 +150,10 @@ void main() {
                (abs(dot(delta,t.x.xyz))>limit+support(axes,t.x.xyz,radius) ||
                 abs(dot(delta,t.y.xyz))>limit+support(axes,t.y.xyz,radius))) continue;
             mask|=2u<<s;
+        }
+        for(uint j=0u;j<offsets.w;++j) {
+            if(dims.w!=0u && rejectsFace(localFaces[j],center,axes,magnitude,radius)) continue;
+            mask|=2u<<(counts.w+j);
         }
     }
     bool visible=true;

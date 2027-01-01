@@ -27,7 +27,49 @@ vec3 direct(vec3 n,vec3 v,vec3 l,vec3 diffuse,vec3 f0,float roughness) {
     return (1.-F)*diffuse*(nl/PI)+D*G*F/(4.*nv);
 }
 
+// Integrate the GGX response over the same spherical cap as the tracer.
+// A filtered visibility mask covers the corresponding angular samples.
+vec3 finiteDirect(vec3 n,vec3 v,vec3 diffuse,vec3 f0,float roughness,
+                  vec3 faceNormal,vec4 source,vec4 cone,vec4 shape) {
+    vec3 delta=source.xyz-world;
+    float d2=dot(delta,delta);
+    float range=rangeWeight(d2,source.w);
+    if(range<=0. || d2<=shape.z*shape.z)return vec3(0);
+    float r=shape.z*inversesqrt(d2);
+    vec3 axis=delta*inversesqrt(d2);
+    float c=sqrt(max(0.,1.-r*r));
+    // Compare against the sum of the outer cone and apparent sphere
+    // half-angles. Center-only rejection clips broad sources at the edge.
+    if(dot(n,axis)<-r || (cone.w>=0. && dot(-axis,cone.xyz)<
+       cone.w*c-r*sqrt(max(0.,1.-cone.w*cone.w))))return vec3(0);
+    uvec2 occluded;
+    float visible=localVisibility(world,faceNormal,axis,shape.zw,occluded);
+    if(visible==0.)return vec3(0);
+    float scale=visible*range/max(d2+shape.y,.0001);
+    // Smooth diffuse responses far from a cone or terminator can use
+    // the projected center. Specular lobes need the angular extent.
+    if(r<.04*roughness*roughness && dot(n,axis)>r &&
+       (cone.w<0. || dot(-axis,cone.xyz)>shape.x+r))
+        return direct(n,v,axis,diffuse,f0,roughness)*scale;
+    vec3 x=emitterTangent(axis);
+    if(any(notEqual(occluded,uvec2(0))))scale=range/max(d2+shape.y,.0001);
+    vec3 y=cross(axis,x);
+    float cap=r*r/(1.+c);
+    uint count=uint(localSettings.z);
+    vec3 sum=vec3(0);
+    for(uint i=0u;i<count;++i) {
+        if((occluded[i>>5u]&(1u<<(i&31u)))!=0u)continue;
+        vec2 p=shadowDisk(i,count);
+        float h=cap*dot(p,p);
+        vec3 wi=axis*(1.-h)+(p.x*x+p.y*y)*sqrt(cap*(2.-h));
+        float weight=cone.w>=0. ? spotWeight(wi,cone,shape.x):1.;
+        sum+=direct(n,v,wi,diffuse,f0,roughness)*weight;
+    }
+    return sum*(2.*scale/((1.+c)*float(count)));
+}
+
 void main() {
+    vec3 faceNormal=receiverPlane(world,normalize(worldNormal));
     vec4 texel=texture(albedo,texCoord);
     // Depth EQUAL must not turn a tie with the far clear value into coverage.
     if(gl_FragCoord.z>=1.) discard;
@@ -50,15 +92,27 @@ void main() {
     vec3 delta=lightPosition.xyz-world;
     vec3 point=delta/max(length(delta),.001);
     float d2=dot(delta,delta);
-    lit+=direct(n,v,point,diffuse,f0,rough)*intensity.rgb*rangeWeight(d2,lightPosition.w)
-         /max(shadowCenter.w+d2,.0001);
+    if(primarySource.x>0.)
+        lit+=finiteDirect(n,v,diffuse,f0,rough,faceNormal,lightPosition,vec4(0,0,0,-1),
+                          vec4(0,shadowCenter.w,primarySource.xy))*intensity.rgb;
+    else
+        lit+=direct(n,v,point,diffuse,f0,rough)*intensity.rgb*rangeWeight(d2,lightPosition.w)
+             /max(shadowCenter.w+d2,.0001)*localVisibility(world,faceNormal,point,primarySource.xy);
     LightList list=fragmentLights();
     for(uint i=0u;i<list.count;++i) {
         uint j=nextLight(list);
+        vec4 shape=lightShape(j);
+        if(shape.z>0.) {
+            lit+=finiteDirect(n,v,diffuse,f0,rough,faceNormal,pointLights[2u*j],lightCone(j),shape)
+                 *pointLights[2u*j+1u].rgb;
+            continue;
+        }
         vec3 direction;
         float attenuation=lightWeight(j,world,direction);
-        if(attenuation>0.)
-            lit+=direct(n,v,direction,diffuse,f0,rough)*pointLights[2u*j+1u].rgb*attenuation;
+        if(attenuation>0. && dot(n,direction)>0.) {
+            float visible=localVisibility(world,faceNormal,direction,lightShape(j).zw);
+            lit+=direct(n,v,direction,diffuse,f0,rough)*pointLights[2u*j+1u].rgb*attenuation*visible;
+        }
     }
 
     // Split-sum specular IBL with an analytic fit to the integrated BRDF.

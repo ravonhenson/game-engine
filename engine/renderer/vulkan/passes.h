@@ -24,6 +24,7 @@ struct Passes {
     const engine::Camera& camera;
     bool scene;
     const std::function<void(VkCommandBuffer)>& overlay;
+    const LocalShadows& local;
     const RayFrame* rays{};
     uint32_t drawCount = 0;
 
@@ -34,7 +35,7 @@ private:
     void viewport(VkExtent2D size, float minDepth = 0);
     void drawMotion(std::span<const engine::Draw> draws, bool blend);
     void drawDepth(std::span<const engine::Draw> draws);
-    void drawShadow(std::span<const engine::Draw> draws);
+    void drawShadow(std::span<const engine::Draw> draws, bool punctual = false);
     void fullscreen(uint32_t index, FrameGraph::Operation operation);
     void drawScene(uint32_t imageIndex, std::span<const engine::Draw> draws);
 };

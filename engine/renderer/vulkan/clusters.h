@@ -27,8 +27,8 @@ public:
     VkDeviceSize pyramidBytes() const { return pyramidBytes_; }
     bool active() const { return uniforms.grid[2] != 0; }
     VkResult prepare(Resources& resources, VkExtent2D size, const engine::Camera& camera,
-                     const engine::Lighting& lighting, bool standardCoverage, bool profile,
-                     bool needDepth = false);
+                     const engine::Lighting& lighting, const LocalShadows& local,
+                     bool standardCoverage, bool profile, bool needDepth = false);
     void bind(const Resources& resources, const FrameResources& frame,
               const ClusterPipelines& pipelines, uint32_t slot);
     void reduce(VkCommandBuffer cmd, const ClusterPipelines& pipelines) const;
@@ -46,7 +46,8 @@ private:
     VkDescriptorSet computeSet_{};
     engine::profile::ClusterStats stats_{};
     uint32_t cellCount() const { return stats_.tiles_x * stats_.tiles_y * stats_.slices; }
-    VkResult upload(Resources& resources, const engine::Lighting& lighting);
+    VkResult upload(Resources& resources, const engine::Lighting& lighting,
+                    const LocalShadows& local);
 };
 
 }  // namespace gpu

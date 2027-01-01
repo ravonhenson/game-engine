@@ -209,9 +209,17 @@ bool Engine::render(const Camera& camera, std::span<const Draw> objects, PointLi
     auto finite = [](Vec3 v) {
         return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
     };
+    const auto& local = lighting.local_shadows;
+    if (local.filter < LocalShadowFilter::off || local.filter > LocalShadowFilter::soft ||
+        (local.tile_size != 128 && local.tile_size != 256 && local.tile_size != 512) ||
+        local.max_updates < 1 || local.max_updates > 4 || local.samples < 4 || local.samples > 64 ||
+        !(local.near_plane > 0 && std::isfinite(local.near_plane)) ||
+        !(local.bias >= 0 && std::isfinite(local.bias)))
+        return false;
     auto validLight = [&](const auto& p) {
         return finite(p.position) && finite(p.intensity) && std::isfinite(p.range) &&
-               p.range >= 0 && std::isfinite(p.radius) && p.radius >= 0;
+               p.range >= 0 && std::isfinite(p.radius) && p.radius >= 0 &&
+               std::isfinite(p.source_radius) && p.source_radius >= 0;
     };
     const bool live  = lighting.probe_rays && lighting.probe_rays->update;
     auto nonnegative = [&](Vec3 v) { return finite(v) && v.x >= 0 && v.y >= 0 && v.z >= 0; };

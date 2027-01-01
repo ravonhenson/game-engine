@@ -11,6 +11,7 @@
 #include "assets/cook.h"
 #endif
 #include "bench_scene.h"
+#include "local_shadow_options.h"
 #include "path_compare.h"
 #include "path_output.h"
 #include "path_scenes.h"
@@ -38,6 +39,8 @@ constexpr auto usage =
     "[--probe-states] [--probe-rays] "
     "[--ray-pass 0] "
     "[--ray-decode-alpha] "
+    "[--local-shadows off|hard|pcf|soft] [--source-radius M] [--shadow-tile 128|256|512] "
+    "[--shadow-samples 4..64] [--shadow-updates 1..4] [--shadow-bias TEXELS] "
     "[--output NEW_DIR]";
 uint32_t number(std::string_view str, uint32_t min = 1, uint32_t max = UINT32_MAX) {
     uint32_t n{};
@@ -50,6 +53,7 @@ uint32_t number(std::string_view str, uint32_t min = 1, uint32_t max = UINT32_MA
 struct Options {
     std::string scene, focus;
     Settings settings;
+    render_tools::ShadowOptions shadows;
     unsigned workers = 0, samples = 64, batch = 16, view = 1;
     bool studio = false, compare = false, checkpoints = false, validation = true;
     bool probes = false, probeRays = false, decodeAlpha = false, liveProbes = false,
@@ -65,6 +69,7 @@ struct Options {
         if (scene == "room" || scene == "bounce") settings.width = settings.height = 256;
         for (int i = 2; i < argc; ++i) {
             const std::string_view flag = argv[i];
+            if (shadows.parse(flag, i, argc, argv)) continue;
             if (flag == "--studio")
                 studio = true;
             else if (flag == "--compare")
@@ -171,6 +176,8 @@ struct Options {
                 "separately.");
         if (studio && (scene == "room" || scene == "bounce"))
             throw std::invalid_argument("--studio only applies to imported scenes");
+        if (shadows.enabled() && !compare)
+            throw std::invalid_argument("Use --compare to evaluate GPU shadow maps");
         if (!compare && !probeRays && !validation)
             throw std::invalid_argument("--no-validation requires --compare or --probe-rays");
 #ifndef PATH_VULKAN
@@ -234,7 +241,8 @@ Scene load(const Options& o, ModelInfo& info, Lighting& light, const char*& sky)
 void compareImages(const fs::path& root, const Capture& rt, const PathTracer& tracer,
                    const Lighting& light, const Image& beauty, const Image& direct,
                    const Image& indirect) {
-    Error full, lamps, ambient, open;
+    Error full, lamps, ambient, open, punctual;
+    const auto primary    = tracer.image(Layer::primary);
     const auto unoccluded = tracer.image(Layer::unoccluded_sky);
     const auto coverage   = tracer.coverage();
     const auto refAmbient = difference(beauty, direct, false);
@@ -246,6 +254,7 @@ void compareImages(const fs::path& root, const Capture& rt, const PathTracer& tr
         if (!visible[i]) continue;
         full.add(beauty.pixels[i], rt.lit.pixels[i]);
         lamps.add(direct.pixels[i], rt.direct.pixels[i]);
+        punctual.add(primary.pixels[i], rt.direct.pixels[i]);
         ambient.add(refAmbient.pixels[i], rtAmbient.pixels[i]);
         open.add(unoccluded.pixels[i], rtAmbient.pixels[i]);
         bounced += luminance(indirect.pixels[i]);
@@ -253,6 +262,8 @@ void compareImages(const fs::path& root, const Capture& rt, const PathTracer& tr
     save(root / "unoccluded-sky", unoccluded, light.exposure);
     save(root / "vulkan", rt.lit, light.exposure);
     save(root / "vulkan-direct", rt.direct, light.exposure);
+    save(root / "primary", primary, light.exposure);
+    save(root / "direct-error", difference(rt.direct, primary, true), light.exposure);
     save(root / "vulkan-ambient", rtAmbient, light.exposure);
     save(root / "traced-ambient", refAmbient, light.exposure);
     save(root / "error", difference(beauty, rt.lit, true), light.exposure);
@@ -261,9 +272,12 @@ void compareImages(const fs::path& root, const Capture& rt, const PathTracer& tr
     for (float v : visible)
         mask.pixels.push_back({v, v, v});
     save(root / "comparison-mask", mask, 1);
+    // Preserve the original direct metric (including mesh lights) for old reports.
+    // Match the Vulkan direct view separately, excluding illumination from meshes.
+    constexpr auto columns =
+        "layer,opaque_pixels,rmse_rgb,mae_rgb,max_abs,reference_luminance,vulkan_luminance\n";
     std::ostringstream report;
-    report << std::setprecision(9)
-           << "layer,opaque_pixels,rmse_rgb,mae_rgb,max_abs,reference_luminance,vulkan_luminance\n";
+    report << std::setprecision(9) << columns;
     full.write(report, "beauty");
     lamps.write(report, "direct");
     ambient.write(report, "sky_and_bounce");
@@ -272,6 +286,10 @@ void compareImages(const fs::path& root, const Capture& rt, const PathTracer& tr
     metrics.exceptions(std::ios::failbit | std::ios::badbit);
     metrics.open(root / "comparison.csv");
     metrics << report.str();
+    metrics.close();
+    metrics.open(root / "shadow-comparison.csv");
+    metrics << std::setprecision(9) << columns;
+    punctual.write(metrics, "primary");
     metrics.close();
     std::cout << report.str() << "Traced indirect mean on common opaque pixels "
               << bounced / full.count << "\n";
@@ -315,6 +333,7 @@ int probeRayStudy(const Options& o, Scene scene, const ModelInfo& info, Lighting
     command << "path_trace " << std::quoted(o.scene) << " --probe-rays --probe-resolution "
             << o.probeResolution << " --seed " << s.seed << " --ray-pass " << o.rayPass
             << " --view " << o.view << " --size " << s.width << "x" << s.height;
+    o.shadows.write(command);
     if (o.workers) command << " --threads " << o.workers;
     if (o.probeFrames) command << " --probe-frames " << o.probeFrames;
     if (o.decodeAlpha) command << " --ray-decode-alpha";
@@ -332,6 +351,9 @@ int run(const Options& o) {
     const char* panorama = nullptr;
     auto scene           = load(o, info, lighting, panorama);
     lighting.exposure    = o.exposure;
+    o.shadows.sizeSources(info);
+    lighting.local_shadows = o.shadows.settings;
+    if (o.shadows.enabled() || o.shadows.sourceRadius) lighting.light_mode = LightMode::clustered;
     if (o.view > info.views.size()) throw std::invalid_argument("View out of range");
 #ifdef PATH_VULKAN
     if (o.probeRays) return probeRayStudy(o, std::move(scene), info, lighting, panorama);
@@ -366,6 +388,7 @@ int run(const Options& o) {
                 << " --batch " << o.batch << " --exposure " << o.exposure << " --grid "
                 << s.pixel_grid << " --probe-resolution " << o.probeResolution << " --probe-frames "
                 << o.probeFrames << " --probe-focus " << o.focus;
+        o.shadows.write(command);
         if (o.workers) command << " --threads " << o.workers;
         if (o.studio) command << " --studio";
         if (!o.validation) command << " --no-validation";
@@ -409,6 +432,12 @@ int run(const Options& o) {
             return 77;
         }
         gpu = renderer->baseline(lighting);
+        if (o.shadows.enabled()) {
+            const auto shadows = renderer->stats().local_shadows;
+            std::cout << "Local atlas after direct pass   " << shadows.updated << " updates   "
+                      << shadows.reused << " reused   " << shadows.deferred << " deferred   "
+                      << shadows.atlas_bytes << " bytes\n";
+        }
         if (!o.probes) renderer.reset();
     }
 #endif
@@ -430,6 +459,7 @@ int run(const Options& o) {
             << " --size " << s.width << "x" << s.height << " --samples " << o.samples
             << " --bounces " << s.bounces << " --batch " << o.batch << " --seed " << s.seed
             << " --exposure " << lighting.exposure;
+    o.shadows.write(command);
     if (o.workers) command << " --threads " << o.workers;
     if (o.studio) command << " --studio";
     if (o.compare) command << " --compare";
@@ -463,9 +493,8 @@ int run(const Options& o) {
     for (const auto& note : stats.notes)
         report("Note: " + note);
     if (!lighting.points.empty() || !lighting.spots.empty())
-        report(
-            "The tracer and GPU probe hits check local shadows. Camera surfaces still receive "
-            "unshadowed local lights.");
+        report(o.shadows.enabled() ? "Vulkan local shadow filter " + std::string(o.shadows.name())
+                                   : "Vulkan camera surfaces receive unshadowed local lights.");
     if (stats.light_triangles)
         report("Note: the baseline Vulkan renderer has no illumination from emissive triangles.");
     if (gpu)

@@ -7,6 +7,7 @@
 #include "engine/path_tracer.h"
 #ifdef PATH_VULKAN
 #include "engine/engine.h"
+#include "shadow_capture.h"
 #endif
 
 namespace reference {
@@ -153,6 +154,7 @@ public:
             throw std::runtime_error("Incomplete probe timing sequence");
     }
     Capture baseline(engine::Lighting lighting) {
+        render_tools::warm_shadows(app, camera, draws, lighting);
         Capture capture;
         capture.lit    = sample(lighting, engine::LightingView::beauty, &capture.coverage);
         capture.direct = sample(lighting, engine::LightingView::direct);

@@ -13,6 +13,5 @@ void main() {
     texCoord=uv*parameters.x;
     vertexOpacity=(batch.x&4u)!=0u ? vertexColor.a : 1.;
     flags=batch.x;
-    vec3 p=lightSpace((objectTransform()*vec4(position,1)).xyz);
-    gl_Position=vec4(splitSpace(p,batch.w),1);
+    gl_Position=shadowPosition((objectTransform()*vec4(position,1)).xyz,batch.w);
 }

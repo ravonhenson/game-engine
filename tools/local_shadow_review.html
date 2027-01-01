@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Local light shadows · Renderer review</title>
+<style>
+:root{color-scheme:dark;--ink:#eff1e8;--dim:#acb6bf;--line:#35404a;--base:#101418;--panel:#171d23;--gold:#ffc775;--mint:#88ddca}
+*{box-sizing:border-box}
+body{margin:0;background:var(--base);color:var(--ink);font:15px/1.48 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{margin:auto;max-width:1260px;padding:30px 4vw 45px}
+header,.row,.pair,.tags,.numbers{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+header{padding-bottom:24px;border-bottom:1px solid var(--line)}
+h1,h2,p{margin:0}
+h1{font-size:clamp(26px,3.2vw,40px);letter-spacing:-.045em;line-height:1.2}
+h2{font-size:19px;letter-spacing:-.02em}
+.kicker{font-size:11px;font-weight:700;letter-spacing:.15em;text-transform:uppercase;color:var(--mint);margin-bottom:6px}
+p,.meta,figcaption{color:var(--dim);font-size:14px}
+button,select{font:inherit;border:1px solid var(--line);border-radius:7px;background:#202830;color:var(--ink);padding:9px 14px;cursor:pointer}
+button:hover,select:hover{border-color:var(--mint)}
+button[aria-pressed=true]{background:var(--ink);border-color:var(--ink);color:var(--base)}
+button:focus-visible,select:focus-visible,.stage:focus-within{outline:2px solid var(--gold);outline-offset:3px}
+.group{display:flex;gap:6px;flex-wrap:wrap}
+.layout{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(360px,1fr);gap:28px;padding-top:24px;align-items:start}
+figure,aside{min-width:0;margin:0}
+figure{position:sticky;top:16px}
+.stage{--split:50%;background:#080a0e;overflow:hidden;position:relative;border-radius:10px;isolation:isolate}
+.stage img,.clip,.stage input,.tags{position:absolute;inset:0;width:100%;height:100%}
+.stage img{object-fit:contain;transform-origin:var(--focus);user-select:none}
+.zoom img{transform:scale(2.75);image-rendering:pixelated}
+.clip{clip-path:inset(0 calc(100% - var(--split)) 0 0)}
+.rule{position:absolute;top:0;bottom:0;left:var(--split);width:2px;transform:translateX(-1px);background:white;box-shadow:0 0 5px #0007}
+.rule::after{content:"‹  ›";position:absolute;left:1px;top:50%;transform:translate(-50%,-50%);width:38px;text-align:center;border-radius:19px;background:#fff;color:#17222a;line-height:38px;font-weight:bold;font-size:18px;white-space:pre}
+.tags{pointer-events:none;align-items:start;padding:13px}
+.interior .tags{align-items:end}
+.tags span{border:1px solid #ffffff33;background:#0c1016db;padding:4px 9px;border-radius:6px;font-size:12px;font-weight:600}
+.stage input{appearance:none;opacity:0;cursor:ew-resize;margin:0}
+figcaption{margin:12px 0}
+figcaption button{font-size:13px;padding:6px 10px}
+.panel{padding:19px;background:var(--panel);border:1px solid var(--line);border-radius:11px;margin-bottom:18px}
+.panel>*+*{margin-top:14px}
+.pair{gap:10px;flex-wrap:nowrap}
+.pair label{width:50%;min-width:0;color:var(--dim);font-size:13px}
+.pair select{margin-top:6px;width:100%;font-size:15px}
+table{width:100%;font-size:14px;border-collapse:collapse;text-align:right}
+tr{border-bottom:1px solid var(--line)}
+td,th{padding:8px 2px}
+th{font-size:12px;font-weight:500;color:var(--dim)}
+th:first-child,td:first-child{text-align:left}
+tr.best{color:var(--mint)}
+#summary{font-size:18px;letter-spacing:-.01em;color:var(--ink)}
+#summary strong{color:var(--mint)}
+#edge{border-top:1px solid var(--line);margin-top:24px;padding-top:24px}
+#case{max-width:100%}
+.plot{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(300px,1fr);align-items:center;gap:28px;margin:12px 0}
+svg{width:100%;height:auto;display:block;overflow:visible}
+text{font:13px system-ui;fill:var(--dim)}
+.numbers{justify-content:start;gap:28px;margin:14px 0}
+.numbers b{display:block;font-size:30px;font-weight:600;line-height:1.1}
+.gpu{color:var(--mint)}.ref{color:var(--gold)}
+.small{font-size:13px}
+footer{border-top:1px solid var(--line);padding-top:14px;margin-top:22px}
+@media(max-width:920px){.layout,.plot{grid-template-columns:1fr;gap:10px}figure{position:static}.stage{max-height:none}.layout{padding-top:16px}.panel{padding:14px}main{padding:22px 16px}.numbers{gap:18px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div><div class="kicker">Vulkan &nbsp; / &nbsp; Direct lighting</div><h1>Local light shadows</h1></div>
+<div class="group"><button id="room">Point room</button><button id="bistro">Bistro interior</button></div>
+</header>
+<section class="layout">
+<figure>
+<div id="stage" class="stage">
+<img id="rightImage" alt="">
+<div class="clip"><img id="leftImage" alt=""></div>
+<div class="rule"></div><div class="tags"><span id="leftLabel"></span><span id="rightLabel"></span></div>
+<input type="range" id="split" aria-label="Image divider" min="0" max="100" value="50" step=".2">
+</div>
+<figcaption class="row"><span>Drag the divider or use the arrow keys.</span><button id="zoom" aria-pressed="false">Inspect edges</button></figcaption>
+<p id="detail"></p>
+</figure>
+<aside>
+<section class="panel">
+<h2>Emitter size</h2>
+<div class="group"><button id="point">Point · 0 m</button><button id="sphere"></button></div>
+<p id="note"></p>
+<div class="pair">
+<label>Left<select id="left"></select></label><label>Right<select id="right"></select></label>
+</div>
+<div class="group"><button id="compare">Compare filters</button><button id="check">Check against tracer</button></div>
+</section>
+<section class="panel">
+<h2>Error against the path tracer</h2>
+<p id="summary"></p>
+<table><thead><tr><th>Vulkan</th><th>Mean absolute</th><th>RMS</th></tr></thead><tbody id="metrics"></tbody></table>
+<button id="error">Compare error maps</button>
+<p class="small" id="meta"></p>
+</section>
+</aside>
+</section>
+<section id="edge">
+<div class="row"><div><div class="kicker">Controlled test</div><h2>Shadow edge on a flat receiver</h2></div>
+<select aria-label="Edge test" id="case"></select></div>
+<div class="plot">
+<svg viewBox="0 0 590 220" aria-label="Visibility from fully lit to shadowed along a horizontal line" role="img">
+<path d="M44 20H574 M44 96H574 M44 172H574" stroke="#37424e"/>
+<text x="36" y="24" text-anchor="end">100%</text><text x="36" y="100" text-anchor="end">50%</text><text x="36" y="176" text-anchor="end">0%</text>
+<text x="44" y="198" id="from"></text><text x="574" y="198" text-anchor="end" id="to"></text>
+<text x="309" y="198" text-anchor="middle">Position on receiver</text>
+<polyline id="trace" fill="none" stroke="var(--gold)" stroke-width="3"/>
+<polyline id="gpu" fill="none" stroke="var(--mint)" stroke-dasharray="6 4" stroke-width="3"/>
+</svg>
+<div>
+<p>Pixels between 10% and 90% visibility</p>
+<div class="numbers">
+<div class="gpu"><b id="widthGpu"></b>Vulkan</div>
+<div class="ref"><b id="widthRef"></b>Path tracer</div>
+</div>
+<p id="description"></p>
+</div>
+</div>
+<p>Each curve divides the blocked image by the same image with visibility forced open. The camera stays fixed. The blocker moves along the light path and changes size to hold the projected edge still. The tracer takes 2,048 samples per pixel for a finite source.</p>
+</section>
+<footer><p class="small">These captures isolate direct lighting and visible emission. They exclude illumination from emissive triangles, indirect bounces, sky lighting and temporal reconstruction. The table uses scene-linear RGB on shared opaque pixels. The previews use the same display transform.</p></footer>
+</main>
+<script>
+const study=/*STUDY_DATA*/;
+const el=id=>document.getElementById(id);
+const names={off:"Shadows off",hard:"Hard",pcf:"3 × 3 PCF",soft:"Soft",reference:"Path tracer",
+             offError:"Off error",hardError:"Hard error",pcfError:"PCF error",softError:"Soft error"};
+let interior=false,finite=true,current;
+const press=(id,value)=>el(id).setAttribute("aria-pressed",String(value));
+function divider(){
+    el("stage").style.setProperty("--split",el("split").value+"%");
+}
+function show(){
+    for(const side of ["left","right"]){
+        const mode=el(side).value;
+        el(side+"Label").textContent=names[mode];
+        el(side+"Image").src=current.images[mode];
+        el(side+"Image").alt=names[mode]+" in "+(interior?"Bistro":"the point room");
+    }
+    const errors=["left","right"].some(side=>el(side).value.endsWith("Error"));
+    const lamp=interior && errors;
+    el("zoom").textContent=lamp?"Inspect lamp":"Inspect edges";
+    el("stage").style.setProperty("--focus",lamp?"100% 0%":interior?"51% 68%":"21% 78%");
+    el("detail").textContent=errors?
+        "Error maps show the absolute RGB difference from the path tracer. Brighter pixels show larger differences."+
+        (lamp?" The lamp at the upper right has the largest error.":""):
+        interior?"Look under the tables and around the bar. Four local lamps light this view.":
+        "Look at the shadow on the red wall and the small sphere’s contact with the floor. The polished sphere also reflects the light.";
+    divider();
+}
+function choose(left,right){
+    el("left").value=left;
+    el("right").value=right;
+    el("split").value=50;
+    show();
+}
+function reset(){
+    current=study.scenes[Number(interior)*2+Number(finite)];
+    press("room",!interior);
+    press("bistro",interior);
+    press("point",!finite);
+    press("sphere",finite);
+    el("sphere").textContent="Sphere · "+study.scenes[Number(interior)*2+1].radius+" m";
+    el("note").textContent=finite?
+        "Each view uses the same source size and falloff. Hard tests one depth texel per light. Soft estimates the visible part of the emitter.":
+        "A source with zero size casts a hard shadow. PCF averages nine depth comparisons to smooth the edge.";
+    el("stage").style.aspectRatio=current.size.replace("x"," / ");
+    el("stage").classList.toggle("interior",interior);
+    const views=[...current.modes,"reference",...current.modes.map(mode=>mode+"Error")];
+    for(const side of ["left","right"]){
+        el(side).replaceChildren(...views.map(id=>new Option(names[id],id)));
+    }
+    const m=current.metrics;
+    const best=current.modes.reduce((a,b)=>m[a].mae_rgb<m[b].mae_rgb?a:b);
+    const baseline=finite?"hard":"off",test=finite?"soft":"hard";
+    const change=100*(m[test].mae_rgb/m[baseline].mae_rgb-1);
+    el("summary").innerHTML=names[test]+" has <strong>"+Math.abs(change).toFixed(1)+"% "+
+        (change<=0?"lower":"higher")+"</strong> mean error than "+(finite?"hard shadows.":"the unshadowed view.");
+    el("metrics").innerHTML=current.modes.map(mode=>
+        '<tr class="'+(best===mode?"best":"")+'"><td>'+names[mode]+'</td><td>'+
+        m[mode].mae_rgb.toFixed(6)+'</td><td>'+m[mode].rmse_rgb.toFixed(6)+'</td></tr>').join("");
+    el("meta").textContent=current.size.replace("x"," × ")+" · "+m.off.opaque_pixels.toLocaleString("en-US")+
+        " pixels · "+current.samples.toLocaleString("en-US")+" samples per pixel · "+current.grid+" × "+current.grid+
+        " grid · 512 px per shadow face";
+    choose(baseline,test);
+}
+el("split").oninput=divider;
+el("left").onchange=el("right").onchange=show;
+el("room").onclick=()=>{interior=false; reset()};
+el("bistro").onclick=()=>{interior=true; reset()};
+el("point").onclick=()=>{finite=false; reset()};
+el("sphere").onclick=()=>{finite=true; reset()};
+el("compare").onclick=()=>choose(finite?"hard":"off",finite?"soft":"hard");
+el("check").onclick=()=>choose(finite?"soft":"hard","reference");
+el("error").onclick=()=>choose(finite?"hardError":"offError",finite?"softError":"hardError");
+el("zoom").onclick=()=>press("zoom",el("stage").classList.toggle("zoom"));
+function plot(){
+    const s=study.edges[Number(el("case").value)];
+    const a=s.data[0][0],b=s.data[s.data.length-1][0];
+    for(const [i,id] of [[1,"gpu"],[2,"trace"]]){
+        const points=s.data.map(p=>[44+530*(p[0]-a)/(b-a),172-152*p[i]].join(","));
+        el(id).setAttribute("points",points.join(" "));
+    }
+    el("from").textContent=a.toFixed(2)+" m";
+    el("to").textContent=b.toFixed(2)+" m";
+    el("widthGpu").textContent=s.widths[0];
+    el("widthRef").textContent=s.widths[1];
+    el("description").textContent="Source radius "+s.source+" m, falloff radius "+s.radius+
+        " m. The blocker is "+100*s.t+"% of the way from receiver to light. Mean visibility error is "+
+        (s.error*100).toFixed(2)+"%.";
+}
+study.edges.forEach((s,i)=>el("case").add(new Option(
+    (s.light==="spot"?"Spot":"Point")+" · "+s.source+" m source · "+s.radius+" m falloff"+
+    (s.t==="0.25"?" · Near contact":""),i)));
+el("case").value=3;
+el("case").onchange=plot;
+reset();
+plot();
+</script>
+</body>
+</html>

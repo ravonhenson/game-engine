@@ -5,6 +5,7 @@
 
 // Pack tone, ink, layer and signed depth for the matching fullscreen pass.
 void main() {
+    vec3 plane=receiverPlane(world,normalize(worldNormal));
     vec3 base=styleBase();
     vec2 printParams=hasGlow()?vec2(0):materialParams.xy;
     vec3 n=normalize(worldNormal), l=normalize(sun.xyz);
@@ -13,8 +14,17 @@ void main() {
     float value=max(max(base.r,base.g),base.b);
     ProbeResult probes=sampleProbes(world,n,n);
     vec3 indirect=probes.weight<0. ? vec3(sun.w) : styleIndirect(probes);
-    float energy=dot(indirect+styleLocals(n),vec3(.2126,.7152,.0722));
-    float paper=probes.weight<0. && frameInfo.w==0u && hasSun ? .45 : .12+.33*sqrt(max(energy,0.));
+    vec3 locals=styleLocals(n,plane);
+    bool primary=any(greaterThan(intensity.rgb,vec3(0)));
+    if(primary) {
+        vec3 delta=lightPosition.xyz-world;
+        vec3 wi=delta/max(length(delta),.001);
+        float d2=dot(delta,delta);
+        locals+=intensity.rgb*rangeWeight(d2,lightPosition.w)*max(dot(n,wi),0.)
+               /max(.0001,shadowCenter.w+d2)*localVisibility(world,plane,wi,primarySource.xy)/PI;
+    }
+    float energy=dot(indirect+locals,vec3(.2126,.7152,.0722));
+    float paper=probes.weight<0. && frameInfo.w==0u && !primary && hasSun ? .45 : .12+.33*sqrt(max(energy,0.));
     float tone=paper*sqrt(value)+.46*light+.09*n.y;
     float glow=dot(styleEmission(base),vec3(.2126,.7152,.0722));
     tone=mix(tone,1.,1.-exp(-glow));

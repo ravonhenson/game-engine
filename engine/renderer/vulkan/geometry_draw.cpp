@@ -16,7 +16,11 @@ uint32_t GeometryFrame::draw(VkCommandBuffer cmd, const Pipelines& pipelines, Pa
     const auto set     = (*sets_)[second].graphics;
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines.layout, 2, 1, &set, 0,
                             nullptr);
-    const Object object{.batch = {128u, historyBase_, joints_, split}};
+    // The compacted ranges contain only dirty faces. The vertex shader
+    // indexes the complete face table, including cached maps.
+    const auto selector =
+        pass == shadow && split >= sunCount_ ? 3u + faceIndices_[split - sunCount_] : split;
+    const Object object{.batch = {128u, historyBase_, joints_, selector}};
     vkCmdPushConstants(cmd, pipelines.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(object),
                        &object);
     VkPipeline bound{};
@@ -104,9 +108,10 @@ void GeometryFrame::copyStats(VkCommandBuffer cmd) const {
 
 void GeometryFrame::direct(Pass pass, uint32_t indices, const Batch& batch, uint32_t split) {
     if (!measured) return;
-    auto& counts     = pass == Pass::scene    ? stats_.camera
-                       : pass == Pass::shadow ? stats_.shadows[split]
-                                              : stats_.prepass;
+    auto& counts     = pass == Pass::scene ? stats_.camera
+                       : pass == Pass::shadow
+                           ? (split >= 3 ? stats_.local_shadows : stats_.shadows[split])
+                           : stats_.prepass;
     const auto calls = batch.individual ? batch.count : 1u;
     counts.calls += calls;
     // The original GPU instance path writes instanceCount after recording.
@@ -167,7 +172,7 @@ VkResult GeometryFrame::collect(VkDevice device, const Instancing& instances,
                     if (!task.farLod) counts.detailed += objects;
                     if (!depth) population.visible += objects;
                 }
-                if (view && frame.previous_shadows) {
+                if (view && view <= sunCount_ && frame.previous_shadows) {
                     auto& split = frame.previous_shadows->cascades[view - 1];
                     ++split.draws;
                     split.triangles += triangles;
@@ -181,8 +186,10 @@ VkResult GeometryFrame::collect(VkDevice device, const Instancing& instances,
     };
     collectView(0, occlusion, false, stats.camera);
     if (prepass_) collectView(0, false, true, stats.prepass);
-    for (uint32_t s = 0; s < stats.shadows.size(); ++s)
+    for (uint32_t s = 0; s < sunCount_; ++s)
         collectView(s + 1, false, false, stats.shadows[s]);
+    for (uint32_t i = 0; i < localCount_; ++i)
+        collectView(1 + sunCount_ + i, false, false, stats.local_shadows);
     vkUnmapMemory(device, readback.memory);
     population.detailed = stats.camera.detailed;
     if (stats.instances) frame.previous_instances = population;

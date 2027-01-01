@@ -332,6 +332,19 @@ FrameGraph::Program FrameGraph::compile(Key key, const Image& env) const {
         auto casters = inputs;
         casters.push_back({atlas, depthWrite});
         pass(Operation::shadows, "Shadows", std::move(casters));
+        auto local = ResourceId::invalid;
+        if (key.localSize) {
+            // The previous submission ended by sampling this same image.
+            // A new atlas is cleared, an existing one loads unchanged tiles.
+            local = resource(localAtlas, "Local shadow atlas", persistent,
+                             {Format::depth, key.localSize, key.localSize},
+                             key.localCached ? sample : undefined);
+            if (key.localUpdate) {
+                auto localCasters = inputs;
+                localCasters.push_back({local, depthWrite});
+                pass(Operation::localShadows, "Local shadows", std::move(localCasters));
+            }
+        }
         auto motionInputs = key.taa ? inputs : std::vector<Use>{};
         if (key.instances && !key.driven)
             inputs.push_back({input(identities, "Model IDs", vertexRead), vertexRead});
@@ -415,6 +428,7 @@ FrameGraph::Program FrameGraph::compile(Key key, const Image& env) const {
         if (key.lights) inputs.push_back({table, fragmentRead});
         if (key.probes) inputs.push_back({probes, fragmentRead});
         if (key.shadows) inputs.push_back({atlas, sample});
+        if (key.localSize) inputs.push_back({local, sample});
         inputs.push_back({sky, sample});
         inputs.push_back({target, colorWrite});
         inputs.push_back({z, key.reuseDepth ? depthRead : depthWrite});
@@ -533,7 +547,9 @@ VkResult FrameGraph::prepare(Resources& r, FrameResources& frame, const Instanci
                              const Buffer& capture, const Buffer& linear, const Buffer& diagnostics,
                              const ClusterFrame& clusters, const GeometryFrame& geometry,
                              const TemporalUniforms& temporal, const engine::Lighting& lighting,
-                             bool scene, bool history, const RayFrame* rays) {
+                             bool scene, bool history, const RayFrame* rays,
+                             const LocalShadows& local) {
+    frame.localAtlas   = local.atlas();
     const auto streams = instances.streams();
     auto& dest         = history_[destination_];
     const auto& prior  = history_[destination_ ^ 1];
@@ -587,7 +603,10 @@ VkResult FrameGraph::prepare(Resources& r, FrameResources& frame, const Instanci
                                 .diagnostics      = diagnostics.handle != VK_NULL_HANDLE,
                                 .transparency     = taa && temporal.has(TemporalUniforms::transparentLayers),
                                 .width            = render.width,
-                                .height           = render.height};
+                                .height           = render.height,
+                                .localSize        = frame.localAtlas ? frame.localAtlas->extent.width : 0,
+                                .localUpdate      = local.count() != 0,
+                                .localCached      = local.initialized()};
     // Dynamic scale can produce many distinct extents. Bound the CPU cache
     // while retaining the last accepted inspection until a new submit succeeds.
     if (programs_.size() >= 64 && !programs_.contains(key_)) {
@@ -646,6 +665,7 @@ VkResult FrameGraph::prepare(Resources& r, FrameResources& frame, const Instanci
             case Source::camera: stream = &frame.camera; break;
             case Source::environment: view = &r.environment; break;
             case Source::shadow: targets.shadow = view; break;
+            case Source::localAtlas: targets.localAtlas = view = frame.localAtlas.get(); break;
             case Source::depth:
                 if (key_.reuseDepth) targets.prepass = view;
                 targets.depth = view;

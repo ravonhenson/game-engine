@@ -30,16 +30,28 @@ Frame::Frame(const Camera& c, const Lighting& l, const Settings& options)
                 (radiance == Vec3{} || length2(sun) > 0) && std::isfinite(l.exposure) &&
                 l.exposure >= 0,
             "Invalid reference lighting");
-    auto add = [&](Vec3 p, Vec3 intensity, float range, float radius) -> Delta& {
+    auto add = [&](const auto& input) -> Delta& {
+        const auto p = input.position, intensity = input.intensity;
+        const float range = input.range, radius = input.radius;
         require(finite(p) && positive(intensity) && range >= 0 && std::isfinite(range) &&
-                    radius >= 0 && std::isfinite(radius),
+                    radius >= 0 && std::isfinite(radius) && input.source_radius >= 0 &&
+                    std::isfinite(input.source_radius),
                 "Invalid punctual light");
-        return locals.emplace_back(Delta{p, intensity, {}, range, radius * radius, 0, 0, false});
+        return locals.emplace_back(Delta{p,
+                                         intensity,
+                                         {},
+                                         range,
+                                         radius * radius,
+                                         0,
+                                         0,
+                                         input.source_radius,
+                                         false,
+                                         input.cast_shadows});
     };
     for (const auto& p : l.points)
-        add(p.position, p.intensity, p.range, p.radius);
+        add(p);
     for (const auto& p : l.spots) {
-        auto& light = add(p.position, p.intensity, p.range, p.radius);
+        auto& light = add(p);
         light.spot  = true;
         light.axis  = unit(p.direction);
         require(length2(light.axis) > 0 && p.inner_angle >= 0 && p.outer_angle > p.inner_angle &&
@@ -76,14 +88,40 @@ struct Path {
     struct LocalSample {
         Vec3 value;
         float pdf;
+        Vec3 endpoint;
     };
     LocalSample local(const Delta& light, const Bsdf& bsdf, const Vec3* eye) const {
         const auto& s  = bsdf.s;
         const auto to  = light.position - s.point;
         const float d2 = length2(to);
         if (d2 <= 0 || (light.range > 0 && d2 >= sq(light.range))) return {};
-        const auto wi = to / std::sqrt(d2);
-        const auto f  = bsdf.evaluate(wi);
+        const float distance   = std::sqrt(d2);
+        auto wi                = to / distance;
+        auto endpoint          = light.position;
+        float solidAngleWeight = 1;
+        if (light.sourceRadius > 0) {
+            // Uniform solid angle over an outward-emitting sphere. Its radiance
+            // is I / (pi R^2). Dividing by the cone PDF yields the point-light
+            // attenuation times 2/(1+cosMax). Avoid 1-cosMax cancellation.
+            if (distance <= light.sourceRadius) return {};
+            const float sin2 = sq(light.sourceRadius / distance);
+            const float c    = std::sqrt(std::max(0.f, 1 - sin2));
+            const float u =
+                shadowQuery ? uniform(scramble(shadowQuery->key ^ 0xdb4f0b91u)) : rng.next();
+            const float v =
+                shadowQuery ? uniform(scramble(shadowQuery->key ^ 0x92e15775u)) : rng.next();
+            const float h          = u * sin2 / (1 + c);
+            const float transverse = h * (2 - h), angle = 2 * pi * v;
+            const auto x = unit(cross(std::abs(wi.y) > .98f ? Vec3{1, 0, 0} : Vec3{0, 1, 0}, wi));
+            wi           = wi * (1 - h) +
+                 (x * std::cos(angle) + cross(wi, x) * std::sin(angle)) * std::sqrt(transverse);
+            // Stop on the near side of the sphere. A blocker within or
+            // beyond the light cannot shadow the sampled surface.
+            endpoint =
+                s.point + wi * (distance * (1 - h - std::sqrt(std::max(0.f, sin2 - transverse))));
+            solidAngleWeight = 2 / (1 + c);
+        }
+        const auto f = bsdf.evaluate(wi);
         if (f.pdf <= 0) return {};
         const float cutoff = light.range > 0 ? 1 - sq(d2 / sq(light.range)) : 1;
         float weight       = cutoff / std::max(d2 + light.radius2, .0001f);
@@ -92,8 +130,8 @@ struct Path {
             if (x <= 0) return {};
             weight *= sq(sat(x / std::max(light.inner - light.outer, 1.e-7f)));
         }
-        LocalSample sample{f.weighted * light.intensity * weight, 0};
-        if (eye) {
+        LocalSample sample{f.weighted * light.intensity * (weight * solidAngleWeight), 0, endpoint};
+        if (eye && light.sourceRadius == 0 && light.casts) {
             // Choose one light, then a direction within its emission cone.
             // Convert dOmega_light to dA at s, then to dOmega_eye.
             const auto prev   = *eye - s.point;
@@ -116,8 +154,8 @@ struct Path {
         for (const auto& light : frame.locals) {
             const auto sample = local(light, bsdf, cameraPdf > 0 ? &previous : nullptr);
             if (peak(sample.value) <= 0) continue;
-            const auto delta = light.position - s.origin();
-            if (!blocked(s.origin(), unit(delta), length(delta))) {
+            const auto delta = sample.endpoint - s.origin();
+            if (!light.casts || !blocked(s.origin(), unit(delta), length(delta))) {
                 const float w = sample.pdf > 0 ? power(cameraPdf, sample.pdf) : 1;
                 result += sample.value * w;
             }
@@ -129,7 +167,10 @@ struct Path {
                  Vec3* diffuse) const {
         const auto n      = frame.locals.size();
         const auto& light = frame.locals[std::min(size_t(rng.next() * n), n - 1)];
-        const float z     = 1 - rng.next() * (light.spot ? 1 - light.outer : 2);
+        // This competing technique starts at a single light position. Finite
+        // emitters use only the camera-side estimator, with full MIS weight.
+        if (light.sourceRadius > 0 || !light.casts) return {};
+        const float z = 1 - rng.next() * (light.spot ? 1 - light.outer : 2);
         const float r = std::sqrt(std::max(0.f, 1 - z * z)), phi = 2 * pi * rng.next();
         Vec3 direction{r * std::cos(phi), r * std::sin(phi), z};
         if (light.spot) {

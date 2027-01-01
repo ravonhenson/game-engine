@@ -17,6 +17,7 @@
 #include "bench_lights.h"
 #include "bench_scene.h"
 #include "engine/engine.h"
+#include "local_shadow_options.h"
 #include "render_options.h"
 
 namespace {
@@ -38,6 +39,7 @@ struct Options {
     std::string scene, preview;
     fs::path study;
     render_tools::RenderOptions aa;
+    render_tools::ShadowOptions local;
     int width = 1280, height = 720;
     size_t view    = 0;
     bool benchmark = false, shadows = true, studio = false;
@@ -57,12 +59,14 @@ struct Options {
             "[--no-indexed-textures] [--no-shadows] [--no-shadow-culling] [--no-validation] "
             "[--frames-in-flight 1|2] "
             "[--studio] [--lights N] [--light-mode auto|clustered|all|single] [--animate-lights] "
+            "[--local-shadows off|hard|pcf|soft] [--source-radius M] [--shadow-tile 128|256|512] "
+            "[--shadow-samples 4..64] [--shadow-updates 1..4] [--shadow-bias TEXELS] "
             "[--overlap] [--compare-lights] [--compare-geometry]";
         if (argc < 2) throw std::invalid_argument(usage);
         scene = argv[1];
         for (int i = 2; i < argc; ++i) {
             const std::string_view flag = argv[i];
-            if (aa.parse(flag, i, argc, argv)) continue;
+            if (aa.parse(flag, i, argc, argv) || local.parse(flag, i, argc, argv)) continue;
             if (flag == "--benchmark")
                 benchmark = true;
             else if (flag == "--profile-shadows")
@@ -282,6 +286,7 @@ void motionStudy(Engine& app, const Options& options, const Camera& start,
         if (i == 0 || options.animate)
             rig.update(light, start, float(options.width) / options.height, radius, options.lights,
                        options.overlap, options.animate ? i / 60.f : 0.f);
+        options.local.sizeSources(rig);
         const bool save = i == 15 || i == 16 || i == 23 || i == 24 || (i >= 37 && i <= 40) ||
                           i == 48 || i == 64 || i == 79 || i == 80 || i == 91 || i == 92 ||
                           i == 93 || i == 100 || i == 108;
@@ -344,7 +349,9 @@ int main(int argc, char** argv) try {
     auto aa                   = options.aa;
     aa.apply(light);
     bench::lightScene(light, info, radius, options.scene, options.studio);
-    light.light_mode = options.mode;
+    light.light_mode    = options.mode;
+    light.local_shadows = options.local.settings;
+    options.local.sizeSources(info);
     bench::LightRig rig;
     std::cout << "Environment " << (panorama ? panorama : "analytic") << "   point lights "
               << (options.lights ? options.lights - options.lights / 4 : light.points.size())
@@ -382,7 +389,8 @@ int main(int argc, char** argv) try {
                              !options.compareGeometry && options.preview.empty();
     if (interactive)
         std::cout << "Right drag to look, WASD to move, Q/E down/up, Shift for speed, C for next "
-                     "camera, R to reset, L for clustered or all lights, T for AA, V for temporal "
+                     "camera, R to reset, L for clustered or all lights, H for local shadows, "
+                     "T for AA, V for temporal "
                      "views, Esc to quit\n";
     FlyCamera fly;
     fly.speed              = std::clamp(radius * .4f, .01f, 4.f);
@@ -418,6 +426,7 @@ int main(int argc, char** argv) try {
     auto lastRendered    = Clock::now();
     auto last            = Clock::now();
     uint64_t uploadBytes = 0;
+    bool filling         = false;
     while (app.poll(input) && !input.pressed(Key::Escape)) {
         const auto now = Clock::now();
         if (interactive) {
@@ -429,6 +438,13 @@ int main(int argc, char** argv) try {
             if (input.pressed(Key::T)) aa.toggle();
             if (input.pressed(Key::V)) aa.cycleView();
             aa.apply(light);
+            if (input.pressed(Key::H)) {
+                using Filter = LocalShadowFilter;
+                auto& choice = light.local_shadows.filter;
+                choice       = Filter((unsigned(choice) + 1) % 4);
+                std::cout << "Local shadows "
+                          << render_tools::ShadowOptions::filters[unsigned(choice)] << "\n";
+            }
             if (input.pressed(Key::L)) {
                 light.light_mode =
                     light.light_mode == LightMode::all ? LightMode::clustered : LightMode::all;
@@ -450,6 +466,7 @@ int main(int argc, char** argv) try {
         if (options.animate || rigView != view) {
             rig.update(light, info.views[view].camera, float(options.width) / options.height,
                        radius, options.lights, options.overlap, phase);
+            options.local.sizeSources(rig);
             rigView = view;
         }
         if (options.compareGeometry && !options.benchmark && options.preview.empty()) {
@@ -460,14 +477,22 @@ int main(int argc, char** argv) try {
             bench::compare(app, eye, draws, light);
             return 0;
         }
-        const bool capture =
-            !options.preview.empty() && frame == (options.benchmark ? warmup + samples
-                                                  : aa.temporal()   ? 16u
-                                                                    : 2u);
+        // Do not freeze a partially-filled atlas into a static preview.
+        const bool capture = !options.preview.empty() &&
+                             (options.benchmark ? frame == warmup + samples
+                                                : frame >= (aa.temporal() ? 16u : 2u) && !filling);
         if (!app.render(eye, draws, {}, light, capture ? options.preview.c_str() : nullptr))
             return 1;
         const auto rendered = Clock::now();
         const auto stats    = app.stats();
+        filling = stats.local_shadows.deferred && stats.local_shadows.updated && !options.animate;
+        if (options.local.enabled() && (frame == 0 || frame == warmup + samples - 1 || capture)) {
+            const auto& ls = stats.local_shadows;
+            std::cout << "Local shadows " << options.local.name() << "   " << ls.requested
+                      << " requested   " << ls.updated << " updated   " << ls.reused << " reused   "
+                      << ls.deferred << " deferred   " << ls.faces << " faces   " << ls.atlas_bytes
+                      << " bytes\n";
+        }
         if (!frame) {
             uploadBytes = stats.uploads.bytes;
             std::cout << stats.width << "x" << stats.height << "   AA " << aa.name() << "   scale "

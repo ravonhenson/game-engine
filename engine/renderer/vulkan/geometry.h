@@ -1,5 +1,6 @@
 #pragma once
 #include "vulkan/clusters.h"
+#include "vulkan/local_shadows.h"
 #include "vulkan/pipelines.h"
 #include "vulkan/shadow_tile.h"
 
@@ -49,7 +50,8 @@ public:
                      std::span<const engine::Draw> draws, const engine::Lighting& lighting,
                      const engine::Camera& camera, float aspect, VkExtent2D size,
                      const TemporalUniforms& temporal, std::span<const MotionWord> motion,
-                     const ClusterFrame& clusters, const DepthHistory& previous);
+                     const ClusterFrame& clusters, const DepthHistory& previous,
+                     const LocalShadows& local);
     void cull(VkCommandBuffer cmd, bool second) const;
     void pack(VkCommandBuffer cmd, bool second) const;
     void save(VkCommandBuffer cmd, const ClusterFrame& clusters) const;
@@ -77,8 +79,9 @@ private:
         float pad;
         std::array<ShadowTile::Parameters, 3> tiles;
         Word counts, offsets, dims;
+        std::array<LocalShadowFace, LocalShadows::maxFaces> local;
     };
-    static_assert(sizeof(Params) == 432);
+    static_assert(offsetof(Params, local) == 432 && sizeof(Params) == 1968);
     struct State {
         VkBuffer page;
         VkDescriptorSet texture;
@@ -112,7 +115,9 @@ private:
     struct Range {
         uint32_t first{}, end{};
     };
-    std::array<Range, 4> views_{};
+    std::array<Range, 4 + LocalShadows::maxFaces> views_{};
+    uint32_t sunCount_{}, localCount_{};
+    std::array<uint32_t, LocalShadows::maxFaces> faceIndices_{};
     TexturePages textures_;
     std::vector<Task> tasks_;
     struct PendingBatch {

@@ -24,9 +24,12 @@ uint lightSlices(uint i,vec2 lo,vec2 hi,vec2 lowerLength,vec2 upperLength,
     float radius=light.w;
     if(i>=uint(intensity.w)) {
         // A tighter enclosing sphere for the finite spherical sector.
-        vec4 shape=lightShape(i);
-        center+=lightCone(i).xyz*shape.z;
-        radius=shape.w;
+        vec4 cone=lightCone(i);
+        bool narrow=cone.w*cone.w>=.5;
+        float offset=narrow ? .5*light.w/cone.w : light.w*cone.w;
+        center+=cone.xyz*offset;
+        // Any point on a finite emitter can contribute at the cone edge.
+        radius=(narrow ? offset : light.w*sqrt(max(0.,1.-cone.w*cone.w)))+lightShape(i).z;
     }
     // Expand for rounding in world transforms, projection and log slicing.
     float z=dot(w,center);

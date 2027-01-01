@@ -145,7 +145,7 @@ if (!app.render(camera, draws, {}, lighting)) return false;
 
 A positive `range` fades the light to zero at that world-space distance. Zero has no cutoff. Local light intensity falls with the inverse of squared distance plus squared `radius`. A zero radius gives inverse-square falloff with a small denominator floor. A spotlight points **away** from its source. Its inner and outer half-angles are in radians, with `0 <= inner < outer <= pi/2`. Intensity scales by the square of the interpolation between the two cone cosines. The engine rejects invalid radii, ranges, directions and cones before acquiring an image.
 
-The separate `PointLight` argument of `render()` remains an always-evaluated primary source. Its default radius of zero retains the original unit softening distance. It does not occupy a list entry. The sun stays separate and owns the shadow atlas. Local lights are unshadowed.
+The separate `PointLight` argument of `render()` remains an always-evaluated primary source. Its default radius of zero retains the original unit softening distance. It does not occupy a list entry. The sun and [local lights](#local-light-shadows) use separate shadow atlases.
 
 | `Lighting::light_mode` | Work performed |
 | --- | --- |
@@ -169,12 +169,13 @@ Recompile surface and resolve shaders after the frame layout change. The [surfac
 
 ```glsl
 vec3 n = normalize(worldNormal);
+vec3 plane = receiverPlane(world, n);
 vec3 illumination = vec3(0.);
 LightList list = fragmentLights();
 for (uint j = 0u; j < list.count; ++j) {
     uint i = nextLight(list);
     vec3 l, incoming;
-    if (sampleLight(i, world, l, incoming))
+    if (sampleLight(i, world, plane, l, incoming))
         illumination += incoming * max(dot(n, l), 0.);
 }
 ```
@@ -184,6 +185,46 @@ The table is at set 0 binding 7 and the lists at binding 8. `frameInfo.w` counts
 For an explicit synchronous readback, pass an `engine::HdrImage` pointer to `app.render(camera, draws, {}, lighting, nullptr, {}, &hdr)`. It contains interleaved float RGBA in top-row-first order from the half-float scene target before resolve, AA and UI. Packed effects return the raw intermediate. Capturing an image waits for that submission. Use [the benchmark comparisons](../../docs/RENDER_BENCHMARKS.md#clustered-forward-measurements) to keep readback outside timing samples.
 
 With `profile::Detail::graph`, `frame.previous_clusters` reports the grid, active and occupied cells, total light references, maximum occupancy, overflow and per-slot allocation sizes. The diagnostic counts copy is a separate pass. The CPU reads it after completion using the same submission ID as the GPU timings. Normal rendering skips this copy and readback.
+
+## Local light shadows
+
+The [local shadow atlas](vulkan/local_shadows.cpp) works with point lights, spotlights and the separate primary point light, including on devices without ray queries. Enable it per view. Local visibility defaults to off. The sun has independent settings.
+
+```cpp
+engine::PointLight lamp{{2, 3, -1}, {32, 28, 24}, 12, {101}};
+lamp.radius = .35f;         // Smooth the inverse-square falloff near the center.
+lamp.source_radius = .08f;  // Emitting sphere, in world units.
+engine::Lighting view;
+view.light_mode = engine::LightMode::clustered;
+view.points = {&lamp, 1};
+view.local_shadows.filter = engine::LocalShadowFilter::soft;
+view.local_shadows.max_updates = 2;
+app.render(camera, draws, {}, view);
+```
+
+The caller keeps the borrowed light spans alive through `render`. Set `cast_shadows = false` on a light to bypass direct visibility in the rasterizer, path tracer and probe hit shaders. Set it on a draw to remove the draw from the caster list. Independent `source_radius` and `radius` fields let a light have hard shadows even with softened intensity falloff.
+
+| `LocalShadowFilter` | Camera visibility |
+| --- | --- |
+| `off` | No local depth atlas. Finite emitters still broaden the PBR response. |
+| `hard` | One closest-depth test toward the light center. |
+| `pcf` | Average nine neighboring depth comparisons. The filter footprint follows the texel size. |
+| `soft` | Search for blockers within the emitter cone, then filter a disk whose angular size grows with source radius and blocker separation. Zero source radius gives exactly the hard test. |
+
+[The shader](shaders/local_shadows.glsl) projects every tap onto its own face, corrects depth against the geometric receiver plane and uses a fixed disk pattern for stationary edges. When the search disk fits within one cube face, it can reuse that projection for every tap. Samples outside the physical source cone get one depth correction. The PBR surface integrates specular response over the apparent sphere and uses the corresponding visibility bit for each direction. Toon and zine retain their bands and use the same visibility. `samples` controls the finite-source quadrature and final disk filter (4–64, default 24). The blocker search uses half that count, clamped to 6–24. `near_plane` defaults to 0.01 world units and `bias` to 0.35 projected texels. Casters inside the near plane can be lost. Shadows use a map from the center plus an estimated average blocker depth. Multiple blocker layers, contact details smaller than a texel, very broad sources and spot cone borders can differ from ray visibility. The filter ignores hits inside the emitting sphere. A center map stores only the nearest hit, so it cannot recover a second blocker hidden behind such a hit. Samples beyond a spot projection have no map and return visible.
+
+### Atlas ownership and updates
+
+- The graph schedules **Local shadows** only for dirty tiles. One persistent D32 image contains 8 × 8 tiles. A `tile_size` of 128, 256 or 512 gives a 4, 16 or 64 MiB depth payload. The default is 512. Points use six faces, spots one, and spots with outer half-angles above 1.35 radians use six to avoid degenerate projections.
+- The scene reads the atlas after depth rendering. The next writer waits for earlier sampling. The graph preserves clean tiles and clears just the dirty rectangles on reuse. In-flight frame slots retain ownership when the atlas changes size. Only a successful queue submission publishes cache entries.
+- Light importance uses peak absolute intensity divided by squared camera distance with a small floor. Ties use light type and ID. Assign unique stable IDs for reorderable lists. An unkeyed light falls back to its ordinal. Reuse requires a matching projection, even if the ID is unchanged. Changing intensity, filter or emitter size alone preserves valid depth. Turning off the atlas releases the cache.
+- Edits to meshes, selected LODs, transforms, masked coverage and referenced joint poses invalidate intersecting light regions at both old and new locations. Reordering casters may conservatively trigger updates. Each dirty face culls casters against its own frustum using [GPU visibility](shaders/geometry_cull.comp) or the ordinary CPU fallback. Instance shadows use the far mesh with the current pose. Keep model bounds large enough for all poses. Camera occlusion cannot discard an offscreen caster.
+- `max_updates` limits complete dirty lights per frame (1–4, default 4). A point light updates all six faces together. Stable lights can accumulate over subsequent frames. Over-capacity or deferred lights stay lit without a shadow until a valid map is available. Under sustained movement high-priority lights can consume the entire budget. This favors stable selection over cycling through stale projections.
+- `app.stats().local_shadows` reports requested, updated, reused and deferred **lights**, newly rendered **faces** and allocated atlas bytes. With graph profiling, `previous_geometry->local_shadows` counts calls, draws, objects and triangles across all dirty faces. Use `--profile-graph` for local pass times. `--profile-shadows` still measures sun cascades.
+
+[Frame uniforms](shaders/frame.glsl) append the primary source, settings and 64 face records at byte 1,616, giving a total of 5,744 bytes. Set 0 binding 13 holds the local depth sampler. The temporal presentation shader reads the filtered image at set 1 binding 1. The light table remains 64 bytes per entry. `lightShape(i).zw` contains the source radius and signed one-based face address. Positive selects a cube, negative a spot, zero means no map and 65 disables visibility for probe rays too. Evaluate `receiverPlane` before divergent light loops so screen derivatives reflect the actual triangle. Pass the result to the normal-aware `sampleLight` overload shown above. The previous four-argument call still works with no plane correction.
+
+See the [local shadow measurements](../../docs/RENDER_BENCHMARKS.md#local-light-shadow-measurements) for fixed-camera comparisons, edge widths and motion tests.
 
 ## GPU-driven geometry
 
@@ -262,14 +303,15 @@ Each call copies the active light values and adds that many samples per pixel. T
 
 - A [bounding volume hierarchy](path/bvh.cpp) per mesh and another over instances keep repeated geometry shared. Traversal preserves the ray parameter through affine transforms. Camera rays use the same perspective, near and far planes as Vulkan. Primary samples use shifted Sobol points by default. `pixel_grid` selects a fixed 1×1, 2×2, 4×4 or 8×8 pixel grid for a matched raster comparison.
 - The [integrator](path/integrator.cpp) evaluates sun, point and spot lights directly. It samples emissive triangles by area and emission strength and sky texels by luminance and solid angle. Multiple importance sampling combines those samples with cosine-weighted diffuse and GGX visible-normal reflection. Russian roulette starts at the third indirect bounce. The finite bounce limit truncates longer paths.
-- For indirect point and spot lighting, the tracer also samples a direction from one local light and connects its first shadow-casting surface to the current camera path. It converts the light sample density to solid angle at the camera path vertex and balances the two estimates with the power heuristic. This reduces noise from tiny bright reflections near fixtures. It adds traversal work. The [fixture test](../../tests/path_transport.cpp) checks the combined energy against numerical integration.
+- A positive `source_radius` samples a uniform solid angle over a sphere seen from the shading point. The shadow segment ends at its near intersection. The estimator preserves the far-field intensity, uses the original range and falloff, and evaluates the spot cone along each sampled direction. A shading point inside the outward-facing source receives no direct light from it. The source has no visible mesh. [Live probe lighting](shaders/probe_light.comp) samples the same distribution. The camera reference always uses ray visibility for shadow-casting lights, regardless of the atlas filter.
+- For indirect lighting from shadow-casting sources of zero size, the tracer also samples a direction from one local light and connects its first shadow-casting surface to the current camera path. It converts the light sample density to solid angle at the camera path vertex and balances the two estimates with the power heuristic. This reduces noise from tiny bright reflections near fixtures. It adds traversal work. The [fixture test](../../tests/path_transport.cpp) checks the combined energy against numerical integration.
 - The film accumulates in double precision. `image()` returns scene-linear RGB floats, top row first. The beauty image is the sum of `Layer::direct` (visible emission, direct sun, local and mesh lights), `environment` (sky and its first reflection) and `indirect` (two or more surface scattering events). Zero indirect bounces still evaluates direct mesh and sky lighting. `Layer::unoccluded_sky` restores blocked sky samples as a separate diagnostic. `coverage()` returns the fraction of primary rays that hit geometry.
 
 ### Scope of the reference
 
 Use a fixed mesh for each instance. Resolve LOD and bake any desired pose before tracing. The tracer rejects custom surface and fullscreen effects. It supports the built-in metallic-roughness model, normal and emission maps, vertex color, alpha masks and stochastic opacity. Unlit color is visible to the camera only. Glass refraction, volumes and live skinning are outside this model. Finest-mip bilinear lookups can differ from GPU filtering. Baked occlusion is omitted because rays evaluate visibility.
 
-The tracer casts local light shadows and lets emissive geometry light other surfaces. The Vulkan baseline has unshadowed local lights. Optional diffuse probes can carry mesh illumination. `Lighting::shadows` controls the sun and `Draw::cast_shadows` applies to sun and punctual shadow rays. Geometry still occludes sky and mesh illumination and participates in subsequent bounces. Keep these differences in mind when interpreting the HDR errors. The reference runs without temporal filtering or denoising.
+The tracer casts local light shadows and lets emissive geometry light other surfaces. Vulkan camera surfaces use unshadowed local lights by default. Enable [local shadows](#local-light-shadows) for direct visibility. Optional diffuse probes can carry mesh illumination. `Lighting::shadows` controls the sun and `Draw::cast_shadows` applies to sun and punctual shadow rays. Geometry still occludes sky and mesh illumination and participates in subsequent bounces. Keep these differences in mind when interpreting the HDR errors. The reference runs without temporal filtering or denoising.
 
 ## Diffuse probe lighting
 
@@ -423,7 +465,7 @@ probes.submitted();
 
 The live hit shader and its CPU replay soften the transition to the geometric normal near grazing angles. A tiny interpolation or texture decode difference can otherwise flip the sign of the dot product between the shading normal and the direction back to the probe. Between 0 and 0.025, the two direct-light evaluations blend with a smoothstep weight. Blending responses keeps each channel between the two endpoint values. The independent camera path tracer retains its original shading.
 
-The shader considers the sun, the single point light and all submitted points and spots. A hit can be behind the camera or outside every screen cluster. [Local attenuation and cone weights](shaders/punctual.glsl) are shared with raster shading. Each contributing local light gets a visibility query ending at the light. Sun queries obey `Lighting::shadows`. A geometric-normal offset limits self-intersection. Masked, blended and non-shadow-casting surfaces remain [ray query candidates](https://docs.vulkan.org/spec/latest/chapters/raytraversal.html) so a shadow ray can reject them. The visibility tests affect probe lighting only. Direct local-light shadows on camera-visible surfaces remain separate work.
+The shader considers the sun, the single point light and all submitted points and spots. A hit can be behind the camera or outside every screen cluster. [Local attenuation and cone weights](shaders/punctual.glsl) are shared with raster shading. Shadow-casting local lights trace to the source center or to a sampled point on the near side of the emitting sphere. Sun queries obey `Lighting::shadows`. A geometric-normal offset limits self-intersection. Masked, blended and non-shadow-casting surfaces remain [ray query candidates](https://docs.vulkan.org/spec/latest/chapters/raytraversal.html) so a shadow ray can reject them. These rays affect probe lighting. The camera samples the separate [local shadow atlas](#local-light-shadows).
 
 ### Last-frame probe feedback
 

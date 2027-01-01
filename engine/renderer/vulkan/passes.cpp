@@ -1,6 +1,7 @@
 #include "vulkan/passes.h"
 
 #include <algorithm>
+#include <optional>
 #include <vector>
 
 #include "engine/affine.h"
@@ -8,13 +9,15 @@
 #include "vulkan/shadow_tile.h"
 
 namespace gpu {
-void Passes::drawShadow(std::span<const engine::Draw> draws) {
-    constexpr auto size = gpu::shadowSize;
+void Passes::drawShadow(std::span<const engine::Draw> draws, bool punctual) {
+    const auto* image   = punctual ? frame.targets.localAtlas : frame.targets.shadow;
+    const auto size     = image->extent.width;
+    const bool preserve = punctual && local.initialized();
     const VkRenderingAttachmentInfo depth{
         .sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-        .imageView   = frame.targets.shadow->view,
+        .imageView   = image->view,
         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-        .loadOp      = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .loadOp      = preserve ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR,
         .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
         .clearValue  = {.depthStencil = {1, 0}}};
     const VkRect2D area{{0, 0}, {size, size}};
@@ -24,20 +27,30 @@ void Passes::drawShadow(std::span<const engine::Draw> draws) {
                                .pDepthAttachment = &depth};
     vkCmdBeginRendering(commandBuffer, &info);
     VkPipeline bound{};
-    // Reuse the depth allocation for every cascade. The atlas is cleared
-    // once and made readable only after the last tile has finished.
-    const auto passes = lighting.shadow_passes();
-    const auto tile   = passes > 1 ? size / 2 : size;
-    auto* measured    = profiler.beginShadows(commandBuffer, passes);
+    const auto passes = punctual ? local.count() : lighting.shadow_passes();
+    const auto tile = punctual ? lighting.local_shadows.tile_size : (passes > 1 ? size / 2 : size);
+    auto* measured  = punctual ? nullptr : profiler.beginShadows(commandBuffer, passes);
     for (uint32_t i = 0; i < passes; ++i) {
-        const ShadowTile footprint(lighting, camera, i, tile);
-        const VkOffset2D origin{int32_t((i % 2) * tile), int32_t((i / 2) * tile)};
+        std::optional<ShadowTile> footprint;
+        if (!punctual) footprint.emplace(lighting, camera, i, tile);
+        const auto index    = punctual ? uint32_t(local.face(i).tile) : i;
+        const auto columns  = size / tile;
+        const auto selector = punctual ? 3u + local.index(i) : i;
+        const VkOffset2D origin{int32_t((index % columns) * tile),
+                                int32_t((index / columns) * tile)};
         const VkRect2D bounds{origin, {tile, tile}};
         const VkViewport viewport{float(origin.x), float(origin.y), float(tile), float(tile), 0, 1};
         vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
         vkCmdSetScissor(commandBuffer, 0, 1, &bounds);
+        if (preserve) {
+            const VkClearAttachment clear{.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+                                          .clearValue = {.depthStencil = {1, 0}}};
+            const VkClearRect rect{bounds, 0, 1};
+            vkCmdClearAttachments(commandBuffer, 1, &clear, 1, &rect);
+        }
         if (geometry.enabled) {
-            drawCount += geometry.draw(commandBuffer, pipelines, GeometryFrame::Pass::shadow, i);
+            drawCount += geometry.draw(commandBuffer, pipelines, GeometryFrame::Pass::shadow,
+                                       punctual ? lighting.shadow_passes() + i : i);
             if (measured) profiler.endCascade(commandBuffer, i);
             continue;
         }
@@ -48,7 +61,9 @@ void Passes::drawShadow(std::span<const engine::Draw> draws) {
             if (lighting.cull_shadow_casters &&
                 lighting.geometry != engine::GeometryMode::reference && !batch.enabled) {
                 const auto& mesh = resources.mesh(item.mesh);
-                if (footprint.excludes(item.matrix(), mesh.center, mesh.extent)) return;
+                if (punctual ? local.face(i).excludes(item.matrix(), mesh.center, mesh.extent)
+                             : footprint->excludes(item.matrix(), mesh.center, mesh.extent))
+                    return;
             }
             const auto pipeline = item.material.alpha.mode == engine::AlphaMode::mask
                                       ? pipelines.maskedShadow
@@ -72,8 +87,8 @@ void Passes::drawShadow(std::span<const engine::Draw> draws) {
             }
             if (geometry.measured)
                 geometry.direct(GeometryFrame::Pass::shadow, resources.mesh(item.mesh).count, batch,
-                                i);
-            batch.selector = i;
+                                selector);
+            batch.selector = selector;
             resources.draw(commandBuffer, pipelines.layout, item, batch);
         };
         for (const auto& item : draws)
@@ -113,11 +128,10 @@ void Passes::fullscreen(uint32_t index, FrameGraph::Operation op) {
     colors[0] = attachment(finalColor ? target.views[index]
                            : filter   ? t.filtered->view
                                       : t.resolved->view);
-    if (filter) {
-        colors[1] = attachment(t.metadata->view);
+    if (filter) colors[1] = attachment(t.metadata->view);
+    if (filter || op == Op::temporalPresent)
         vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines.layout, 1,
                                 1, &frame.confidenceSet, 0, nullptr);
-    }
     const VkRenderingInfo info{.sType                = VK_STRUCTURE_TYPE_RENDERING_INFO,
                                .renderArea           = {{0, 0}, size},
                                .layerCount           = 1,
@@ -382,6 +396,7 @@ void Passes::record(const FrameGraph& graph, uint32_t imageIndex,
             case Op::geometryStats: geometry.copyStats(commandBuffer); break;
             case Op::saveDepth: geometry.save(commandBuffer, clusters); break;
             case Op::shadows: drawShadow(draws); break;
+            case Op::localShadows: drawShadow(draws, true); break;
             case Op::depth: drawDepth(draws); break;
             case Op::pyramid: clusters.reduce(commandBuffer, clusterPipelines); break;
             case Op::clusters: clusters.assign(commandBuffer, clusterPipelines); break;

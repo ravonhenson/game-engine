@@ -5,6 +5,7 @@
 #include <stdexcept>
 
 #include "engine/engine.h"
+#include "shadow_capture.h"
 
 namespace bench {
 inline void printGeometry(const engine::profile::GeometryStats& g) {
@@ -18,6 +19,7 @@ inline void printGeometry(const engine::profile::GeometryStats& g) {
     };
     print("Camera", g.camera);
     if (g.prepass.calls) print("Prepass", g.prepass);
+    if (g.local_shadows.calls) print("Local shadows", g.local_shadows);
     for (uint32_t i = 0; i < g.shadows.size(); ++i)
         if (g.shadows[i].calls) print("Shadow " + std::to_string(i), g.shadows[i]);
 }
@@ -41,8 +43,9 @@ inline void compareGeometry(engine::Engine& app, const engine::Camera& start,
         eye.yaw += turn;
         eye.position = eye.position + basis.forward * (turn * step * 4);
         auto sample  = [&](GeometryMode selected) {
-            app.reset_history();
             lighting.geometry = selected;
+            render_tools::warm_shadows(app, prior, draws, lighting);
+            app.reset_history();
             HdrImage image;
             if (!app.render(prior, draws, {}, lighting) ||
                 !app.render(eye, draws, {}, lighting, nullptr, {}, &image) || image.rgba.empty())

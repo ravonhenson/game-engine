@@ -14,6 +14,7 @@
 #include "engine/probe_rays.h"
 #include "vulkan/check.h"
 #include "vulkan/environment.h"
+#include "vulkan/local_shadows.h"
 #include "vulkan/ray_queries.h"
 
 namespace gpu {
@@ -41,6 +42,7 @@ struct FrameUniforms {
     ProbeLevel probeLevels[engine::ProbeGrid::max_levels];
     engine::ProbeChanges::Region probeRegions[engine::ProbeChanges::capacity];
     float probeFocus[4], probeResponse[4];
+    LocalShadowUniforms local;
 };
 static_assert(
     offsetof(FrameUniforms, parameters) == 160 && offsetof(FrameUniforms, shadowCenter) == 288 &&
@@ -49,7 +51,7 @@ static_assert(
     offsetof(FrameUniforms, probeGrid) == 480 && offsetof(FrameUniforms, probeInfo) == 496 &&
     offsetof(FrameUniforms, probeLevels) == 528 && offsetof(FrameUniforms, probeRegions) == 816 &&
     offsetof(FrameUniforms, probeFocus) == 1584 && offsetof(FrameUniforms, probeResponse) == 1600 &&
-    sizeof(FrameUniforms) == 1616);
+    offsetof(FrameUniforms, local) == 1616 && sizeof(FrameUniforms) == 5744);
 static_assert(sizeof(Object) == 128);
 
 void Allocation::release(VkDevice device) {
@@ -370,6 +372,11 @@ void Resources::bindFrame(FrameResources& frame, FrameTargets targets) {
         {nearest, targets.previous ? targets.previous->view : white.view,
          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
     bindImages(device, frame.frameSet, 1, images);
+    const VkDescriptorImageInfo local{
+        nearest, targets.localAtlas ? targets.localAtlas->view : white.view,
+        targets.localAtlas ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                           : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    bindImages(device, frame.frameSet, 13, {&local, 1});
     if (targets.motion) {
         auto sample = [&](const Image* image) {
             return VkDescriptorImageInfo{nearest, image->view,
@@ -378,11 +385,13 @@ void Resources::bindFrame(FrameResources& frame, FrameTargets targets) {
         const VkDescriptorImageInfo temporal[] = {
             sample(targets.motion), sample(targets.tags),
             sample(targets.previousColor ? targets.previousColor : targets.resolved),
-            sample(targets.previousMetadata ? targets.previousMetadata : targets.tags),
-            sample(targets.filtered)};
+            sample(targets.previousMetadata ? targets.previousMetadata : targets.tags)};
         bindImages(device, frame.frameSet, 9, temporal);
-        const auto mask = sample(targets.confidence ? targets.confidence : &white);
-        bindImages(device, frame.confidenceSet, 0, {&mask, 1});
+        // Both temporal passes borrow the material set. Free frame binding 13
+        // for the local atlas without raising the minimum sampler count.
+        const VkDescriptorImageInfo resolve[] = {
+            sample(targets.confidence ? targets.confidence : &white), sample(targets.filtered)};
+        bindImages(device, frame.confidenceSet, 0, resolve);
     }
 }
 void Resources::clear() {
@@ -958,7 +967,8 @@ engine::Mat4 TemporalUniforms::projection(const engine::Camera& camera, float as
 VkResult Resources::updateCamera(Buffer& camera, const engine::Camera& eye, float aspect,
                                  engine::PointLight light, const engine::Lighting& lighting,
                                  bool historyValid, const ClusterUniforms& clusters,
-                                 const TemporalUniforms& temporal, const RayFrame* live) {
+                                 const TemporalUniforms& temporal, const RayFrame* live,
+                                 const LocalShadowUniforms& local) {
     FrameUniforms frame{
         temporal.projection(eye, aspect),
         {eye.position.x, eye.position.y, eye.position.z, 1},
@@ -1022,6 +1032,7 @@ VkResult Resources::updateCamera(Buffer& camera, const engine::Camera& eye, floa
         }
     }
     frame.probeGrid[3] = uint32_t(lighting.lighting_view);
+    frame.local        = local;
     return camera.write(&frame, sizeof(frame));
 }
 MaterialData Resources::material(const engine::Material& mat, uint32_t effect, bool instanced,

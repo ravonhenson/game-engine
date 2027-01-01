@@ -5,6 +5,7 @@
 #include <cmath>
 
 #include "vulkan/check.h"
+#include "vulkan/local_shadows.h"
 #include "vulkan/shader.h"
 
 namespace gpu {
@@ -91,7 +92,8 @@ void ClusterPipelines::clear(VkDevice device) {
     *this = {};
 }
 
-VkResult ClusterFrame::upload(Resources& r, const engine::Lighting& lighting) {
+VkResult ClusterFrame::upload(Resources& r, const engine::Lighting& lighting,
+                              const LocalShadows& local) {
     const auto n = lighting.points.size() + lighting.spots.size();
     if (n > r.maxLights) return VK_ERROR_FEATURE_NOT_PRESENT;
     if (!n) return VK_SUCCESS;
@@ -114,7 +116,9 @@ VkResult ClusterFrame::upload(Resources& r, const engine::Lighting& lighting) {
     };
     for (const auto& light : lighting.points) {
         pack(light);
-        records[n + i] = {{0, 0, 0, -1}, {0, light.radius * light.radius, 0, 0}};
+        records[n + i] = {{0, 0, 0, -1},
+                          {0, light.radius * light.radius, light.source_radius,
+                           light.cast_shadows ? local.address(i) : 65.f}};
         ++i;
     }
     for (const auto& light : lighting.spots) {
@@ -122,14 +126,9 @@ VkResult ClusterFrame::upload(Resources& r, const engine::Lighting& lighting) {
         const auto d =
             light.direction * (1.f / std::sqrt(engine::dot(light.direction, light.direction)));
         const float co = std::max(0.f, std::cos(light.outer_angle));
-        // The minimum sphere contains the cone apex for narrow beams.
-        // For wider beams its equator coincides with the outer rim.
-        const bool narrow  = co * co >= .5f;
-        const float offset = narrow ? light.range * (.5f / co) : light.range * co;
-        const float radius = narrow ? offset : light.range * std::sin(light.outer_angle);
-        records[n + i]     = {
-            {d.x, d.y, d.z, co},
-            {std::cos(light.inner_angle), light.radius * light.radius, offset, radius}};
+        records[n + i] = {{d.x, d.y, d.z, co},
+                          {std::cos(light.inner_angle), light.radius * light.radius,
+                           light.source_radius, light.cast_shadows ? local.address(i) : 65.f}};
         ++i;
     }
     vkUnmapMemory(r.device, lights.memory);
@@ -138,14 +137,14 @@ VkResult ClusterFrame::upload(Resources& r, const engine::Lighting& lighting) {
 }
 
 VkResult ClusterFrame::prepare(Resources& r, VkExtent2D size, const engine::Camera& camera,
-                               const engine::Lighting& lighting, bool standardCoverage,
-                               bool profile, bool needDepth) {
+                               const engine::Lighting& lighting, const LocalShadows& local,
+                               bool standardCoverage, bool profile, bool needDepth) {
     pyramidBytes_ = 0;
     uniforms      = {};
     stats_        = {};
     levels_.clear();
     measured = reuseDepth = false;
-    VK_TRY(upload(r, lighting));
+    VK_TRY(upload(r, lighting, local));
     stats_.lights = uint32_t(lighting.points.size() + lighting.spots.size());
     using enum engine::LightMode;
     if (lighting.light_mode == single_pass) return VK_SUCCESS;

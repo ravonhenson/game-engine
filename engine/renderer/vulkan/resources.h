@@ -16,6 +16,8 @@
 
 namespace gpu {
 class RayFrame;
+class LocalShadows;
+struct LocalShadowUniforms;
 struct Allocation {
     VkDeviceMemory memory{};
     engine::profile::Allocations* counters{};
@@ -146,7 +148,7 @@ struct Batch {
 struct FrameTargets {
     const Image *prepass{}, *depth{}, *hdr{}, *resolved{}, *shadow{}, *previous{};
     const Image *motion{}, *tags{}, *previousColor{}, *previousMetadata{}, *filtered{}, *metadata{};
-    const Image* confidence{};
+    const Image *confidence{}, *localAtlas{};
     bool operator==(const FrameTargets&) const = default;
 };
 struct ClusterUniforms {
@@ -183,6 +185,7 @@ struct ProbeUpload {
 // Everything writable by the host or renderer for a specific frame slot.
 struct FrameResources {
     Buffer camera, staging;
+    std::shared_ptr<Image> localAtlas;  // Retain the image through this slot's last reader.
     std::shared_ptr<ProbeUpload> probes;
     bool probeDescriptor{};
     // Graph profiling owns a tiny readback until this slot's completed
@@ -257,7 +260,8 @@ struct Resources {
     VkResult updateCamera(Buffer& camera, const engine::Camera& eye, float aspect,
                           engine::PointLight light, const engine::Lighting& lighting,
                           bool historyValid, const ClusterUniforms& clusters,
-                          const TemporalUniforms& temporal, const RayFrame* live);
+                          const TemporalUniforms& temporal, const RayFrame* live,
+                          const LocalShadowUniforms& local);
     const Mesh& mesh(engine::Mesh handle) const { return *meshes[handle.id - 1]; }
     VkResult makeStream(Buffer& buffer, VkDeviceSize bytes, VkBufferUsageFlags extra) {
         return makeBuffer(buffer, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | extra, true);

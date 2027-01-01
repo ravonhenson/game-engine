@@ -43,6 +43,15 @@ def compare(root):
     assert data["energy"]["indirect"] > 0 and data["energy"]["environment"] == 0
     assert data["metrics"]["sky_and_bounce"]["vulkan_luminance"] == 0
     assert data["metrics"]["direct"]["mae_rgb"] < .04
+    shadow = root / "shadow comparison"
+    run(root, "bounce", "--compare", "--size", "96x64", "--grid", "2", "--samples", "16",
+        "--bounces", "2", "--threads", "2", "--local-shadows", "hard", "--output", shadow)
+    with (shadow / "shadow-comparison.csv").open() as f:
+        row, = csv.DictReader(f)
+    assert row["layer"] == "primary" and int(row["opaque_pixels"]) > 1000
+    assert float(row["mae_rgb"]) < data["metrics"]["direct"]["mae_rgb"] * .25
+    assert (shadow / "primary.pfm").read_bytes() == (output / "direct.pfm").read_bytes()
+    assert pfm(shadow / "direct-error.pfm", (96, 64))[1]
     assert [step["spp"] for step in data["stages"]] == [1, 4]
     probe = root / "independent"
     run(root, "bounce", "--size", "96x64", "--samples", "8", "--seed", "9",
@@ -135,12 +144,23 @@ def offline(root):
     zero = root / "direct"
     run(root, "room", "--size", "23x19", "--samples", "6", "--bounces", "0", "--output", zero)
     assert max(pfm(zero / "indirect.pfm")[1]) == 0
+    # Run the finite source in headless builds as well. Grid one fixes the
+    # camera ray so the only stochastic dimension is the emitter.
+    for index, radius in enumerate(("0", ".1", ".1")):
+        run(root, "bounce", "--size", "40x37", "--bounces", "0", "--samples", "16",
+            "--source-radius", radius, "--grid", "1", "--threads", str(index + 1),
+            "--output", root / f"source-{index}")
+    sources = [(root / f"source-{i}" / "direct.pfm").read_bytes() for i in range(3)]
+    assert sources[0] != sources[1] == sources[2]
     saved = (first / "reference.pfm").read_bytes()
     for flags in (["--samples", "0"], ["--size", "x5"], ["--size", "12x8193"],
                   ["--view", "2"], ["--exposure", "nan"], ["--exposure", "0"],
                   ["--bounces", "65"], ["--threads", "257"], ["--batch", "0"],
                   ["--seed", "-1"], ["--probe-passes", "0"], ["--probe-frames", "0"], ["--probe-resolution", "1"],
                   ["--probe-resolution", "65"], ["--grid", "3"], ["--grid", "2", "--samples", "3"],
+                  ["--local-shadows", "soft"], ["--local-shadows", "unknown"],
+                  ["--source-radius", "-1"], ["--source-radius", "nan"], ["--shadow-bias", "-1"],
+                  ["--shadow-tile", "165"], ["--shadow-updates", "0"], ["--shadow-samples", "65"],
                   ["--output", first], ["--output", ""], ["--unknown"], ["--studio"]):
         run(root, "room", *flags, ok=False)
     assert (first / "reference.pfm").read_bytes() == saved

@@ -109,13 +109,16 @@ VkResult VulkanState::rebuild() {
 bool VulkanState::releaseAssets() {
     if (context.wait(stats.submitted) != VK_SUCCESS || !assets.release()) return false;
     graph.clear();
-    stats.probe_rays = {};
-    probeHistory     = {};
-    probeScratch     = {};
-    motion           = {};
+    stats.probe_rays    = {};
+    localShadows        = {};
+    stats.local_shadows = {};
+    probeHistory        = {};
+    probeScratch        = {};
+    motion              = {};
     for (auto& slot : frames) {
         slot.data.targets = {};
         slot.data.resetStaging();
+        slot.data.localAtlas.reset();
         if (slot.data.probes && resources.bindProbes(slot.data, {}) != VK_SUCCESS) return false;
         slot.clusters.release();
         slot.geometry.release();
@@ -300,7 +303,8 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
                   std::ranges::all_of(population.models, [&](const auto& m) {
                       return standard(m.near_mesh) && standard(m.far_mesh);
                   })));
-            VK_TRY(clusters.prepare(resources, renderSize, camera, lighting, known,
+            VK_TRY(localShadows.prepare(resources, camera, light, lighting, draws, population));
+            VK_TRY(clusters.prepare(resources, renderSize, camera, lighting, localShadows, known,
                                     profiler.timesPasses(), needDepth));
         }
     }
@@ -314,7 +318,7 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
                 lighting, camera, aspect, renderSize, motion.uniforms,
                 taa ? std::span<const gpu::MotionWord>(motion.words)
                     : std::span<const gpu::MotionWord>{},
-                clusters, graph.prediction());
+                clusters, graph.prediction(), localShadows);
             if (prepared == VK_ERROR_FEATURE_NOT_PRESENT &&
                 lighting.geometry == engine::GeometryMode::automatic) {
                 // A combined table can exceed maxStorageBufferRange even if
@@ -329,7 +333,7 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
             const bool reference = lighting.geometry == engine::GeometryMode::reference;
             VK_TRY(instances.prepare(resources, population, camera,
                                      motion.uniforms.visibility(camera, aspect, taa),
-                                     lighting.shadow_passes(), reference));
+                                     lighting.shadow_passes() + localShadows.count(), reference));
             if (taa) VK_TRY(instances.prepareMotion(resources, motion.words));
         }
     }
@@ -338,13 +342,14 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
         const bool history = scene_ && pipelines.effects[lighting.effect.slot].program.history;
         VK_TRY(graph.prepare(resources, data, instances, target, slot, imageIndex, readback, linear,
                              diagnostics, clusters, geometry, motion.uniforms, lighting, scene_,
-                             history, rays));
+                             history, rays, localShadows));
         VK_TRY(profiler.preparePasses(device, slot, graph.steps().size()));
         if (scene_) {
             const float aspect = float(target.extent.width) / target.extent.height;
             VK_TRY(resources.updateCamera(data.camera, camera, aspect, light, lighting,
                                           data.targets.previous != nullptr, clusters.uniforms,
-                                          motion.uniforms, update ? rays : nullptr));
+                                          motion.uniforms, update ? rays : nullptr,
+                                          localShadows.uniforms));
             clusters.bind(resources, data, clusterPipelines, slot);
         }
     }
@@ -360,9 +365,10 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
         engine::profile::Scope timer(timing, frame.record_ms);
         VK_TRY(beginCommands(commands.graphics));
         if (!resources.uploadsPending) profiler.begin(commands.graphics, slot);
-        gpu::Passes passes{commands.graphics, target,   pipelines,        resources, data,
-                           instances,         geometry, clusterPipelines, clusters,  profiler,
-                           lighting,          camera,   scene_,           overlay,   rays};
+        gpu::Passes passes{
+            commands.graphics, target,   pipelines, resources, data,   instances, geometry,
+            clusterPipelines,  clusters, profiler,  lighting,  camera, scene_,    overlay,
+            localShadows,      rays};
         passes.record(graph, imageIndex, draws, readback.handle, linear.handle, diagnostics.handle);
         profiler.end(commands.graphics);
         VK_TRY(vkEndCommandBuffer(commands.graphics));
@@ -390,7 +396,11 @@ VkResult VulkanState::render(const engine::Camera& camera, std::span<const engin
         probeHistory = {};
     stats.probe_rays = rays ? rays->stats : engine::profile::ProbeRayStats{};
     graph.submitted(submission, slot, geometry.snapshot);
-    if (scene_) motion.submitted(submission);
+    if (scene_) {
+        motion.submitted(submission);
+        localShadows.submitted();
+        stats.local_shadows = localShadows.stats;
+    }
     profiler.submitted(submission, resources.uploads.bytes - priorBytes);
 
     VkResult presented;

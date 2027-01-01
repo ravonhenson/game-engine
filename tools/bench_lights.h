@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "engine/engine.h"
+#include "shadow_capture.h"
 
 namespace bench {
 // A repeatable workload in front of the selected authored view. Its origin
@@ -71,6 +72,7 @@ inline void compare(engine::Engine& app, const engine::Camera& camera,
     lighting.temporal_view = TemporalView::color;
     HdrImage clustered, reference;
     lighting.light_mode = LightMode::clustered;
+    render_tools::warm_shadows(app, camera, draws, lighting);
     if (!app.render(camera, draws, {}, lighting, nullptr, {}, &clustered))
         throw std::runtime_error("Clustered HDR capture failed");
     const auto plan = app.inspect_graph().plan;

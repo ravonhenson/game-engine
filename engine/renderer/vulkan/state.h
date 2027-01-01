@@ -21,6 +21,7 @@ struct VulkanState {
     gpu::Resources resources;
     gpu::FrameGraph graph;
     gpu::MotionHistory motion;
+    gpu::LocalShadows localShadows;
     gpu::Instancing::Pipeline culling;
     gpu::ClusterPipelines clusterPipelines;
     gpu::GeometryPipelines geometryPipelines;

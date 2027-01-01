@@ -38,7 +38,7 @@ VkResult GeometryFrame::build(Resources& r, const Pipelines& pipelines,
     const auto walls    = scene.submission == engine::Submission::GpuOcclusion && n
                               ? uint32_t(scene.occluders.size())
                               : 0u;
-    const auto splits   = lighting.shadow_passes();
+    const auto splits   = sunCount_ + localCount_;
     const auto limit    = r.maxStorageBytes / sizeof(Word);
     const auto ordinary = draws.size() + std::ranges::count_if(draws, [](const auto& d) {
                               return d.lod.has_value();
@@ -48,7 +48,7 @@ VkResult GeometryFrame::build(Resources& r, const Pipelines& pipelines,
         selectionCount(ordinary, n, splits) > r.maxStorageBytes / 8)
         return VK_ERROR_FEATURE_NOT_PRESENT;
     rows_               = uint32_t(ordinary);
-    view.counts         = {rows_, n, walls, splits};
+    view.counts         = {rows_, n, walls, sunCount_};
     stats_.ordinary     = uint32_t(draws.size());
     stats_.instances    = n;
     const auto forward  = engine::camera_basis(camera.yaw, camera.pitch).forward;
@@ -250,7 +250,7 @@ VkResult GeometryFrame::build(Resources& r, const Pipelines& pipelines,
                 tasks_.back().count == 128 || tasks_.back().state != state)
                 tasks_.push_back({state, address() - refs, 0, item.actor, item.farLod});
             ++tasks_.back().count;
-            const auto bit   = v ? 1u << v : (item.actor && item.farLod ? 16u : 1u);
+            const auto bit   = v ? 1u << v : (item.actor && item.farLod ? (1u << 31) : 1u);
             const auto first = item.first - (v && item.actor ? n : 0u);
             words_.push_back({item.row, viewBase + first, item.index, bit});
         };

@@ -151,7 +151,7 @@ int parity(Engine& app) {
     lighting.light_mode    = LightMode::clustered;
     lighting.sun_direction = {.2f, .1f, 1};
     lighting.sun_radiance  = {.8f, .2f, .4f};
-    const PointLight primary{{0, 1, .5f}, {.4f, .8f, 1.2f}, 6};
+    PointLight primary{{0, 1, .5f}, {.4f, .8f, 1.2f}, 6};
     std::array points{PointLight{{-.4f, .5f, .15f}, {1, .9f, .8f}, 3.7f, {}, .3f},
                       PointLight{{1, 1, -1.9f}, {.1f, .8f, .25f}, 0, {}, .4f}};
     std::array spots{SpotLight{{-.6f, -.3f, .3f}, {7, 3, 1}, 5, {.2f, 0, -1}, .4f, 1.1f, {}, .2f}};
@@ -206,6 +206,19 @@ int parity(Engine& app) {
     ++request.settings.pass;
     request.settings.mask = 2;
     CHECK(run() && !app.stats().probe_rays.history_submission && verify(nullptr));
+    // Match spherical emitter directions and shadow endpoints on both
+    // implementations. Maps affect camera shading only, never these rays.
+    request.settings.mask = 0xff;
+    ++request.settings.pass;
+    lighting.points                  = points;
+    primary.source_radius            = .065f;
+    points[0].source_radius          = .14f;
+    points[1].cast_shadows           = false;
+    spots[0].source_radius           = .22f;
+    lighting.local_shadows.filter    = LocalShadowFilter::soft;
+    lighting.local_shadows.tile_size = 128;
+    CHECK(run() && verify(nullptr));
+    CHECK(app.stats().local_shadows.updated == 3);
     CHECK(app.release_assets());
     return 0;
 }

@@ -39,10 +39,17 @@ uint nextLight(inout LightList list) {
 }
 
 #include "punctual.glsl"
+#include "local_shadows.glsl"
 
-bool sampleLight(uint i,vec3 position,out vec3 direction,out vec3 incoming) {
+bool sampleLight(uint i,vec3 position,vec3 normal,out vec3 direction,out vec3 incoming) {
     float weight=lightWeight(i,position,direction);
     if(weight<=0.) return false;
-    incoming=pointLights[2u*i+1u].rgb*weight;
+    incoming=pointLights[2u*i+1u].rgb*weight*
+        localVisibility(position,normal,direction,lightShape(i).zw);
     return true;
+}
+
+// Custom surfaces may omit their geometric normal for the original API.
+bool sampleLight(uint i,vec3 position,out vec3 direction,out vec3 incoming) {
+    return sampleLight(i,position,vec3(0),direction,incoming);
 }

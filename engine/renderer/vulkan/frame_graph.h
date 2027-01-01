@@ -73,6 +73,7 @@ public:
         geometryStats,
         saveDepth,
         shadows,
+        localShadows,
         depth,
         pyramid,
         clusters,
@@ -108,7 +109,7 @@ public:
                      const Buffer& linear, const Buffer& diagnostics, const ClusterFrame& clusters,
                      const GeometryFrame& geometry, const TemporalUniforms& temporal,
                      const engine::Lighting& lighting, bool scene, bool history,
-                     const RayFrame* rays);
+                     const RayFrame* rays, const LocalShadows& local);
     const auto& steps() const { return current_->plan.steps; }
     Operation operation(engine::graph::PassId id) const {
         return current_->ops[engine::graph::index(id)];
@@ -129,6 +130,8 @@ private:
             probeHistory, feedback, updateReadback;
         bool taa, temporalPrevious, temporalRecycled, diagnostics, transparency;
         uint32_t width, height;
+        uint32_t localSize;
+        bool localUpdate, localCached;
         auto operator<=>(const Key&) const = default;
     };
     enum class Source {
@@ -156,6 +159,7 @@ private:
         camera,
         environment,
         shadow,
+        localAtlas,
         depth,
         hdr,
         resolved,
@@ -222,15 +226,18 @@ private:
         engine::LightingView view;
         std::shared_ptr<const engine::ProbeVolume> probes;
         bool live{}, feedback{}, classify{}, adaptive{};
+        engine::LocalShadowFilter local{};
         engine::ProbeRaySettings settings{};
         bool compatible(const Shading& other) const {
-            return effect == other.effect && view == other.view && probes == other.probes &&
-                   live == other.live && feedback == other.feedback && classify == other.classify &&
-                   adaptive == other.adaptive && (!live || settings.compatible(other.settings));
+            return local == other.local && effect == other.effect && view == other.view &&
+                   probes == other.probes && live == other.live && feedback == other.feedback &&
+                   classify == other.classify && adaptive == other.adaptive &&
+                   (!live || settings.compatible(other.settings));
         }
     };
     static Shading shading(const engine::Lighting& lighting) {
         Shading result{lighting.effect, lighting.lighting_view, lighting.probes};
+        result.local = lighting.local_shadows.filter;
         if (const auto* rays = lighting.probe_rays; rays && rays->update) {
             result.live     = true;
             result.feedback = rays->update->feedback;

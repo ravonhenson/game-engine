@@ -4,6 +4,7 @@
 // XYZ is the first absolute cell for scrolling grids or the world origin for fixed grids.
 struct ProbeLevel { vec4 originSpacing; ivec4 shift; vec4 border; };
 struct ProbeRegion { vec4 lowLight; vec4 highDistance; vec4 response; };
+struct LocalShadowFace { vec4 originNear, sideTan, upTile, forwardRange; };
 layout(set=FRAME_SET,binding=0) uniform Frame {
     mat4 viewProjection;
     vec4 eye, lightPosition, intensity;
@@ -27,6 +28,9 @@ layout(set=FRAME_SET,binding=0) uniform Frame {
     ProbeRegion probeRegions[16];
     vec4 probeFocus; // Continuous center and enable bit for scroll blending.
     vec4 probeResponse; // Source cap, unbounded light travel, light and distance cell budgets.
+    vec4 primarySource; // Source radius, signed face address, casts, unused.
+    vec4 localSettings; // Tile size, filter, sample count, depth bias in texels.
+    LocalShadowFace localFaces[64];
 };
 
 // Shared with TemporalUniforms::Flag.
@@ -41,6 +45,8 @@ bool frameFlag(uint flag) { return (temporalFrame.w&flag)!=0u; }
 layout(std430,set=FRAME_SET,binding=7) readonly buffer LightTable { vec4 pointLights[]; };
 uint pointLightId(uint i) { return floatBitsToUint(pointLights[2u*i+1u].w); }
 vec4 lightCone(uint i) { return pointLights[2u*(frameInfo.w+i)]; }
+// Inner cone cosine, attenuation radius squared, source radius, face address.
+// 0 has no map. 65 also disables visibility in the independent probe pass.
 vec4 lightShape(uint i) { return pointLights[2u*(frameInfo.w+i)+1u]; }
 uint clusterCount() { return clusterGrid.x*clusterGrid.y*clusterGrid.z; }
 uint clusterIndex(uvec3 p) { return (p.z*clusterGrid.y+p.y)*clusterGrid.x+p.x; }
@@ -68,6 +74,17 @@ vec3 splitSpace(vec3 p, uint split) {
     float pitch=2.*scale/options.w;
     p.xy=(p.xy-round(center/pitch)*pitch)/scale;
     return p;
+}
+
+// Split indices 0..2 retain the directional atlas. Local faces have
+// perspective depth 1 - near / z, with no finite far plane.
+vec4 shadowPosition(vec3 worldPosition,uint selector) {
+    if(selector<3u) return vec4(splitSpace(lightSpace(worldPosition),selector),1.);
+    LocalShadowFace face=localFaces[selector-3u];
+    vec3 d=worldPosition-face.originNear.xyz;
+    float z=dot(d,face.forwardRange.xyz);
+    vec2 xy=vec2(dot(d,face.sideTan.xyz),dot(d,face.upTile.xyz))/face.sideTan.w;
+    return vec4(xy,z-face.originNear.w,z);
 }
 
 layout(set=FRAME_SET,binding=2) uniform sampler2D sky;

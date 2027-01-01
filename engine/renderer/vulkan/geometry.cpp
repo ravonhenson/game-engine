@@ -114,7 +114,8 @@ bool GeometryFrame::requested(const engine::Lighting& lighting, std::span<const 
     if (!scene.instances.empty() && scene.submission != engine::Submission::GpuCull &&
         scene.submission != engine::Submission::GpuOcclusion)
         return false;
-    return draws.size() >= 128 || scene.instances.size() >= 512;
+    return lighting.local_shadows.filter != engine::LocalShadowFilter::off || draws.size() >= 128 ||
+           scene.instances.size() >= 512;
 }
 
 void GeometryFrame::reset(bool profile, size_t ordinary, size_t population) {
@@ -134,7 +135,7 @@ VkResult GeometryFrame::prepare(Resources& r, const GeometryPipelines& compute,
                                 const engine::Lighting& lighting, const engine::Camera& camera,
                                 float aspect, VkExtent2D size, const TemporalUniforms& temporal,
                                 std::span<const MotionWord> motion, const ClusterFrame& clusters,
-                                const DepthHistory& previous) {
+                                const DepthHistory& previous, const LocalShadows& local) {
     if (!compute.layout) return VK_ERROR_FEATURE_NOT_PRESENT;
     enabled            = true;
     pipelines_         = &compute;
@@ -149,9 +150,16 @@ VkResult GeometryFrame::prepare(Resources& r, const GeometryPipelines& compute,
         clusters.hasPyramid() && (predict || lighting.geometry == engine::GeometryMode::hiz);
 
     Params view{};
-    view.eye    = camera.position;
-    view.clip   = temporal.projection(camera, aspect);
-    view.planes = temporal.visibility(camera, aspect, !motion.empty()).planes;
+    view.eye        = camera.position;
+    view.clip       = temporal.projection(camera, aspect);
+    view.planes     = temporal.visibility(camera, aspect, !motion.empty()).planes;
+    sunCount_       = lighting.shadow_passes();
+    localCount_     = local.count();
+    view.offsets[3] = localCount_;
+    for (uint32_t i = 0; i < localCount_; ++i) {
+        view.local[i]   = local.face(i);
+        faceIndices_[i] = local.index(i);
+    }
     for (uint32_t i = 0; i < lighting.shadow_passes(); ++i)
         view.tiles[i] = ShadowTile(lighting, camera, i,
                                    lighting.shadow_passes() > 1 ? shadowSize / 2 : shadowSize)
@@ -188,7 +196,7 @@ VkResult GeometryFrame::prepare(Resources& r, const GeometryPipelines& compute,
         auto& phase   = i ? late : early;
         phase.reverse = !motion.empty() && !reuseDepth_ && (i || !occlusion);
         const auto selected =
-            selectionCount(rows_, stats_.instances, i ? 0 : lighting.shadow_passes());
+            selectionCount(rows_, stats_.instances, i ? 0 : sunCount_ + localCount_);
         VK_TRY(reserve(r, phase.visibility, 4ull * (rows_ + stats_.instances), Usage::scratch));
         VK_TRY(reserve(r, phase.selected, 8ull * selected, Usage::scratch));
         VK_TRY(reserve(r, phase.args,
